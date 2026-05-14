@@ -112,7 +112,7 @@ const Sidebar: React.FC<SidebarProps> = ({ }) => {
           让模型如流光般抵达每一处算力
         </div>
         <div className="mt-1 text-[10px] font-mono" style={{ color: '#D1D5DB', letterSpacing: '0.05em' }}>
-          v0.0.2
+          v0.0.3
         </div>
       </div>
     </motion.div>

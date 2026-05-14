@@ -122,6 +122,13 @@ def scan_server_containers(db: Session, server) -> dict:
                 container_info["model_path"] = container_info.get("model_path") or startup_info.get("model_path")
                 container_info["model_name"] = startup_info.get("model_name")
 
+                if startup_info.get("served_env_line"):
+                    env_lines = list(container_info.get("env") or [])
+                    sl = startup_info["served_env_line"]
+                    if sl not in env_lines:
+                        env_lines.append(sl)
+                    container_info["env"] = env_lines
+
                 # Step 4: Check if deployment record already exists (by server_id + service_name)
                 existing = db.query(Deployment).filter(
                     Deployment.service_name == container_name,
@@ -129,7 +136,7 @@ def scan_server_containers(db: Session, server) -> dict:
                 ).first()
 
                 if existing:
-                    _sync_deployment_status(db, existing, container_info)
+                    _sync_deployment_status(db, existing, container_info, server)
                     result["synced"] += 1
                     logger.info(f"同步部署记录: {container_name} -> {container_info['status']}")
                 else:
@@ -267,14 +274,24 @@ def _extract_from_startup(ssh, container_info):
         if model_match2:
             result["model_path"] = model_match2.group(1).strip()
 
+        if not result.get("served_env_line"):
+            sm = re.search(r"--served-model(?:=|\s+)(\S+)", script_content)
+            if sm:
+                result["served_env_line"] = f"SERVED_MODEL_NAME={sm.group(1)}"
+
     # Extract model name from model path
     if result["model_path"]:
         result["model_name"] = result["model_path"].rstrip("/").split("/")[-1]
 
+    for sk in ("SERVED_MODEL_NAMES", "SERVED_MODEL_NAME", "SERVED_MODEL", "OPENAI_SERVED_MODEL_NAMES"):
+        if env_dict.get(sk, "").strip():
+            result["served_env_line"] = f"{sk}={env_dict[sk]}"
+            break
+
     return result
 
 
-def _sync_deployment_status(db: Session, deployment: Deployment, container_info: dict):
+def _sync_deployment_status(db: Session, deployment: Deployment, container_info: dict, server):
     """同步部署状态到实际容器状态"""
     container_status = container_info.get("status", "unknown")
     if container_status == "running":
@@ -316,6 +333,13 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
                 deployment.model_id = registered_model.id
 
     deployment.yaml_content = json.dumps(container_info, indent=2, ensure_ascii=False)
+
+    try:
+        from services.deployment_runtime_service import apply_runtime_from_container_info
+        apply_runtime_from_container_info(db, deployment, server, container_info)
+    except Exception as e:
+        logger.debug(f"运行时解析跳过 {deployment.service_name}: {e}")
+
     db.commit()
 
 
@@ -421,3 +445,11 @@ def _create_deployment_from_container(
     db.commit()
     db.refresh(deploy)
     logger.info(f"创建部署记录: id={deploy.id}, service_name={deploy.service_name}")
+
+    try:
+        from services.deployment_runtime_service import apply_runtime_from_container_info
+        apply_runtime_from_container_info(db, deploy, server, container_info)
+        db.commit()
+        db.refresh(deploy)
+    except Exception as e:
+        logger.debug(f"新建扫描部署运行时解析跳过: {e}")

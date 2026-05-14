@@ -1,0 +1,16 @@
+{
+  "name": "hb-serve-chat",
+  "docker": "harbor.xxx.com/hb-serve:R26C10",
+  "type": "chat",
+  "description": "hb-serve Chat 推理服务模板, 基于 vLLM 支持 OpenAI 兼容接口",
+  "support_models": ["Qwen", "Llama", "HengNao"],
+  "default_port": 34001,
+  "required_env": ["MODEL", "PORT", "TENSOR_PARALLEL_SIZE"],
+  "optional_env": ["MAX_MODEL_LEN", "GPU_MEMORY_UTILIZATION", "DTYPE"],
+  "default_env": {
+    "ALLOW_CONSUL": "false",
+    "VERSION": "v3.3.0"
+  },
+  "gpu_min": 1,
+  "tags": ["chat", "vllm", "hb-serve"]
+}

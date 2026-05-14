@@ -1,0 +1,13 @@
+{
+  "name": "ascend-chat",
+  "docker": "ascend-inference:latest",
+  "type": "chat",
+  "description": "华为 Ascend NPU 推理服务模板, 基于 MindIE",
+  "support_models": ["Qwen", "Llama", "Baichuan"],
+  "default_port": 18000,
+  "required_env": ["MODEL", "PORT"],
+  "optional_env": ["NPU_MEMORY_FRACTION"],
+  "default_env": {},
+  "gpu_min": 1,
+  "tags": ["chat", "ascend", "mindie", "npu"]
+}

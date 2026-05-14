@@ -1,7 +1,10 @@
 from sqlalchemy.orm import Session
 from database.models import Deployment, Model
+from services.curl_generate_service import effective_service_type_for_deploy
 from pydantic import BaseModel
 from datetime import datetime
+from typing import Optional
+import json
 
 
 class DeployCreate(BaseModel):
@@ -11,6 +14,15 @@ class DeployCreate(BaseModel):
     image: str
     port: int
     gpus: str
+    # v0.0.3 new fields
+    template_name: str = ""
+    service_type: str = "chat"
+    api_key: str = ""
+    protocol: str = "http"
+    consul_host: str = ""
+    consul_port: int = 8500
+    allow_consul: bool = False
+    extra_env: dict = {}
 
 
 class DeployResponse(BaseModel):
@@ -26,6 +38,15 @@ class DeployResponse(BaseModel):
     yaml_content: str
     from_source: str
     detected_model_name: str = ""
+    # v0.0.3 new fields
+    template_name: str = ""
+    service_type: str = "chat"
+    health_status: str = "unknown"
+    health_reachability: str = "unknown"
+    health_url: str = ""
+    api_key: str = ""
+    protocol: str = "http"
+    probe_endpoint: str = ""
     created_at: datetime
 
     class Config:
@@ -45,6 +66,12 @@ def get_deployments(db: Session):
             for c in deploy.__table__.columns
         }
         d["model_name"] = model_name or ""
+        d["service_type"] = effective_service_type_for_deploy(
+            d.get("service_type"),
+            d.get("image"),
+            d.get("service_name"),
+            d.get("template_name"),
+        )
         results.append(d)
     return results
 
@@ -65,7 +92,10 @@ def create_deployment(db: Session, data: DeployCreate):
             db.delete(existing)
             db.commit()
 
-    deployment = Deployment(**data.model_dump(), status="pending")
+    payload = data.model_dump()
+    payload["extra_env"] = json.dumps(payload.get("extra_env") or {}, ensure_ascii=False)
+
+    deployment = Deployment(**payload, status="pending")
     db.add(deployment)
     db.commit()
     db.refresh(deployment)

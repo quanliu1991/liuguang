@@ -1,0 +1,13 @@
+{
+  "name": "custom-template",
+  "docker": "",
+  "type": "custom",
+  "description": "自定义部署模板, 支持任意配置",
+  "support_models": [],
+  "default_port": 8000,
+  "required_env": ["MODEL", "PORT"],
+  "optional_env": [],
+  "default_env": {},
+  "gpu_min": 1,
+  "tags": ["custom"]
+}

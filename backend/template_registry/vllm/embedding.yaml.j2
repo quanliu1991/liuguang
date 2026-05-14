@@ -1,0 +1,23 @@
+type: container
+version: v1
+image: {{ image }}
+name: {{ service_name }}
+network: host
+volumes:
+  - "/etc/localtime:/etc/localtime"
+  - {{ model_path }}:/workspace/{{ model_name }}
+environment:
+  - MODEL=/workspace/{{ model_name }}
+  - PORT={{ port }}
+  - TENSOR_PARALLEL_SIZE={{ tp_size }}
+{% if api_key %}
+  - VLLM_API_KEY={{ api_key }}
+{% endif %}
+restart: always
+shm_size: 10g
+
+command: ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}", "--task", "embedding"]
+require:
+  gpus:
+    device: {{ gpu_list }}
+namespace: model

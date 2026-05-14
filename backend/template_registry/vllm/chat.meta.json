@@ -1,0 +1,13 @@
+{
+  "name": "vllm-chat",
+  "docker": "vllm/vllm-openai:latest",
+  "type": "chat",
+  "description": "vLLM 原生 Chat 推理服务, 标准 OpenAI 兼容 API",
+  "support_models": ["Qwen", "Llama", "Mistral", "DeepSeek"],
+  "default_port": 8000,
+  "required_env": ["MODEL", "PORT"],
+  "optional_env": ["MAX_MODEL_LEN", "GPU_MEMORY_UTILIZATION", "DTYPE", "ENFORCE_EAGER"],
+  "default_env": {},
+  "gpu_min": 1,
+  "tags": ["chat", "vllm", "openai"]
+}

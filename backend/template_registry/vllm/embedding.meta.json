@@ -1,0 +1,13 @@
+{
+  "name": "vllm-embedding",
+  "docker": "vllm/vllm-openai:latest",
+  "type": "embedding",
+  "description": "vLLM Embedding 推理服务, 支持 OpenAI /v1/embeddings 接口",
+  "support_models": ["bge", "text-embedding", "gte"],
+  "default_port": 8001,
+  "required_env": ["MODEL", "PORT"],
+  "optional_env": ["TRUST_REMOTE_CODE"],
+  "default_env": {},
+  "gpu_min": 1,
+  "tags": ["embedding", "vllm"]
+}

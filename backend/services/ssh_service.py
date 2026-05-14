@@ -1,8 +1,24 @@
-import paramiko
+import json
 import logging
 import os
+import paramiko
+import shlex
+import time
+from typing import Optional
 
 logger = logging.getLogger(__name__)
+
+# Shell snippet run inside container/pod: resolve PID for chat or embedding OpenAI-compatible servers.
+INFERENCE_PGREP_INNER_SH = (
+    'p=""; '
+    "command -v pgrep >/dev/null 2>&1 && "
+    'p=$(pgrep -fo openai.api_server 2>/dev/null || true); '
+    '[ -z "$p" ] && p=$(pgrep -fo vllm.entrypoints.openai.api_server 2>/dev/null || true); '
+    '[ -z "$p" ] && p=$(pgrep -fo vllm.entrypoints.openai.embedding_server 2>/dev/null || true); '
+    '[ -z "$p" ] && p=$(pgrep -fo openai_embedding_server 2>/dev/null || true); '
+    '[ -z "$p" ] && p=$(pgrep -fo embedding_server 2>/dev/null || true); '
+    '[ -n "$p" ] && [ -r "/proc/$p/cmdline" ] && tr "\\0" "\\n" < "/proc/$p/cmdline" || true'
+)
 
 
 class SSHService:
@@ -393,21 +409,553 @@ class SSHService:
             )
             image = img_out.strip() or "unknown"
 
+            pod_ip = ""
+            _, raw_inspect, _ = self.exec_command(
+                f"crictl inspect {container_id} 2>/dev/null",
+                timeout=20,
+            )
+            if raw_inspect.strip():
+                try:
+                    import json as _json
+                    d_ins = _json.loads(raw_inspect)
+                    st = d_ins.get("status", {})
+                    net = st.get("network", {})
+                    addrs = net.get("ipAddresses") or []
+                    if isinstance(addrs, list) and addrs:
+                        pod_ip = addrs[0] if isinstance(addrs[0], str) else addrs[0].get("ip", "")
+                    elif net.get("ip"):
+                        pod_ip = str(net["ip"])
+                except Exception:
+                    pass
+
             return {
                 "name": container_name,
                 "image": image,
                 "env": env_list,
                 "model_path": model_path,
                 "port": port,
+                "internal_listen_port": port,
+                "published_ports": {},
+                "network_mode": "k8s_containerd",
+                "container_ipv4": pod_ip,
+                "pod_ip": pod_ip,
                 "gpus": gpus,
                 "running": True,
                 "status": "running",
                 "mounts": [],
                 "command": [],
+                "entrypoint": [],
+                "argv": [],
             }
         except Exception as e:
             logger.error(f"检查 K8s 容器失败: {str(e)}")
             return None
+
+    @staticmethod
+    def _pick_pod_container_name(containers_spec: list, name_hint: str) -> str:
+        if not containers_spec:
+            return ""
+        hint_l = (name_hint or "").strip().lower()
+        for c in containers_spec:
+            cn = (c.get("name") or "").strip()
+            if hint_l and hint_l in cn.lower():
+                return cn
+        for keyword in ("inference", "worker", "model", "serve", "main", "api"):
+            for c in containers_spec:
+                cn = (c.get("name") or "").lower()
+                if keyword in cn:
+                    return c.get("name") or ""
+        return str(containers_spec[0].get("name") or "")
+
+    def _score_pod_match(self, hint: str, meta: dict, pname: str) -> int:
+        if not pname or not hint:
+            return 0
+        hint_l = hint.lower()
+        pname_l = pname.lower()
+        score = 0
+        if pname == hint:
+            score = 100
+        elif pname.startswith(hint + "-"):
+            score = 95
+        elif hint in pname:
+            score = 80
+        elif hint_l in pname_l:
+            score = 70
+        labels = meta.get("labels") or {}
+        for lk in ("app", "app.kubernetes.io/name", "k8s-app", "das-service", "service"):
+            lv = labels.get(lk)
+            if not lv:
+                continue
+            if lv == hint or hint in str(lv):
+                score = max(score, 88)
+            elif hint_l in str(lv).lower():
+                score = max(score, 68)
+        if score > 0:
+            return score
+
+        # Fallback: hyphen tokens + "embedding" alias (hb/k8s pod names often omit full hint).
+        tokens = [t for t in hint_l.replace("_", "-").split("-") if len(t) >= 4]
+        if "embedding" in hint_l and "embedding" not in tokens:
+            tokens.append("embedding")
+        dedup: list[str] = []
+        for t in tokens:
+            if t not in dedup:
+                dedup.append(t)
+        acc = 0
+        for t in dedup:
+            if t in pname_l:
+                acc += 38
+        for t in dedup:
+            for _lk, lv in labels.items():
+                if isinstance(lv, str) and t in lv.lower():
+                    acc += 42
+                    break
+        return min(acc, 80)
+
+    def kubectl_find_running_pod(self, name_hint: str) -> Optional[dict]:
+        """
+        Find a Running pod across namespaces whose name or labels match name_hint.
+        Requires kubectl + credentials on the SSH host.
+        """
+        hint = (name_hint or "").strip()
+        if not hint:
+            return None
+        cmd = "kubectl get pods -A -o json"
+        exit_code, output, stderr = self.exec_command(cmd, timeout=90)
+        if exit_code != 0:
+            logger.warning(
+                "kubectl get pods failed hint=%r exit=%s stderr=%s",
+                hint,
+                exit_code,
+                (stderr or "")[:400],
+            )
+            return None
+        if not (output or "").strip():
+            logger.warning("kubectl get pods empty output hint=%r", hint)
+            return None
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            return None
+        best: Optional[dict] = None
+        best_score = 0
+        for item in data.get("items") or []:
+            meta = item.get("metadata") or {}
+            status = item.get("status") or {}
+            if status.get("phase") != "Running":
+                continue
+            pname = meta.get("name") or ""
+            sc = self._score_pod_match(hint, meta, pname)
+            if sc <= 0:
+                continue
+            spec = item.get("spec") or {}
+            containers_spec = spec.get("containers") or []
+            cname = self._pick_pod_container_name(containers_spec, hint)
+            if sc > best_score:
+                best_score = sc
+                best = {
+                    "namespace": meta.get("namespace") or "default",
+                    "pod_name": pname,
+                    "container_name": cname,
+                }
+        if best is None:
+            logger.warning(
+                "kubectl_find_running_pod: no Running pod matched hint=%r (parsed OK)",
+                hint,
+            )
+        return best
+
+    def docker_find_container_for_deploy(self, name_hint: str, host_port: int) -> Optional[str]:
+        """
+        When docker inspect(service_name) fails and kubectl finds no pod, pick a running
+        container by published host port (e.g. :42002->...) plus name/image hint scoring.
+        """
+        hint = (name_hint or "").strip()
+        hp = int(host_port) if host_port else 0
+        names_publish: list[str] = []
+        if hp > 0:
+            for filt in (f"publish={hp}/tcp", f"publish={hp}"):
+                ec, out, _ = self.exec_command(
+                    f"docker ps --filter {shlex.quote(filt)} --format '{{{{.Names}}}}'",
+                    timeout=25,
+                )
+                if ec == 0 and (out or "").strip():
+                    names_publish = [ln.strip() for ln in out.splitlines() if ln.strip()]
+                    if names_publish:
+                        break
+        if names_publish:
+            if len(names_publish) == 1:
+                return names_publish[0]
+            best_n: Optional[str] = None
+            best_sc = -1
+            for pname in names_publish:
+                sc = self._score_pod_match(hint, {}, pname)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_n = pname
+            return best_n or names_publish[0]
+
+        containers = self.list_containers()
+        best: Optional[str] = None
+        best_key = (-1, -1)
+        hint_l = hint.lower()
+        for c in containers:
+            pname = (c.get("name") or "").strip()
+            if not pname:
+                continue
+            ports = (c.get("ports") or "").strip()
+            image_l = (c.get("image") or "").lower()
+            port_hit = hp > 0 and f":{hp}->" in ports
+            sc = self._score_pod_match(hint, {}, pname)
+            img_boost = False
+            for tok in ("embedding", "embed", "bge"):
+                if tok in hint_l and tok in image_l:
+                    img_boost = True
+                    sc = max(sc, 48)
+                    break
+            if not port_hit and sc <= 0:
+                continue
+            tier = 2 if port_hit else 1
+            adj = sc + (8 if img_boost else 0)
+            key = (tier, adj)
+            if key > best_key:
+                best_key = key
+                best = pname
+        return best
+
+    def exec_crictl_container_inference_argv(self, container_id: str) -> Optional[list[str]]:
+        """Same as docker exec pgrep path, but for containerd (crictl) workloads."""
+        if not (container_id or "").strip():
+            return None
+        cid = shlex.quote(container_id.strip())
+        inner = INFERENCE_PGREP_INNER_SH
+        cmd = f"crictl exec {cid} sh -c {shlex.quote(inner)}"
+        try:
+            exit_code, output, _ = self.exec_command(cmd, timeout=30)
+            if exit_code != 0 or not (output or "").strip():
+                return None
+            parts = [ln.strip() for ln in output.strip().split("\n") if ln.strip()]
+            return parts if len(parts) >= 3 else None
+        except Exception as e:
+            logger.debug("exec_crictl_container_inference_argv failed: %s", e)
+            return None
+
+    def crictl_pick_container_for_hint(self, name_hint: str, _host_port: int) -> Optional[str]:
+        """
+        Find a Running containerd (Kubernetes) container whose pod name / labels match hint.
+        Used when docker+kubectl paths miss but GPU scan showed a containerd workload.
+        """
+        hint = (name_hint or "").strip()
+        exit_code, output, _ = self.exec_command(
+            "crictl ps --state Running -o json 2>/dev/null",
+            timeout=45,
+        )
+        if exit_code != 0 or not (output or "").strip():
+            return None
+        try:
+            data = json.loads(output)
+        except json.JSONDecodeError:
+            return None
+        items = data.get("containers") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            return None
+        best_id: Optional[str] = None
+        best_sc = -1
+        hint_l = hint.lower()
+        for c in items:
+            cid = (c.get("id") or "").strip()
+            if not cid:
+                continue
+            labels = dict(c.get("labels") or {})
+            meta = c.get("metadata") or {}
+            cname = (meta.get("name") or "").strip()
+            pod_name = (
+                labels.get("io.kubernetes.pod.name")
+                or labels.get("io.kubernetes.cri.pod-name")
+                or ""
+            )
+            pname = (pod_name or cname or "").strip() or cid[:12]
+            sc = self._score_pod_match(hint, {"labels": labels}, pname)
+            image_raw = c.get("imageRef") or c.get("image")
+            if isinstance(image_raw, dict):
+                image_ref = str(image_raw.get("image") or "").lower()
+            else:
+                image_ref = str(image_raw or "").lower()
+            for tok in ("embedding", "embed", "bge"):
+                if tok in hint_l and tok in image_ref:
+                    sc = max(sc, 52)
+                    break
+            if sc <= 0:
+                continue
+            if sc > best_sc:
+                best_sc = sc
+                best_id = cid
+        return best_id
+
+    def kubectl_pod_runtime_inspect(
+        self,
+        namespace: str,
+        pod_name: str,
+        container_name: str,
+    ) -> Optional[dict]:
+        """
+        Build a dict aligned with docker inspect_container() for merge_inference_flags /
+        resolve_effective_port (K8s workload).
+        """
+        ns = shlex.quote(namespace)
+        pn = shlex.quote(pod_name)
+        cmd = f"kubectl get pod -n {ns} {pn} -o json 2>/dev/null"
+        exit_code, output, _ = self.exec_command(cmd, timeout=45)
+        if exit_code != 0 or not (output or "").strip():
+            return None
+        try:
+            pod = json.loads(output)
+        except json.JSONDecodeError:
+            return None
+        spec = pod.get("spec") or {}
+        status = pod.get("status") or {}
+        phase = status.get("phase") or ""
+        running = phase == "Running"
+        containers_spec = spec.get("containers") or []
+        cname = container_name or self._pick_pod_container_name(containers_spec, pod_name)
+        sel = None
+        for c in containers_spec:
+            if c.get("name") == cname:
+                sel = c
+                break
+        if sel is None and containers_spec:
+            sel = containers_spec[0]
+            cname = sel.get("name") or cname
+        if sel is None:
+            return None
+
+        env_list: list[str] = []
+        env_dict: dict[str, str] = {}
+        for e in sel.get("env") or []:
+            ek = e.get("name")
+            if not ek:
+                continue
+            ev = e.get("value")
+            if ev is None:
+                env_list.append(f"{ek}=")
+                env_dict[ek] = ""
+            else:
+                env_list.append(f"{ek}={ev}")
+                env_dict[ek] = ev
+
+        cmd_list = list(sel.get("command") or [])
+        args_list = list(sel.get("args") or [])
+        argv = cmd_list + args_list
+
+        internal_listen_port = None
+        for line in env_list:
+            if line.startswith("PORT="):
+                try:
+                    internal_listen_port = int(line.split("=", 1)[1])
+                except (ValueError, TypeError):
+                    pass
+                break
+        if internal_listen_port is None:
+            for p in sel.get("ports") or []:
+                cp = p.get("containerPort")
+                if cp is not None:
+                    try:
+                        internal_listen_port = int(cp)
+                        break
+                    except (TypeError, ValueError):
+                        pass
+
+        gpus: list = []
+        cuda_val = env_dict.get("CUDA_VISIBLE_DEVICES", "") or env_dict.get("NVIDIA_VISIBLE_DEVICES", "")
+        if cuda_val and cuda_val != "all":
+            gpus = [x.strip() for x in cuda_val.split(",") if x.strip()]
+
+        host_network = bool(spec.get("hostNetwork"))
+        network_mode = "host" if host_network else "k8s"
+
+        pod_ip = status.get("podIP") or ""
+
+        published_ports: dict[str, int] = {}
+        port_bindings_detail: list = []
+
+        port_val = None
+        if published_ports:
+            port_val = next(iter(published_ports.values()))
+        if port_val is None:
+            port_val = internal_listen_port
+
+        meta = pod.get("metadata") or {}
+        uid = meta.get("uid") or ""
+
+        return {
+            "name": pod_name,
+            "id": uid[:12] if uid else "",
+            "image": sel.get("image") or "",
+            "status": phase or "unknown",
+            "running": running,
+            "created_at": meta.get("creationTimestamp", "") or "",
+            "gpus": gpus,
+            "port": port_val,
+            "internal_listen_port": internal_listen_port,
+            "published_ports": published_ports,
+            "port_bindings_detail": port_bindings_detail,
+            "network_mode": network_mode,
+            "container_ipv4": pod_ip,
+            "env": env_list,
+            "mounts": [],
+            "command": args_list,
+            "entrypoint": cmd_list,
+            "argv": argv,
+            "model_path": env_dict.get("MODEL") or "",
+            "model_name_from_host": None,
+            "k8s_namespace": namespace,
+            "k8s_pod": pod_name,
+            "k8s_container": cname,
+        }
+
+    def exec_k8s_container_inference_argv(
+        self,
+        namespace: str,
+        pod_name: str,
+        container_name: str,
+    ) -> Optional[list[str]]:
+        """Same as docker-side pgrep+cmdline, via kubectl exec."""
+        inner = INFERENCE_PGREP_INNER_SH
+        ns = shlex.quote(namespace)
+        pn = shlex.quote(pod_name)
+        base = f"kubectl exec -n {ns} {pn}"
+        cn = (container_name or "").strip()
+        if cn:
+            base += f" -c {shlex.quote(cn)}"
+        remote = f"{base} -- sh -c {shlex.quote(inner)}"
+        try:
+            exit_code, output, _ = self.exec_command(remote, timeout=45)
+            if exit_code != 0 or not (output or "").strip():
+                return None
+            parts = [ln.strip() for ln in output.strip().split("\n") if ln.strip()]
+            return parts if len(parts) >= 3 else None
+        except Exception as e:
+            logger.debug("exec_k8s_container_inference_argv failed: %s", e)
+            return None
+
+    def remote_curl_post_json(
+        self,
+        url: str,
+        payload: dict,
+        bearer_token: str = "",
+        insecure: bool = False,
+        timeout_sec: int = 45,
+    ) -> tuple[int, str, float]:
+        """POST JSON to URL using curl on the remote host (via SSH)."""
+        import time
+        import uuid
+
+        rid = uuid.uuid4().hex[:12]
+        remote_path = f"/tmp/lg_probe_{rid}.json"
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        try:
+            self.upload_content(body, remote_path)
+        except Exception as e:
+            logger.warning("remote_curl_post_json upload failed: %s", e)
+            return 0, str(e), 0.0
+
+        uq = shlex.quote(url)
+        rp = shlex.quote(remote_path)
+        auth = ""
+        if bearer_token:
+            auth = f"-H {shlex.quote('Authorization: Bearer ' + bearer_token)} "
+        kflag = "-k " if insecure else ""
+        cmd = (
+            f"CODE=$(curl -sS {kflag}--connect-timeout 12 --max-time {timeout_sec} "
+            f"-o /dev/null -w '%{{http_code}}' -X POST {uq} "
+            f"-H 'Content-Type: application/json' {auth}"
+            f"--data-binary @{rp}); "
+            f"rm -f {rp}; "
+            f"echo \"$CODE\""
+        )
+        start = time.time()
+        _ec, out, err = self.exec_command(cmd, timeout=timeout_sec + 25)
+        elapsed_ms = (time.time() - start) * 1000
+        raw = (out or "").strip()
+        msg = (err or "").strip()
+        tail = raw.split("\n")[-1].strip() if raw else ""
+        try:
+            code = int(tail)
+        except ValueError:
+            code = 0
+            if not msg:
+                msg = tail or "curl failed"
+        return code, msg, elapsed_ms
+
+    def remote_curl_get(
+        self,
+        url: str,
+        bearer_token: str = "",
+        insecure: bool = False,
+        timeout_sec: int = 20,
+    ) -> tuple[int, str, float]:
+        """GET URL via curl on remote host; returns (http_code, stderr_or_msg, elapsed_ms)."""
+        import time
+
+        uq = shlex.quote(url)
+        auth = ""
+        if bearer_token:
+            auth = f"-H {shlex.quote('Authorization: Bearer ' + bearer_token)} "
+        kflag = "-k " if insecure else ""
+        cmd = (
+            f"CODE=$(curl -sS {kflag}--connect-timeout 10 --max-time {timeout_sec} "
+            f"-o /dev/null -w '%{{http_code}}' -X GET {uq} {auth}); "
+            f"echo \"$CODE\""
+        )
+        start = time.time()
+        _ec, out, err = self.exec_command(cmd, timeout=timeout_sec + 15)
+        elapsed_ms = (time.time() - start) * 1000
+        raw = (out or "").strip()
+        msg = (err or "").strip()
+        tail = raw.split("\n")[-1].strip() if raw else ""
+        try:
+            code = int(tail)
+        except ValueError:
+            code = 0
+            if not msg:
+                msg = tail or "curl GET failed"
+        return code, msg, elapsed_ms
+
+    def remote_curl_get_with_body(
+        self,
+        url: str,
+        bearer_token: str = "",
+        insecure: bool = False,
+        timeout_sec: int = 25,
+    ) -> tuple[int, str, float]:
+        """GET URL on remote host; returns (http_code, response_body, elapsed_ms)."""
+        import time
+
+        uq = shlex.quote(url)
+        auth = ""
+        if bearer_token:
+            auth = f"-H {shlex.quote('Authorization: Bearer ' + bearer_token)} "
+        kflag = "-k " if insecure else ""
+        sep = "__LGHC_BODY_CODE_SEP__"
+        cmd = (
+            f"curl -sS {kflag}--connect-timeout 10 --max-time {timeout_sec} "
+            f"-X GET {uq} {auth}"
+            f"-w '\\n{sep}\\n%{{http_code}}'"
+        )
+        start = time.time()
+        _ec, raw, err = self.exec_command(cmd, timeout=timeout_sec + 20)
+        elapsed_ms = (time.time() - start) * 1000
+        text = raw or ""
+        if sep not in text:
+            return 0, (text.strip() or err or "").strip(), elapsed_ms
+        body_part, rest = text.rsplit(sep, 1)
+        body = body_part.strip()
+        tail = rest.strip().splitlines()[-1].strip() if rest.strip() else ""
+        try:
+            code = int(tail)
+        except ValueError:
+            code = 0
+        return code, body, elapsed_ms
 
     def read_remote_file(self, remote_path):
         """读取远程文件内容"""
@@ -495,22 +1043,52 @@ class SSHService:
                 if visible and visible != "all":
                     gpus = [x.strip() for x in visible.split(",") if x.strip()]
 
-            # Extract port information
+            # Internal listener port from env (container-side)
+            internal_listen_port = None
+            for env in env_vars:
+                if env.startswith("PORT="):
+                    try:
+                        internal_listen_port = int(env.split("=", 1)[1])
+                    except (ValueError, TypeError):
+                        pass
+                    break
+
+            # Published ports: container TCP port -> host port (+ HostIp for reachability)
+            published_ports = {}
+            port_bindings_detail = []
+            port_bindings = host_config.get("PortBindings") or {}
+            for container_port_key, bindings in port_bindings.items():
+                if not bindings:
+                    continue
+                inner = container_port_key.split("/")[0].strip()
+                for b in bindings:
+                    hp = (b or {}).get("HostPort")
+                    hip = (b or {}).get("HostIp") or "0.0.0.0"
+                    if hp and inner.isdigit():
+                        published_ports[inner] = int(hp)
+                        port_bindings_detail.append({
+                            "container_port": inner,
+                            "host_port": int(hp),
+                            "host_ip": hip,
+                        })
+
+            # Legacy single port: prefer first published host port, else internal env port
             port = None
-            port_bindings = host_config.get("PortBindings", {})
-            if port_bindings:
-                for host_port_info in port_bindings.values():
-                    if host_port_info and len(host_port_info) > 0:
-                        port = int(host_port_info[0].get("HostPort", "0"))
-                        if port:
-                            break
-            # Fallback: extract PORT from environment variables
+            if published_ports:
+                port = next(iter(published_ports.values()))
             if port is None:
-                env_vars = config.get("Env", [])
-                for env in env_vars:
-                    if env.startswith("PORT="):
-                        port = int(env.split("=", 1)[1])
-                        break
+                port = internal_listen_port
+
+            network_mode = host_config.get("NetworkMode") or ""
+
+            container_ipv4 = ""
+            ns = c.get("NetworkSettings") or {}
+            nets = ns.get("Networks") or {}
+            for _net_name, net_conf in nets.items():
+                ip = (net_conf or {}).get("IPAddress") or ""
+                if ip and ip != "":
+                    container_ipv4 = ip
+                    break
 
             # Extract model path from mounts (both /opt/models/ and /workspace/)
             # Containers may have multiple mounts; skip auxiliary ones like logs/cache/tmp
@@ -531,6 +1109,10 @@ class SSHService:
                     model_name_from_host = source.rstrip("/").split("/")[-1]
                     break
 
+            entrypoint = config.get("Entrypoint") or []
+            cmd_list = config.get("Cmd") or []
+            argv = list(entrypoint) + list(cmd_list)
+
             return {
                 "name": c.get("Name", "").lstrip("/"),
                 "id": c.get("Id", "")[:12],
@@ -540,9 +1122,16 @@ class SSHService:
                 "created_at": c.get("Created", ""),
                 "gpus": gpus,
                 "port": port,
+                "internal_listen_port": internal_listen_port,
+                "published_ports": published_ports,
+                "port_bindings_detail": port_bindings_detail,
+                "network_mode": network_mode,
+                "container_ipv4": container_ipv4,
                 "env": config.get("Env", []),
                 "mounts": mounts,
-                "command": config.get("Cmd", []),
+                "command": cmd_list,
+                "entrypoint": list(entrypoint),
+                "argv": argv,
                 "model_path": model_path,
                 "model_name_from_host": model_name_from_host,
             }

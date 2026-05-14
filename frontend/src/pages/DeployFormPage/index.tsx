@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Form, Select, Input, InputNumber, message, Modal, Card, Progress, Tag, Button, Table } from 'antd';
-import { Rocket, FileText, Terminal, Cpu, Server as ServerIcon, Layers, CheckCircle, AlertCircle, Loader2, RefreshCw } from 'lucide-react';
-import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl } from '../../api';
-import type { Server, Model, GpuInfo, Deployment } from '../../types';
+import { Form, Select, Input, InputNumber, message, Modal, Card, Progress, Tag, Button, Table, Switch, Tooltip, Alert } from 'antd';
+import { Rocket, FileText, Terminal, Cpu, Server as ServerIcon, Layers, CheckCircle, AlertCircle, Loader2, RefreshCw, Code, Activity, Copy } from 'lucide-react';
+import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl } from '../../api';
+import type { Server, Model, GpuInfo, Deployment, TemplateInfo, DeploymentCurlResponse } from '../../types';
 
 const { Option } = Select;
 
@@ -26,9 +26,7 @@ const deploySteps: Record<string, { label: string; icon: React.ReactNode }> = {
   check_gpu: { label: '校验 GPU', icon: <Cpu size={14} /> },
   check_port: { label: '检查端口', icon: <ServerIcon size={14} /> },
   check_model: { label: '检查模型', icon: <Layers size={14} /> },
-  sync_model: { label: '打包模型', icon: <Layers size={14} /> },
-  upload_model: { label: '上传模型', icon: <ServerIcon size={14} /> },
-  extract_model: { label: '解压模型', icon: <Layers size={14} /> },
+  sync_model: { label: '同步模型 (rsync)', icon: <Layers size={14} /> },
   sync_model_done: { label: '模型就绪', icon: <CheckCircle size={14} /> },
   check_model_done: { label: '模型就绪', icon: <CheckCircle size={14} /> },
   sync_key: { label: '同步 Key', icon: <FileText size={14} /> },
@@ -38,6 +36,12 @@ const deploySteps: Record<string, { label: string; icon: React.ReactNode }> = {
   done: { label: '部署成功', icon: <CheckCircle size={14} /> },
   failed: { label: '部署失败', icon: <AlertCircle size={14} /> },
 };
+
+const serviceTypeOptions = [
+  { label: 'Chat', value: 'chat' },
+  { label: 'Embedding', value: 'embedding' },
+  { label: 'Rerank', value: 'rerank' },
+];
 
 const DeployFormPage: React.FC = () => {
   const [form] = Form.useForm();
@@ -63,6 +67,21 @@ const DeployFormPage: React.FC = () => {
   const [deployMessage, setDeployMessage] = useState('');
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // v0.0.3 new state
+  const [templates, setTemplates] = useState<TemplateInfo[]>([]);
+  const [selectedTemplate, setSelectedTemplate] = useState<string>('');
+  const [selectedServiceType, setSelectedServiceType] = useState<string>('chat');
+  const [apiKey, setApiKey] = useState<string>('');
+  const [protocol, setProtocol] = useState<string>('http');
+  const [consulHost, setConsulHost] = useState<string>('consul.internal');
+  const [consulPort, setConsulPort] = useState<number>(8500);
+  const [allowConsul, setAllowConsul] = useState<boolean>(false);
+  const [autoDetectAcl, setAutoDetectAcl] = useState<boolean>(true);
+  const [detectingAcl, setDetectingAcl] = useState(false);
+  const [curlModalOpen, setCurlModalOpen] = useState(false);
+  const [curlCommand, setCurlCommand] = useState('');
+  const [curlPayload, setCurlPayload] = useState<DeploymentCurlResponse | null>(null);
+
   useEffect(() => {
     if (logEndRef.current) {
       logEndRef.current.scrollIntoView({ behavior: 'smooth' });
@@ -71,6 +90,7 @@ const DeployFormPage: React.FC = () => {
 
   useEffect(() => {
     fetchData();
+    fetchTemplates();
   }, []);
 
   useEffect(() => {
@@ -141,6 +161,15 @@ const DeployFormPage: React.FC = () => {
     }
   };
 
+  const fetchTemplates = async () => {
+    try {
+      const res = await getTemplates();
+      setTemplates(res.data.templates || []);
+    } catch (e) {
+      // Templates may not be available yet
+    }
+  };
+
   const handleServerChange = async (serverId: number) => {
     setSelectedServerId(serverId);
     try {
@@ -156,6 +185,68 @@ const DeployFormPage: React.FC = () => {
     const selected = imageVersions.find((img) => img.id === imageId);
     if (selected) {
       form.setFieldsValue({ image: selected.image_url });
+    }
+  };
+
+  const handleTemplateChange = (value: string) => {
+    setSelectedTemplate(value);
+    const tpl = templates.find((t) => t.name === value);
+    if (tpl) {
+      setSelectedServiceType(tpl.metadata.type || 'chat');
+      form.setFieldsValue({ port: tpl.metadata.default_port || 34001 });
+    }
+  };
+
+  const handleDetectConsulAcl = async () => {
+    if (!consulHost) {
+      message.warning('请先输入 Consul 地址');
+      return;
+    }
+    setDetectingAcl(true);
+    try {
+      const res = await detectConsulAcl(consulHost, consulPort);
+      if (res.data.success) {
+        message.success('成功检测到 Consul ACL Token');
+      } else {
+        message.info('未能自动检测，将使用默认 Token');
+      }
+    } catch (e) {
+      message.warning('检测失败，将使用默认 Token');
+    } finally {
+      setDetectingAcl(false);
+    }
+  };
+
+  const handleShowCurl = async (id: number) => {
+    try {
+      const res = await getDeploymentCurl(id);
+      const data = res.data as DeploymentCurlResponse;
+      setCurlPayload(data);
+      setCurlCommand(data.curl);
+      setCurlModalOpen(true);
+    } catch (e) {
+      message.error('获取 CURL 命令失败');
+    }
+  };
+
+  const handleHealthCheck = async (id: number) => {
+    try {
+      const res = await triggerHealthCheck(id);
+      const hc = res.data.health_check;
+      const status = hc?.status;
+      const reach = hc?.reachability;
+      if (status === 'healthy') {
+        if (reach === 'internal') {
+          message.warning(hc?.error || '健康（仅节点内可达），平台到外部的访问路径不通或未放行');
+        } else {
+          message.success('服务健康检查通过');
+        }
+      } else {
+        message.warning(`服务状态: ${status}`);
+      }
+      fetchData();
+    } catch (e: any) {
+      message.error(`健康检查失败: ${e.response?.data?.detail || '未知错误'}`);
     }
   };
 
@@ -177,6 +268,14 @@ const DeployFormPage: React.FC = () => {
         image: values.image,
         port: values.port,
         gpus: selectedGpus.join(','),
+        // v0.0.3 new fields
+        template_name: selectedTemplate,
+        service_type: selectedServiceType,
+        api_key: apiKey,
+        protocol: protocol,
+        consul_host: consulHost,
+        consul_port: consulPort,
+        allow_consul: allowConsul,
       });
       startProgressPolling(res.data.id);
     } catch (e: any) {
@@ -235,6 +334,13 @@ const DeployFormPage: React.FC = () => {
 
   const latestImage = imageVersions.find((img) => img.is_latest === 1);
 
+  // Group templates by category
+  const templatesByCategory = templates.reduce<Record<string, TemplateInfo[]>>((acc, tpl) => {
+    if (!acc[tpl.category]) acc[tpl.category] = [];
+    acc[tpl.category].push(tpl);
+    return acc;
+  }, {});
+
   const columns = [
     {
       title: '服务名',
@@ -268,6 +374,19 @@ const DeployFormPage: React.FC = () => {
       ),
     },
     {
+      title: '类型',
+      dataIndex: 'service_type',
+      key: 'service_type',
+      render: (type: string) => {
+        const colors: Record<string, string> = {
+          chat: 'blue',
+          embedding: 'green',
+          rerank: 'orange',
+        };
+        return <Tag color={colors[type] || 'default'}>{type}</Tag>;
+      },
+    },
+    {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
@@ -288,13 +407,19 @@ const DeployFormPage: React.FC = () => {
       title: '操作',
       key: 'action',
       render: (_: any, record: Deployment) => (
-        <span>
-          <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => handleViewYaml(record.id)}>
-            YAML
-          </Button>
-          <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record.id)}>
-            日志
-          </Button>
+        <span className="flex flex-wrap gap-1">
+          <Tooltip title="查看配置">
+            <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => handleViewYaml(record.id)} />
+          </Tooltip>
+          <Tooltip title="日志">
+            <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record.id)} />
+          </Tooltip>
+          <Tooltip title="健康检查">
+            <Button type="text" size="small" icon={<Activity size={14} />} onClick={() => handleHealthCheck(record.id)} />
+          </Tooltip>
+          <Tooltip title="CURL">
+            <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
+          </Tooltip>
         </span>
       ),
     },
@@ -377,6 +502,36 @@ const DeployFormPage: React.FC = () => {
               <Input placeholder="选择镜像版本或手动输入地址" />
             </Form.Item>
 
+            {/* v0.0.3: Template Selector */}
+            <div className="grid grid-cols-2 gap-x-6">
+              <Form.Item label="部署模板">
+                <Select
+                  placeholder="选择部署模板"
+                  value={selectedTemplate}
+                  onChange={handleTemplateChange}
+                  allowClear
+                >
+                  {Object.entries(templatesByCategory).map(([category, tpls]) => (
+                    <Select.OptGroup key={category} label={category}>
+                      {tpls.map((t) => (
+                        <Option key={t.name} value={t.name}>
+                          {t.metadata.name} ({t.metadata.type})
+                        </Option>
+                      ))}
+                    </Select.OptGroup>
+                  ))}
+                </Select>
+              </Form.Item>
+
+              <Form.Item label="服务类型">
+                <Select
+                  value={selectedServiceType}
+                  onChange={setSelectedServiceType}
+                  options={serviceTypeOptions}
+                />
+              </Form.Item>
+            </div>
+
             <Form.Item name="gpus" label="GPU 选择">
               <Select
                 mode="multiple"
@@ -391,9 +546,72 @@ const DeployFormPage: React.FC = () => {
               </Select>
             </Form.Item>
 
-            <Form.Item name="port" label="Port" rules={[{ required: true, message: '请输入端口号' }]}>
-              <InputNumber min={10000} max={65535} style={{ width: '100%' }} placeholder="例: 34001" />
+            <div className="grid grid-cols-2 gap-x-6">
+              <Form.Item name="port" label="Port" rules={[{ required: true, message: '请输入端口号' }]}>
+                <InputNumber min={10000} max={65535} style={{ width: '100%' }} placeholder="例: 34001" />
+              </Form.Item>
+
+              <Form.Item label="协议">
+                <Select value={protocol} onChange={setProtocol}>
+                  <Option value="http">HTTP</Option>
+                  <Option value="https">HTTPS</Option>
+                </Select>
+              </Form.Item>
+            </div>
+
+            <Form.Item label="API Key (可选)">
+              <Input.Password value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="输入 API Key 用于服务认证" />
             </Form.Item>
+
+            {/* v0.0.3: Consul Config */}
+            <div className="p-4 rounded-xl mb-4" style={{ background: '#F5F7FB' }}>
+              <div className="flex items-center justify-between mb-3">
+                <span className="text-sm font-medium" style={{ color: '#374151' }}>Consul 注册</span>
+                <Switch checked={allowConsul} onChange={setAllowConsul} />
+              </div>
+              {allowConsul && (
+                <div className="space-y-3">
+                  <div className="grid grid-cols-2 gap-x-4">
+                    <div>
+                      <label className="text-xs text-gray-500 mb-1 block">Consul Host</label>
+                      <Input
+                        value={consulHost}
+                        onChange={(e) => setConsulHost(e.target.value)}
+                        placeholder="consul.internal"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-xs text-gray-500 mb-1 block">Consul Port</label>
+                      <InputNumber
+                        value={consulPort}
+                        onChange={(v) => setConsulPort(v || 8500)}
+                        style={{ width: '100%' }}
+                        min={1}
+                        max={65535}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <label className="text-xs text-gray-500">自动检测 ACL Token</label>
+                    <Switch
+                      size="small"
+                      checked={autoDetectAcl}
+                      onChange={setAutoDetectAcl}
+                    />
+                  </div>
+                  {autoDetectAcl && (
+                    <Button
+                      size="small"
+                      loading={detectingAcl}
+                      onClick={handleDetectConsulAcl}
+                      className="w-full"
+                    >
+                      检测 Consul ACL Token
+                    </Button>
+                  )}
+                </div>
+              )}
+            </div>
 
             <Form.Item>
               <Button type="primary" onClick={handleDeploy} loading={deploying} className="!px-8">
@@ -528,7 +746,7 @@ const DeployFormPage: React.FC = () => {
         title={
           <div className="flex items-center gap-2">
             <FileText size={18} className="text-primary" />
-            <span>deploy_chat.yaml</span>
+            <span>部署配置</span>
           </div>
         }
         open={yamlModalOpen}
@@ -584,6 +802,76 @@ const DeployFormPage: React.FC = () => {
           })}
           <div ref={logEndRef} />
         </div>
+      </Modal>
+
+      {/* CURL Modal */}
+      <Modal
+        title={
+          <div className="flex items-center gap-2">
+            <Code size={18} className="text-primary" />
+            <span>CURL 命令</span>
+          </div>
+        }
+        open={curlModalOpen}
+        onCancel={() => { setCurlModalOpen(false); setCurlPayload(null); }}
+        footer={[
+          <Button key="copy" icon={<Copy size={14} />} onClick={() => { navigator.clipboard.writeText(curlCommand); message.success('已复制到剪贴板'); }}>
+            复制
+          </Button>,
+        ]}
+        width={760}
+      >
+        <div className="mt-2 space-y-3">
+          {curlPayload?.runtime?.external_access_note && (
+            <Alert
+              type="warning"
+              showIcon
+              message="端口与网络可达性（外网未必可访问）"
+              description={curlPayload.runtime.external_access_note}
+            />
+          )}
+          {!curlPayload?.runtime && (
+            <Alert
+              type="info"
+              showIcon
+              message="未从运行环境读取配置"
+              description="Docker 容器不存在或未运行，且未能通过 kubectl 匹配到 Running Pod（需 SSH 节点已配置 kubectl 与集群权限）。以下为平台登记信息生成的示例 curl。"
+            />
+          )}
+          <div className="flex flex-wrap gap-2 items-center">
+            <Tag>
+              {curlPayload?.meta_source === 'kubernetes'
+                ? '来源: Kubernetes Pod'
+                : curlPayload?.meta_source === 'container'
+                  ? '来源: Docker 容器'
+                  : '来源: 数据库'}
+            </Tag>
+            <Tag color={curlPayload?.protocol === 'https' ? 'orange' : 'blue'}>{curlPayload?.protocol?.toUpperCase() || 'HTTP'}</Tag>
+            {curlPayload?.runtime?.host_network && <Tag color="geekblue">host 网络</Tag>}
+            {curlPayload?.runtime?.port_mapped && <Tag color="purple">Docker 端口映射</Tag>}
+            {curlPayload?.runtime?.k8s_pod && (
+              <Tag color="magenta">
+                K8s {(curlPayload.runtime.k8s_namespace || 'default')}/{curlPayload.runtime.k8s_pod}
+                {curlPayload.runtime.k8s_container ? ` (${curlPayload.runtime.k8s_container})` : ''}
+              </Tag>
+            )}
+            <Tag>{curlPayload?.access_host}:{curlPayload?.access_port}</Tag>
+            {curlPayload?.model && <Tag color="cyan">模型: {curlPayload.model}</Tag>}
+          </div>
+        </div>
+        <pre
+          className="mt-4 p-4 rounded-xl overflow-auto"
+          style={{
+            background: '#1E1E2E',
+            fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
+            fontSize: '13px',
+            lineHeight: '1.7',
+            color: '#C9D1D9',
+            maxHeight: '400px',
+          }}
+        >
+          {curlCommand}
+        </pre>
       </Modal>
     </motion.div>
   );

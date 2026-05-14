@@ -4,8 +4,12 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import uuid
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml
+from services.model_transfer_service import sync_model_rsync, sync_key_files, get_transfer
+from services.template_service import get_template_service
+from services.curl_generate_service import generate_health_check_url
 from api.deploy import update_deployment_status
 from sqlalchemy.orm import Session
 
@@ -65,57 +69,6 @@ def _search_model_on_server(ssh: SSHService, model_name: str) -> str | None:
     return None
 
 
-def _sync_model_via_rsync(local_model_path, remote_model_path, server, deploy_id):
-    """使用 rsync 同步模型文件到远程服务器"""
-    logger.info(f"[部署 {deploy_id}] 使用 rsync 同步模型")
-    rsync_cmd = (
-        f"rsync -avz {local_model_path}/ "
-        f"{server.ssh_user}@{server.ip}:{remote_model_path}/"
-    )
-    result = subprocess.run(
-        rsync_cmd, shell=True, capture_output=True, text=True, timeout=3600
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"rsync 同步失败: {result.stderr}")
-    logger.info(f"[部署 {deploy_id}] 模型同步成功 (rsync)")
-
-
-def _sync_model_via_tar(ssh, local_model_path, remote_model_dir, model_name, deploy_id):
-    """使用 tar + SFTP 同步模型文件到远程服务器"""
-    logger.info(f"[部署 {deploy_id}] 打包模型文件: {local_model_path}")
-    set_deploy_progress(deploy_id, "sync_model", "正在打包模型文件...", 30)
-    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-        tar_path = tmp.name
-
-    try:
-        with tarfile.open(tar_path, "w:gz") as tar:
-            tar.add(local_model_path, arcname=model_name)
-
-        tar_size = os.path.getsize(tar_path)
-        size_mb = tar_size / 1024 / 1024
-        logger.info(f"[部署 {deploy_id}] 模型打包完成, 大小: {size_mb:.1f} MB")
-        set_deploy_progress(deploy_id, "upload_model", f"正在上传模型 ({size_mb:.0f} MB)...", 40)
-
-        remote_tar_path = f"/tmp/{model_name}.tar.gz"
-        logger.info(f"[部署 {deploy_id}] 上传模型到远程: {remote_tar_path}")
-        ssh.upload_file(tar_path, remote_tar_path)
-
-        set_deploy_progress(deploy_id, "extract_model", "正在解压模型文件...", 60)
-        logger.info(f"[部署 {deploy_id}] 解压模型到 {remote_model_dir}")
-        exit_code, output, error = ssh.exec_command(
-            f"mkdir -p {remote_model_dir} && tar -xzf {remote_tar_path} -C {remote_model_dir} && rm {remote_tar_path}",
-            timeout=1800,
-        )
-        if exit_code != 0:
-            raise RuntimeError(f"模型解压失败: {error}")
-
-        set_deploy_progress(deploy_id, "sync_model_done", "模型同步完成", 70)
-        logger.info(f"[部署 {deploy_id}] 模型同步成功 (tar)")
-    finally:
-        if os.path.exists(tar_path):
-            os.remove(tar_path)
-
-
 def _run_deployment_impl(
     db: Session,
     deploy_id: int,
@@ -127,6 +80,13 @@ def _run_deployment_impl(
     consul_host: str,
     consul_token: str,
     service_name: str,
+    template_name: str = "",
+    service_type: str = "chat",
+    api_key: str = "",
+    protocol: str = "http",
+    consul_port: int = 8500,
+    allow_consul: bool = False,
+    extra_env: dict | None = None,
 ):
     """实际执行部署逻辑 (内部函数, 由后台线程调用)"""
     gpu_list = gpus.split(",")
@@ -170,7 +130,6 @@ def _run_deployment_impl(
         set_deploy_progress(deploy_id, "check_model", "正在检查模型是否存在...", 25)
         logger.info(f"[部署 {deploy_id}] 步骤3: 检查/同步模型")
 
-        # 先在目标服务器搜索模型 (不局限于 /opt/models)
         remote_model_path = _search_model_on_server(ssh, model.name)
         remote_key_dir = f"{REMOTE_KEY_DIR}/{model.name}"
 
@@ -184,17 +143,24 @@ def _run_deployment_impl(
 
             remote_model_path = f"{REMOTE_MODEL_DIR}/{model.name}"
 
-            # 优先使用 rsync, 失败则回退到 tar + SFTP
-            try:
-                _sync_model_via_rsync(model.path, remote_model_path, server, deploy_id)
-            except RuntimeError as e:
-                if "rsync" in str(e).lower():
-                    logger.warning(f"[部署 {deploy_id}] rsync 不可用, 切换到 tar 模式")
-                    _sync_model_via_tar(ssh, model.path, REMOTE_MODEL_DIR, model.name, deploy_id)
-                else:
-                    raise
+            # Use new model_transfer_service with rsync + scp fallback
+            set_deploy_progress(deploy_id, "sync_model", "正在同步模型 (rsync)...", 30)
+            transfer_id = str(uuid.uuid4())
+            transfer = sync_model_rsync(
+                transfer_id=transfer_id,
+                model_name=model.name,
+                local_path=model.path,
+                remote_host=server.ip,
+                remote_user=server.ssh_user,
+                remote_key_content=server.ssh_key,
+                remote_path=remote_model_path,
+                ssh_port=server.ssh_port,
+            )
+            if transfer.status == "failed":
+                raise RuntimeError(f"模型同步失败: {transfer.error}")
+            set_deploy_progress(deploy_id, "sync_model_done", "模型同步完成", 70)
 
-        # 3.5 同步 key 文件到远程服务器
+        # 3.5 同步 key 文件
         if model.key_path and os.path.exists(model.key_path):
             set_deploy_progress(deploy_id, "sync_key", "正在同步 key 文件...", 75)
             logger.info(f"[部署 {deploy_id}] 步骤3.5: 同步 key 文件到远程")
@@ -204,24 +170,15 @@ def _run_deployment_impl(
                 if exit_code != 0:
                     raise RuntimeError(f"创建 key 目录失败: {error}")
 
-                if os.path.isfile(model.key_path):
-                    ssh.upload_file(model.key_path, f"{remote_key_target}")
-                elif os.path.isdir(model.key_path):
-                    with tempfile.NamedTemporaryFile(suffix=".tar.gz", delete=False) as tmp:
-                        tar_path = tmp.name
-                    try:
-                        with tarfile.open(tar_path, "w:gz") as tar:
-                            for item in os.listdir(model.key_path):
-                                item_path = os.path.join(model.key_path, item)
-                                tar.add(item_path, arcname=item)
-                        remote_tar_path = f"/tmp/{model.name}_key.tar.gz"
-                        ssh.upload_file(tar_path, remote_tar_path)
-                        ssh.exec_command(f"tar -xzf {remote_tar_path} -C {remote_key_target} && rm {remote_tar_path}")
-                    finally:
-                        if os.path.exists(tar_path):
-                            os.remove(tar_path)
-
-                logger.info(f"[部署 {deploy_id}] key 文件同步成功")
+                # Use model_transfer_service
+                sync_key_files(
+                    local_key_path=model.key_path,
+                    remote_key_dir=remote_key_target,
+                    remote_host=server.ip,
+                    remote_user=server.ssh_user,
+                    remote_key_content=server.ssh_key,
+                    ssh_port=server.ssh_port,
+                )
             except Exception as e:
                 raise RuntimeError(f"key 文件同步失败: {str(e)}")
         else:
@@ -229,18 +186,61 @@ def _run_deployment_impl(
 
         # 4. 渲染 YAML
         set_deploy_progress(deploy_id, "render_yaml", "正在生成部署配置...", 80)
-        logger.info(f"[部署 {deploy_id}] 步骤4: 渲染 deploy_chat.yaml")
-        yaml_content = render_deploy_yaml(
-            image=image,
-            gpus=gpus,
-            model_path=remote_model_path,
-            port=port,
-            tp_size=tp_size,
-            consul_host=consul_host,
-            consul_token=consul_token,
-            service_name=service_name,
-            key_path=f"{remote_key_dir}" if model.key_path else "",
-        )
+        logger.info(f"[部署 {deploy_id}] 步骤4: 渲染部署模板")
+
+        model_name_for_render = model.name
+        try:
+            ts = get_template_service()
+            if template_name:
+                tpl = ts.get_template(template_name)
+                if tpl:
+                    params = {
+                        "image": image,
+                        "gpus": gpus,
+                        "model_path": remote_model_path,
+                        "model_name": model_name_for_render,
+                        "port": port,
+                        "tp_size": tp_size,
+                        # Template meta required_env uses OpenAI-style names; Jinja uses model_path/model_name/port/tp_size
+                        "MODEL": f"/workspace/{model_name_for_render}",
+                        "TENSOR_PARALLEL_SIZE": tp_size,
+                        "consul_host": consul_host if allow_consul else "",
+                        "consul_token": consul_token,
+                        "consul_port": consul_port,
+                        "service_name": service_name,
+                        "key_path": f"{remote_key_dir}" if model.key_path else "",
+                        "gpu_list": gpu_list,
+                        "allow_consul": str(allow_consul).lower(),
+                        "api_key": api_key,
+                        "protocol": protocol,
+                    }
+                    if extra_env:
+                        params.update(extra_env)
+
+                    errors = ts.validate_params(template_name, params)
+                    if errors:
+                        raise ValueError(f"模板参数校验失败: {'; '.join(errors)}")
+                    yaml_content = ts.render_template(template_name, params)
+                else:
+                    yaml_content = _render_legacy_yaml(
+                        image, gpus, remote_model_path, port, tp_size,
+                        consul_host, consul_token, service_name, model.key_path,
+                        remote_key_dir, allow_consul, consul_port,
+                    )
+            else:
+                yaml_content = _render_legacy_yaml(
+                    image, gpus, remote_model_path, port, tp_size,
+                    consul_host, consul_token, service_name, model.key_path,
+                    remote_key_dir, allow_consul, consul_port,
+                )
+        except ValueError:
+            raise
+        except Exception:
+            yaml_content = _render_legacy_yaml(
+                image, gpus, remote_model_path, port, tp_size,
+                consul_host, consul_token, service_name, model.key_path,
+                remote_key_dir, allow_consul, consul_port,
+            )
 
         # 5. 上传 YAML
         set_deploy_progress(deploy_id, "upload_yaml", "正在上传配置文件...", 85)
@@ -258,9 +258,32 @@ def _run_deployment_impl(
             update_deployment_status(db, deploy_id, "failed", yaml_content)
             raise RuntimeError(f"das-start 执行失败: {error}")
 
-        # 7. 更新状态
+        # 7. 更新数据库状态
+        health_url = generate_health_check_url(server.ip, port, service_type, protocol)
+        try:
+            db.query(db.query.__class__.__bases__[0]).filter(
+                type(db.query.__class__.__bases__[0])().id == deploy_id
+            )
+        except Exception:
+            pass
+
+        from database.models import Deployment
+        deploy_record = db.query(Deployment).filter(Deployment.id == deploy_id).first()
+        if deploy_record:
+            deploy_record.template_name = template_name or None
+            deploy_record.service_type = service_type
+            deploy_record.health_status = "starting"
+            deploy_record.health_reachability = "unknown"
+            deploy_record.health_url = health_url
+            deploy_record.api_key = api_key or None
+            deploy_record.model_name = model.name
+            deploy_record.protocol = protocol
+            deploy_record.probe_endpoint = health_url
+
+        # 8. 更新状态
         set_deploy_progress(deploy_id, "done", "部署成功!", 100, "done")
         update_deployment_status(db, deploy_id, "running", yaml_content)
+        db.commit()
         logger.info(f"[部署 {deploy_id}] 部署成功")
 
     except Exception as e:
@@ -273,6 +296,21 @@ def _run_deployment_impl(
             ssh.close()
 
 
+def _render_legacy_yaml(image, gpus, remote_model_path, port, tp_size, consul_host, consul_token, service_name, model_key_path, remote_key_dir, allow_consul, consul_port):
+    """Fallback to legacy YAML rendering."""
+    return render_deploy_yaml(
+        image=image,
+        gpus=gpus,
+        model_path=remote_model_path,
+        port=port,
+        tp_size=tp_size,
+        consul_host=consul_host if allow_consul else "",
+        consul_token=consul_token,
+        service_name=service_name,
+        key_path=f"{remote_key_dir}" if model_key_path else "",
+    )
+
+
 def run_deployment_async(
     deploy_id: int,
     server_id: int,
@@ -283,13 +321,18 @@ def run_deployment_async(
     consul_host: str,
     consul_token: str,
     service_name: str,
+    template_name: str = "",
+    service_type: str = "chat",
+    api_key: str = "",
+    protocol: str = "http",
+    consul_port: int = 8500,
+    allow_consul: bool = False,
+    extra_env: dict | None = None,
 ):
     """异步执行部署 (在后台线程中运行)"""
-    # Initialize progress
     set_deploy_progress(deploy_id, "initializing", "正在初始化部署...", 0)
 
     def _run():
-        # Create a new DB session for the background thread
         from database.models import SessionLocal
         from api.server import get_server
         from api.model import get_model
@@ -315,6 +358,13 @@ def run_deployment_async(
                 consul_host=consul_host,
                 consul_token=consul_token,
                 service_name=service_name,
+                template_name=template_name,
+                service_type=service_type,
+                api_key=api_key,
+                protocol=protocol,
+                consul_port=consul_port,
+                allow_consul=allow_consul,
+                extra_env=extra_env,
             )
         except Exception as e:
             set_deploy_progress(deploy_id, "failed", str(e), 100, "failed")
@@ -336,6 +386,8 @@ def run_deployment(
     consul_host: str,
     consul_token: str,
     service_name: str,
+    template_name: str = "",
+    service_type: str = "chat",
 ):
     """同步执行部署 (兼容旧调用方式, 会报告进度)"""
     set_deploy_progress(deploy_id, "initializing", "正在初始化部署...", 0)
@@ -350,4 +402,6 @@ def run_deployment(
         consul_host=consul_host,
         consul_token=consul_token,
         service_name=service_name,
+        template_name=template_name,
+        service_type=service_type,
     )

@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -43,11 +43,30 @@ from api.image import (
     update_image_version,
     delete_image_version,
 )
-from services.deploy_service import run_deployment, run_deployment_async, get_deploy_progress, clear_deploy_progress
+from services.deploy_service import (
+    run_deployment_async,
+    get_deploy_progress,
+    clear_deploy_progress,
+)
 from services.gpu_service import get_gpu_status
-from services.digital_twin_service import get_digital_twin_data, get_resource_summary, get_fragment_alerts, get_schedule_suggestions
+from services.digital_twin_service import (
+    get_digital_twin_data,
+    get_resource_summary,
+    get_fragment_alerts,
+    get_schedule_suggestions,
+)
+from services.template_service import get_template_service
+from services.consul_service import get_consul_service
+from services.curl_generate_service import (
+    effective_service_type_for_deploy,
+    generate_curl_command,
+    generate_health_check_url,
+)
+from services.deployment_runtime_service import fetch_runtime_inference_meta
+from services.model_transfer_service import get_transfer, list_transfers
 import json
 import time
+import asyncio
 import logging
 
 logging.basicConfig(level=logging.INFO)
@@ -67,6 +86,8 @@ app.add_middleware(
 @app.on_event("startup")
 def startup():
     init_db()
+    # Initialize template service
+    get_template_service()
     from services.scan_scheduler import ScanScheduler
     scheduler = ScanScheduler(app, interval=3600)
     scheduler.start()
@@ -234,12 +255,23 @@ def create_deploy(data: DeployCreate, db: Session = Depends(get_db)):
     if not model:
         raise HTTPException(404, "Model not found")
 
+    # Auto-detect Consul ACL if enabled
+    consul_host = data.consul_host or "consul.internal"
+    consul_token = "auto-generated-token"
+    consul_port = data.consul_port
+
+    if data.allow_consul:
+        consul_svc = get_consul_service()
+        token, source = consul_svc.get_token_source(consul_host)
+        consul_token = token
+        logger.info(f"Consul Token 来源: {source}")
+
     try:
         deployment = create_deployment(db, data)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    # Start deployment in background thread (pass IDs, not ORM objects)
+    # Start deployment in background thread
     run_deployment_async(
         deploy_id=deployment.id,
         server_id=data.server_id,
@@ -247,9 +279,16 @@ def create_deploy(data: DeployCreate, db: Session = Depends(get_db)):
         image=data.image,
         port=data.port,
         gpus=data.gpus,
-        consul_host="consul.internal",
-        consul_token="auto-generated-token",
+        consul_host=consul_host,
+        consul_token=consul_token,
         service_name=data.service_name,
+        template_name=data.template_name,
+        service_type=data.service_type,
+        api_key=data.api_key,
+        protocol=data.protocol,
+        consul_port=consul_port,
+        allow_consul=data.allow_consul,
+        extra_env=data.extra_env,
     )
 
     return deployment
@@ -374,11 +413,9 @@ def generate_deploy_log(deploy_id: int, db_gen: Session):
         )
         service_name = deploy.service_name
 
-        # 先检查容器状态
         status = ssh.check_container_status(service_name)
         yield f"data: [STATUS] 容器状态: {status}\n\n"
 
-        # 流式获取容器日志
         for line in ssh.exec_command_stream(f"docker logs --follow --tail 10 {service_name}", timeout=600):
             yield f"data: {line}\n\n"
             if "Error" in line or "error" in line or "Exception" in line or "failed" in line.lower():
@@ -408,7 +445,6 @@ def get_deployment_progress(deploy_id: int):
     progress = get_deploy_progress(deploy_id)
     if progress:
         return progress
-    # Fallback: check deployment status from DB
     db = SessionLocal()
     try:
         deploy = get_deployment(db, deploy_id)
@@ -422,14 +458,13 @@ def get_deployment_progress(deploy_id: int):
 def generate_progress_stream(deploy_id: int):
     """SSE 生成器: 持续推送部署进度"""
     timeout_count = 0
-    max_timeout = 600  # 10 minutes max
+    max_timeout = 600
 
     while timeout_count < max_timeout:
         progress = get_deploy_progress(deploy_id)
         if progress:
             yield f"data: {json.dumps(progress)}\n\n"
             if progress["status"] in ("done", "failed"):
-                # Clear progress after final state
                 clear_deploy_progress(deploy_id)
                 break
         time.sleep(1)
@@ -447,6 +482,236 @@ def stream_deploy_progress(deploy_id: int):
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# ====== WebSocket: Deploy Progress ======
+@app.websocket("/api/ws/deploy-progress/{deploy_id}")
+async def websocket_deploy_progress(websocket: WebSocket, deploy_id: int):
+    await websocket.accept()
+    try:
+        while True:
+            progress = get_deploy_progress(deploy_id)
+            if progress:
+                await websocket.send_json(progress)
+                if progress["status"] in ("done", "failed"):
+                    clear_deploy_progress(deploy_id)
+                    await websocket.close()
+                    break
+            await asyncio.sleep(0.5)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+# ====== WebSocket: Model Transfer Progress ======
+@app.websocket("/api/ws/transfer-progress/{transfer_id}")
+async def websocket_transfer_progress(websocket: WebSocket, transfer_id: str):
+    await websocket.accept()
+    try:
+        while True:
+            tp = get_transfer(transfer_id)
+            if tp:
+                await websocket.send_json(tp.to_dict())
+                if tp.status in ("done", "failed", "cancelled"):
+                    await websocket.close()
+                    break
+            await asyncio.sleep(0.5)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+
+
+# ====== Template API ======
+@app.get("/api/templates")
+def list_templates():
+    """列出所有可用模板"""
+    ts = get_template_service()
+    return {"templates": [t.to_dict() for t in ts.list_templates()]}
+
+
+@app.get("/api/templates/{template_name}")
+def get_template(template_name: str):
+    """获取模板详情"""
+    ts = get_template_service()
+    tpl = ts.get_template(template_name)
+    if not tpl:
+        raise HTTPException(404, f"模板不存在: {template_name}")
+    return {
+        "template": tpl.to_dict(),
+        "yaml_preview": ts.get_yaml_content(template_name),
+    }
+
+
+@app.post("/api/templates/{template_name}/validate")
+def validate_template_params(template_name: str, params: dict):
+    """校验模板参数"""
+    ts = get_template_service()
+    errors = ts.validate_params(template_name, params)
+    return {"valid": len(errors) == 0, "errors": errors}
+
+
+# ====== Consul API ======
+@app.post("/api/consul/detect-acl")
+def detect_consul_acl(consul_host: str, consul_port: int = 8500):
+    """自动检测 Consul ACL Token"""
+    consul_svc = get_consul_service()
+    token = consul_svc.detect_acl_token(consul_host, consul_port)
+    if token:
+        return {"success": True, "token": token, "source": "kubectl"}
+    return {"success": False, "message": "未能自动检测到 ACL Token", "token": "auto-generated-token"}
+
+
+@app.post("/api/consul/validate-token")
+def validate_consul_token(consul_host: str, token: str, consul_port: int = 8500):
+    """验证 Consul Token 是否有效"""
+    consul_svc = get_consul_service()
+    valid = consul_svc.validate_token(consul_host, token, consul_port)
+    return {"valid": valid}
+
+
+# ====== Health Check API ======
+@app.post("/api/deployments/{deploy_id}/health-check")
+async def trigger_health_check(deploy_id: int, db: Session = Depends(get_db)):
+    """手动触发服务健康检查"""
+    from api.server import get_server
+    from api.model import get_model
+    from services.service_probe_service import run_health_check
+
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+
+    server = get_server(db, deploy.server_id)
+    if not server:
+        raise HTTPException(404, "Server not found")
+
+    model = get_model(db, deploy.model_id)
+    model_name = deploy.model_name or (model.name if model else "")
+
+    service_type = effective_service_type_for_deploy(
+        getattr(deploy, "service_type", None),
+        getattr(deploy, "image", None),
+        getattr(deploy, "service_name", None),
+        getattr(deploy, "template_name", None),
+    )
+    api_key = getattr(deploy, "api_key", "") or ""
+    protocol = getattr(deploy, "protocol", "http") or "http"
+    probe_port = deploy.port
+
+    runtime = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port or 0)
+    if runtime:
+        if runtime.get("model"):
+            model_name = runtime["model"]
+        if runtime.get("api_key"):
+            api_key = runtime["api_key"]
+        if runtime.get("protocol"):
+            protocol = runtime["protocol"]
+        probe_port = runtime.get("effective_host_port") or probe_port
+
+    result = await run_health_check(
+        deploy_id=deploy_id,
+        host=server.ip,
+        port=int(probe_port),
+        model_name=model_name,
+        service_type=service_type,
+        api_key=api_key,
+        protocol=protocol,
+        verify_ssl=False,
+        server=server,
+        runtime=runtime,
+    )
+
+    # Update DB
+    deploy.health_status = result["status"]
+    deploy.health_reachability = result.get("reachability") or "unknown"
+    db.commit()
+
+    return {"deploy_id": deploy_id, "health_check": result}
+
+
+@app.get("/api/deployments/{deploy_id}/probe")
+async def get_probe_status(deploy_id: int):
+    """获取服务探测状态"""
+    from services.service_probe_service import get_probe_result
+    result = await get_probe_result(deploy_id)
+    if result is None:
+        return {"deploy_id": deploy_id, "status": "not_probed"}
+    return result
+
+
+@app.get("/api/deployments/{deploy_id}/health-all")
+async def get_all_health(db: Session = Depends(get_db)):
+    """获取所有部署的健康状态"""
+    from services.service_probe_service import get_all_probe_results
+    results = await get_all_probe_results()
+    return {"results": results}
+
+
+# ====== CURL API ======
+@app.get("/api/deployments/{deploy_id}/curl")
+def get_deployment_curl(deploy_id: int, db: Session = Depends(get_db)):
+    """获取部署的 CURL（优先从运行容器解析启动参数与网络配置）"""
+    from api.server import get_server
+    from api.model import get_model
+
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+
+    server = get_server(db, deploy.server_id)
+    if not server:
+        raise HTTPException(404, "Server not found")
+
+    model = get_model(db, deploy.model_id)
+    model_name = deploy.model_name or (model.name if model else "")
+
+    service_type = effective_service_type_for_deploy(
+        getattr(deploy, "service_type", None),
+        getattr(deploy, "image", None),
+        getattr(deploy, "service_name", None),
+        getattr(deploy, "template_name", None),
+    )
+    api_key = getattr(deploy, "api_key", "") or ""
+    protocol = getattr(deploy, "protocol", "http") or "http"
+    port = deploy.port
+
+    meta_source = "database"
+    runtime = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port or 0)
+
+    if runtime:
+        meta_source = runtime.get("source") or "container"
+        if runtime.get("model"):
+            model_name = runtime["model"]
+        if runtime.get("api_key"):
+            api_key = runtime["api_key"]
+        protocol = runtime.get("protocol") or protocol
+        port = int(runtime.get("effective_host_port") or port)
+
+    curl_cmd = generate_curl_command(
+        host=server.ip,
+        port=int(port),
+        model_name=model_name,
+        service_type=service_type,
+        api_key=api_key,
+        protocol=protocol,
+        verify_ssl=False,
+    )
+
+    health_url = generate_health_check_url(server.ip, int(port), service_type, protocol)
+
+    return {
+        "curl": curl_cmd,
+        "health_url": health_url,
+        "service_type": service_type,
+        "model": model_name,
+        "meta_source": meta_source,
+        "runtime": runtime,
+        "access_host": server.ip,
+        "access_port": int(port),
+        "protocol": protocol,
+    }
 
 
 # ====== Digital Twin API ======

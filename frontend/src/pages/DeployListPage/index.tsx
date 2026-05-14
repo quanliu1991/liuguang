@@ -1,15 +1,38 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Table, Button, Space, Modal, message, Checkbox, Popover } from 'antd';
-import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown } from 'lucide-react';
-import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers } from '../../api';
-import type { Server, Deployment } from '../../types';
+import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert } from 'antd';
+import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye } from 'lucide-react';
+import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck } from '../../api';
+import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
 
 const statusColorMap: Record<string, { bg: string; text: string }> = {
   running: { bg: 'rgba(16,185,129,0.1)', text: '#059669' },
   failed: { bg: 'rgba(239,68,68,0.1)', text: '#DC2626' },
   pending: { bg: 'rgba(245,158,11,0.1)', text: '#D97706' },
 };
+
+type HealthBadgeStatus = 'warning' | 'default' | 'success' | 'processing' | 'error';
+
+const healthStatusColorMap: Record<string, { color: HealthBadgeStatus; text: string }> = {
+  healthy: { color: 'success', text: '健康' },
+  unhealthy: { color: 'error', text: '异常' },
+  starting: { color: 'processing', text: '启动中' },
+  timeout: { color: 'warning', text: '超时' },
+  auth_failed: { color: 'error', text: '认证失败' },
+  unknown: { color: 'default', text: '未检测' },
+};
+
+function badgeStatusForHealth(status: string | undefined, reachability?: string | null): HealthBadgeStatus {
+  if (!status) return 'default';
+  if (status === 'healthy' && reachability === 'internal') return 'warning';
+  return healthStatusColorMap[status]?.color ?? 'default';
+}
+
+function healthStatusDisplayText(status: string | undefined, reachability?: string | null): string {
+  if (!status) return '未检测';
+  if (status === 'healthy' && reachability === 'internal') return '健康（仅内部可达）';
+  return healthStatusColorMap[status]?.text ?? status;
+}
 
 type ServerScanStatus = 'idle' | 'scanning' | 'done' | 'error';
 
@@ -38,6 +61,14 @@ const DeployListPage: React.FC = () => {
   const logEventSource = useRef<EventSource | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
 
+  // v0.0.3 new state
+  const [detailDrawerOpen, setDetailDrawerOpen] = useState(false);
+  const [selectedDeploy, setSelectedDeploy] = useState<Deployment | null>(null);
+  const [curlModalOpen, setCurlModalOpen] = useState(false);
+  const [curlCommand, setCurlCommand] = useState('');
+  const [curlPayload, setCurlPayload] = useState<DeploymentCurlResponse | null>(null);
+  const [checkingHealth, setCheckingHealth] = useState<Record<number, boolean>>({});
+
   useEffect(() => {
     if (logEndRef.current) {
       logEndRef.current.scrollIntoView({ behavior: 'smooth' });
@@ -64,7 +95,6 @@ const DeployListPage: React.FC = () => {
     }
   };
 
-  // Collect unique model names from deployments
   const modelNames = Array.from(
     new Set(
       deployments
@@ -73,7 +103,6 @@ const DeployListPage: React.FC = () => {
     ),
   );
 
-  // Filtered deployments
   const filteredDeployments = deployments.filter((d) => {
     if (filterServerId !== undefined && d.server_id !== filterServerId) return false;
     if (filterModelName) {
@@ -83,7 +112,6 @@ const DeployListPage: React.FC = () => {
     return true;
   });
 
-  // Quick refresh: just fetch current data from DB (instant)
   const handleQuickRefresh = async () => {
     setLoading(true);
     try {
@@ -103,7 +131,6 @@ const DeployListPage: React.FC = () => {
     }
   };
 
-  // Progressive scan: scan selected servers one by one
   const handleProgressiveScan = async () => {
     if (selectedServerIds.length === 0) {
       message.warning('请至少选择一台服务器');
@@ -113,7 +140,6 @@ const DeployListPage: React.FC = () => {
     setLoading(true);
     setScanPopoverOpen(false);
 
-    // Initialize progress tracking for selected servers
     const progress: ScanProgress[] = selectedServerIds.map((sid) => {
       const srv = servers.find((s) => s.id === sid);
       return { serverId: sid, serverName: srv?.name || `Server ${sid}`, status: 'idle' };
@@ -124,9 +150,7 @@ const DeployListPage: React.FC = () => {
     let totalAdded = 0;
     let totalSynced = 0;
 
-    // Scan each server sequentially
     for (let i = 0; i < progress.length; i++) {
-      // Update current server to scanning
       setScanProgress((prev) => prev.map((p, idx) => idx === i ? { ...p, status: 'scanning' } : p));
 
       try {
@@ -143,7 +167,6 @@ const DeployListPage: React.FC = () => {
         totalAdded += result.added || 0;
         totalSynced += result.synced || 0;
 
-        // Update deployments after each server completes
         const deployRes = await getDeployments();
         setDeployments(deployRes.data);
       } catch (e) {
@@ -156,7 +179,6 @@ const DeployListPage: React.FC = () => {
     message.success(`扫描完成: 扫描${totalScanned}个, 新增${totalAdded}个, 同步${totalSynced}个`);
     setLoading(false);
 
-    // Auto-clear progress after 5 seconds
     setTimeout(() => {
       setScanProgress([]);
       setSelectedServerIds([]);
@@ -231,12 +253,66 @@ const DeployListPage: React.FC = () => {
     setLogModalOpen(false);
   };
 
+  // v0.0.3 new handlers
+  const handleShowDetail = (record: Deployment) => {
+    setSelectedDeploy(record);
+    setDetailDrawerOpen(true);
+  };
+
+  const handleShowCurl = async (id: number) => {
+    try {
+      const res = await getDeploymentCurl(id);
+      const data = res.data as DeploymentCurlResponse;
+      setCurlPayload(data);
+      setCurlCommand(data.curl);
+      setCurlModalOpen(true);
+    } catch (e) {
+      message.error('获取 CURL 命令失败');
+    }
+  };
+
+  const handleHealthCheck = async (id: number) => {
+    setCheckingHealth(prev => ({ ...prev, [id]: true }));
+    try {
+      const res = await triggerHealthCheck(id);
+      const hc = res.data.health_check;
+      const status = hc?.status;
+      const reach = hc?.reachability;
+      const label =
+        status === 'healthy' && reach === 'internal'
+          ? '健康（仅内部可达）'
+          : (healthStatusColorMap as Record<string, { text: string }>)[status]?.text || status;
+      if (status === 'healthy') {
+        if (reach === 'internal') {
+          message.warning(hc?.error || '健康（仅节点内可达），平台到外部的访问路径不通或未放行');
+        } else {
+          message.success('服务健康检查通过');
+        }
+      } else {
+        message.warning(`服务状态: ${label}`);
+      }
+      fetchData();
+    } catch (e: any) {
+      message.error(`健康检查失败: ${e.response?.data?.detail || '未知错误'}`);
+    } finally {
+      setCheckingHealth(prev => ({ ...prev, [id]: false }));
+    }
+  };
+
   const columns = [
     {
       title: '服务名',
       dataIndex: 'service_name',
       key: 'service_name',
-      render: (text: string) => <span className="font-medium" style={{ color: '#111827' }}>{text}</span>,
+      render: (text: string, record: Deployment) => (
+        <span
+          className="font-medium cursor-pointer hover:text-primary"
+          style={{ color: '#111827' }}
+          onClick={() => handleShowDetail(record)}
+        >
+          {text}
+        </span>
+      ),
     },
     {
       title: '服务器',
@@ -262,6 +338,31 @@ const DeployListPage: React.FC = () => {
           <span className="flex items-center gap-1.5" style={{ color: '#374151' }}>
             {label}
           </span>
+        );
+      },
+    },
+    {
+      title: '类型',
+      dataIndex: 'service_type',
+      key: 'service_type',
+      render: (type: string) => {
+        const colors: Record<string, string> = {
+          chat: 'blue',
+          embedding: 'green',
+          rerank: 'orange',
+        };
+        return <Tag color={colors[type] || 'default'}>{type || 'chat'}</Tag>;
+      },
+    },
+    {
+      title: '健康状态',
+      dataIndex: 'health_status',
+      key: 'health_status',
+      render: (_: unknown, record: Deployment) => {
+        const status = record.health_status;
+        const reach = record.health_reachability;
+        return (
+          <Badge status={badgeStatusForHealth(status, reach)} text={healthStatusDisplayText(status, reach)} />
         );
       },
     },
@@ -296,15 +397,27 @@ const DeployListPage: React.FC = () => {
     {
       title: '操作',
       key: 'action',
+      width: 280,
       render: (_: any, record: Deployment) => (
         <Space size={4}>
-          <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => handleViewYaml(record.id)}>
-            YAML
-          </Button>
-          <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record.id)}>
-            日志
-          </Button>
-          <Button type="text" size="small" danger icon={<Trash2 size={14} />} onClick={() => handleDelete(record.id)} />
+          <Tooltip title="详情">
+            <Button type="text" size="small" icon={<Eye size={14} />} onClick={() => handleShowDetail(record)} />
+          </Tooltip>
+          <Tooltip title="配置">
+            <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => handleViewYaml(record.id)} />
+          </Tooltip>
+          <Tooltip title="日志">
+            <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record.id)} />
+          </Tooltip>
+          <Tooltip title="健康检查">
+            <Button type="text" size="small" icon={<Activity size={14} />} onClick={() => handleHealthCheck(record.id)} loading={checkingHealth[record.id]} />
+          </Tooltip>
+          <Tooltip title="CURL">
+            <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
+          </Tooltip>
+          <Tooltip title="删除">
+            <Button type="text" size="small" danger icon={<Trash2 size={14} />} onClick={() => handleDelete(record.id)} />
+          </Tooltip>
         </Space>
       ),
     },
@@ -348,7 +461,6 @@ const DeployListPage: React.FC = () => {
           )}
         </div>
         <div className="flex items-center gap-3">
-          {/* Server filter */}
           <select
             className="px-3 py-1.5 rounded-lg text-sm border"
             style={{
@@ -365,7 +477,6 @@ const DeployListPage: React.FC = () => {
               <option key={s.id} value={s.id}>{s.name}</option>
             ))}
           </select>
-          {/* Model name filter */}
           <select
             className="px-3 py-1.5 rounded-lg text-sm border"
             style={{
@@ -383,7 +494,6 @@ const DeployListPage: React.FC = () => {
             ))}
           </select>
 
-          {/* Scan mode toggle */}
           <div className="flex items-center rounded-lg border overflow-hidden" style={{ borderColor: 'rgba(0,0,0,0.1)' }}>
             <button
               className={`px-3 py-1.5 text-xs font-medium transition-colors ${scanMode === 'quick' ? 'bg-primary text-white' : 'bg-white'}`}
@@ -401,7 +511,6 @@ const DeployListPage: React.FC = () => {
             </button>
           </div>
 
-          {/* Scan popover (only shown in scan mode) */}
           {scanMode === 'scan' && (
             <Popover
               open={scanPopoverOpen}
@@ -471,7 +580,6 @@ const DeployListPage: React.FC = () => {
             </Popover>
           )}
 
-          {/* Quick refresh button */}
           {scanMode === 'quick' && (
             <Button
               type="text"
@@ -485,7 +593,6 @@ const DeployListPage: React.FC = () => {
         </div>
       </div>
 
-      {/* Scan progress bar */}
       {scanProgress.length > 0 && (
         <div className="mb-4 px-4 py-3 rounded-xl border" style={{ background: 'rgba(255,255,255,0.7)', borderColor: 'rgba(0,0,0,0.06)' }}>
           <div className="flex items-center gap-2 mb-2">
@@ -544,7 +651,7 @@ const DeployListPage: React.FC = () => {
         title={
           <div className="flex items-center gap-2">
             <FileText size={18} className="text-primary" />
-            <span>deploy_chat.yaml</span>
+            <span>部署配置</span>
           </div>
         }
         open={yamlModalOpen}
@@ -601,6 +708,158 @@ const DeployListPage: React.FC = () => {
           <div ref={logEndRef} />
         </div>
       </Modal>
+
+      {/* CURL Modal */}
+      <Modal
+        title={
+          <div className="flex items-center gap-2">
+            <Code size={18} className="text-primary" />
+            <span>CURL 命令</span>
+          </div>
+        }
+        open={curlModalOpen}
+        onCancel={() => { setCurlModalOpen(false); setCurlPayload(null); }}
+        footer={[
+          <Button key="copy" onClick={() => { navigator.clipboard.writeText(curlCommand); message.success('已复制到剪贴板'); }}>
+            复制
+          </Button>,
+        ]}
+        width={760}
+      >
+        <div className="mt-2 space-y-3">
+          {curlPayload?.runtime?.external_access_note && (
+            <Alert
+              type="warning"
+              showIcon
+              message="端口与网络可达性（外网未必可访问）"
+              description={curlPayload.runtime.external_access_note}
+            />
+          )}
+          {!curlPayload?.runtime && (
+            <Alert
+              type="info"
+              showIcon
+              message="未从运行环境读取配置"
+              description="Docker 容器不存在或未运行，且未能通过 kubectl 匹配到 Running Pod（需 SSH 节点已配置 kubectl 与集群权限）。以下为平台登记信息生成的示例 curl。"
+            />
+          )}
+          <div className="flex flex-wrap gap-2 items-center">
+            <Tag>
+              {curlPayload?.meta_source === 'kubernetes'
+                ? '来源: Kubernetes Pod'
+                : curlPayload?.meta_source === 'container'
+                  ? '来源: Docker 容器'
+                  : '来源: 数据库'}
+            </Tag>
+            <Tag color={curlPayload?.protocol === 'https' ? 'orange' : 'blue'}>{curlPayload?.protocol?.toUpperCase() || 'HTTP'}</Tag>
+            {curlPayload?.runtime?.host_network && <Tag color="geekblue">host 网络</Tag>}
+            {curlPayload?.runtime?.port_mapped && <Tag color="purple">Docker 端口映射</Tag>}
+            {curlPayload?.runtime?.k8s_pod && (
+              <Tag color="magenta">
+                K8s {(curlPayload.runtime.k8s_namespace || 'default')}/{curlPayload.runtime.k8s_pod}
+                {curlPayload.runtime.k8s_container ? ` (${curlPayload.runtime.k8s_container})` : ''}
+              </Tag>
+            )}
+            <Tag>{curlPayload?.access_host}:{curlPayload?.access_port}</Tag>
+            {curlPayload?.model && <Tag color="cyan">模型: {curlPayload.model}</Tag>}
+          </div>
+        </div>
+        <pre
+          className="mt-4 p-4 rounded-xl overflow-auto"
+          style={{
+            background: '#1E1E2E',
+            fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
+            fontSize: '13px',
+            lineHeight: '1.7',
+            color: '#C9D1D9',
+            maxHeight: '400px',
+          }}
+        >
+          {curlCommand}
+        </pre>
+      </Modal>
+
+      {/* Service Detail Drawer */}
+      <Drawer
+        title={
+          <div className="flex items-center gap-2">
+            <ServerIcon size={18} className="text-primary" />
+            <span>{selectedDeploy?.service_name}</span>
+          </div>
+        }
+        placement="right"
+        width={600}
+        onClose={() => setDetailDrawerOpen(false)}
+        open={detailDrawerOpen}
+      >
+        {selectedDeploy && (
+          <div className="space-y-6">
+            {/* Status Section */}
+            <div className="flex items-center gap-4">
+              <Badge
+                status={selectedDeploy.status === 'running' ? 'success' : selectedDeploy.status === 'failed' ? 'error' : 'processing'}
+                text={selectedDeploy.status}
+              />
+              {selectedDeploy.health_status && (
+                <Badge
+                  status={badgeStatusForHealth(selectedDeploy.health_status, selectedDeploy.health_reachability)}
+                  text={`健康: ${healthStatusDisplayText(selectedDeploy.health_status, selectedDeploy.health_reachability)}`}
+                />
+              )}
+            </div>
+
+            {/* Basic Info */}
+            <Descriptions title="基本信息" column={2} size="small" bordered>
+              <Descriptions.Item label="服务名">{selectedDeploy.service_name}</Descriptions.Item>
+              <Descriptions.Item label="服务器">
+                {servers.find(s => s.id === selectedDeploy.server_id)?.name || selectedDeploy.server_id}
+              </Descriptions.Item>
+              <Descriptions.Item label="模型">{selectedDeploy.model_name || selectedDeploy.detected_model_name}</Descriptions.Item>
+              <Descriptions.Item label="镜像">{selectedDeploy.image}</Descriptions.Item>
+              <Descriptions.Item label="GPU">{selectedDeploy.gpus}</Descriptions.Item>
+              <Descriptions.Item label="端口">{selectedDeploy.port}</Descriptions.Item>
+              <Descriptions.Item label="类型">
+                <Tag>{selectedDeploy.service_type || 'chat'}</Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="协议">{selectedDeploy.protocol || 'http'}</Descriptions.Item>
+            </Descriptions>
+
+            {/* Template Info */}
+            {selectedDeploy.template_name && (
+              <Descriptions title="模板信息" column={1} size="small" bordered>
+                <Descriptions.Item label="模板名称">{selectedDeploy.template_name}</Descriptions.Item>
+              </Descriptions>
+            )}
+
+            {/* Health Check */}
+            {selectedDeploy.health_url && (
+              <Descriptions title="健康检查" column={1} size="small" bordered>
+                <Descriptions.Item label="检测端点">
+                  <code className="text-xs">{selectedDeploy.health_url}</code>
+                </Descriptions.Item>
+                <Descriptions.Item label="状态">
+                  <Badge
+                    status={badgeStatusForHealth(selectedDeploy.health_status, selectedDeploy.health_reachability)}
+                    text={healthStatusDisplayText(selectedDeploy.health_status, selectedDeploy.health_reachability)}
+                  />
+                </Descriptions.Item>
+              </Descriptions>
+            )}
+
+            {/* Consul Info */}
+            {selectedDeploy.consul_token_source && (
+              <Descriptions title="Consul" column={1} size="small" bordered>
+                <Descriptions.Item label="Token 来源">{selectedDeploy.consul_token_source}</Descriptions.Item>
+              </Descriptions>
+            )}
+
+            {/* Created */}
+            <div className="text-xs" style={{ color: '#9CA3AF' }}>
+              创建时间: {new Date(selectedDeploy.created_at).toLocaleString('zh-CN')}
+            </div>
+          </div>
+        )}
+      </Drawer>
     </motion.div>
   );
 };

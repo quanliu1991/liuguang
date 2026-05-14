@@ -1,0 +1,21 @@
+type: container
+version: v1
+image: {{ image }}
+name: {{ service_name }}
+network: host
+volumes:
+  - "/etc/localtime:/etc/localtime"
+  - {{ model_path }}:/workspace/{{ model_name }}
+environment:
+  - MODEL=/workspace/{{ model_name }}
+  - PORT={{ port }}
+  - NPU_MEMORY_FRACTION={{ npu_memory_fraction | default('0.9') }}
+  - ASCEND_VISIBLE_DEVICES={{ gpu_list | join(',') }}
+restart: always
+shm_size: 10g
+
+command: ["bash", "/workspace/start_mindie.sh", "--model", "/workspace/{{ model_name }}", "--port", "{{ port }}"]
+require:
+  gpus:
+    device: {{ gpu_list }}
+namespace: model

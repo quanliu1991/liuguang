@@ -42,8 +42,98 @@ export type Deployment = {
   yaml_content: string;
   from_source: string;
   detected_model_name: string;
+  // v0.0.3 new fields
+  template_name: string;
+  service_type: string;
+  health_status: string;
+  health_reachability?: string;
+  health_url: string;
+  api_key: string;
+  protocol: string;
+  probe_endpoint: string;
+  consul_token_source?: string | null;
   created_at: string;
 }
+
+export type TemplateInfo = {
+  category: string;
+  name: string;
+  yaml_path: string;
+  metadata: {
+    name: string;
+    docker: string;
+    type: string;
+    description: string;
+    support_models: string[];
+    default_port: number;
+    required_env: string[];
+    optional_env: string[];
+    default_env: Record<string, any>;
+    gpu_min: number;
+    tags: string[];
+  };
+}
+
+export type TransferProgress = {
+  transfer_id: string;
+  model_name: string;
+  source_path: string;
+  target_path: string;
+  total_bytes: number;
+  transferred_bytes: number;
+  total_gb: number;
+  transferred_gb: number;
+  speed_bps: number;
+  speed_mbps: number;
+  percent: number;
+  status: string;
+  error: string;
+}
+
+export type HealthCheckResult = {
+  deploy_id: number;
+  status: string;
+  endpoint: string;
+  service_type: string;
+  protocol: string;
+  response_time_ms: number;
+  status_code: number;
+  error: string;
+  last_check: number;
+  consecutive_failures: number;
+  consecutive_successes: number;
+}
+
+export type DeploymentCurlRuntime = {
+  source: string;
+  model: string;
+  api_key: string;
+  protocol: string;
+  listen_port_container: number;
+  effective_host_port: number;
+  network_mode: string;
+  host_network: boolean;
+  port_mapped: boolean;
+  listen_bind_host?: string | null;
+  tls_enabled: boolean;
+  external_access_note: string;
+  port_bindings_detail?: { container_port: string; host_port: number; host_ip: string }[];
+  k8s_namespace?: string | null;
+  k8s_pod?: string | null;
+  k8s_container?: string | null;
+};
+
+export type DeploymentCurlResponse = {
+  curl: string;
+  health_url: string;
+  service_type: string;
+  model: string;
+  meta_source: string;
+  runtime: DeploymentCurlRuntime | null;
+  access_host: string;
+  access_port: number;
+  protocol: string;
+};
 
 // Digital Twin Types
 export type ModelServiceHistory = {

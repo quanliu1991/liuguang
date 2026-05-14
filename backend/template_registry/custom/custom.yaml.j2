@@ -1,0 +1,25 @@
+type: container
+version: v1
+image: {{ image }}
+name: {{ service_name }}
+network: host
+volumes:
+  - "/etc/localtime:/etc/localtime"
+  - {{ model_path }}:/workspace/{{ model_name }}
+  - {{ key_path | default('') }}:/opt/runtime_data
+environment:
+  - MODEL=/workspace/{{ model_name }}
+  - PORT={{ port }}
+{% for key, value in custom_env.items() %}
+  - {{ key }}={{ value }}
+{% endfor %}
+restart: always
+shm_size: 10g
+
+{% if command %}
+command: {{ command }}
+{% endif %}
+require:
+  gpus:
+    device: {{ gpu_list }}
+namespace: model

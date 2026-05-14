@@ -28,6 +28,12 @@ export const deleteDeployment = (id: number) => API.delete(`/deployments/${id}`)
 export const getDeployYaml = (id: number) => API.get(`/deployments/${id}/yaml`);
 export const getDeployProgress = (id: number) => API.get(`/deployments/${id}/progress`);
 
+// v0.0.3 new deployment APIs
+export const getDeploymentCurl = (id: number) => API.get(`/deployments/${id}/curl`);
+export const triggerHealthCheck = (id: number) => API.post(`/deployments/${id}/health-check`);
+export const getProbeStatus = (id: number) => API.get(`/deployments/${id}/probe`);
+export const getAllHealth = () => API.get('/deployments/health-all');
+
 // Image Versions
 export const getImageVersions = () => API.get('/images');
 export const createImageVersion = (data: any) => API.post('/images', data);
@@ -36,6 +42,17 @@ export const deleteImageVersion = (id: number) => API.delete(`/images/${id}`);
 
 // Deploy logs SSE
 export const getDeployLogsUrl = (id: number) => `/api/deployments/${id}/logs`;
+
+// Templates
+export const getTemplates = () => API.get('/templates');
+export const getTemplate = (name: string) => API.get(`/templates/${name}`);
+export const validateTemplate = (name: string, params: any) => API.post(`/templates/${name}/validate`, params);
+
+// Consul
+export const detectConsulAcl = (consulHost: string, consulPort: number = 8500) =>
+  API.post('/consul/detect-acl', null, { params: { consul_host: consulHost, consul_port: consulPort } });
+export const validateConsulToken = (consulHost: string, token: string, consulPort: number = 8500) =>
+  API.post('/consul/validate-token', null, { params: { consul_host: consulHost, token, consul_port: consulPort } });
 
 // Digital Twin
 export const getDigitalTwin = () => API.get('/digital-twin');
