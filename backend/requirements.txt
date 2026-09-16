@@ -8,3 +8,6 @@ pyyaml==6.0.2
 aiohttp==3.10.5
 requests==2.32.3
 websockets==13.0
+# Official Codex SDK is optional. Tsinghua PyPI does not host it.
+# pip install --pre openai-codex --index-url https://pypi.org/simple
+# Default agent chat uses OpenAI-compatible HTTP against dsv4f, not this SDK.
