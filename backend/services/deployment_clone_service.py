@@ -236,9 +236,41 @@ def pick_free_port(server: Server, prefer: int) -> int:
         ssh.close()
 
 
+def _is_snapshot(source) -> bool:
+    """检测 source 是否为 DeploymentSnapshot（duck-typed：有 source_deployment_id 属性）。"""
+    return hasattr(source, "source_deployment_id")
+
+
+def _snapshot_spec(snap) -> dict[str, Any]:
+    """从 DeploymentSnapshot 提取与 parse_clone_spec 等价的 spec。
+
+    snapshot 已在保存时调用了 serialize_deployment → parse_clone_spec，
+    这里直接从持久化字段还原，避免重新解析 yaml_content。
+    """
+    import json as _json
+    try:
+        extra_env = _json.loads(snap.extra_env or "{}")
+    except (json.JSONDecodeError, TypeError):
+        extra_env = {}
+    try:
+        vllm_flags = _json.loads(snap.vllm_flags or "{}")
+    except (json.JSONDecodeError, TypeError):
+        vllm_flags = {}
+    return {
+        "image": snap.image,
+        "port": snap.port or 0,
+        "tp_size": 1,
+        "gpu_count": snap.gpu_count or 1,
+        "model_path": snap.source_model_path or "",
+        "vllm_flags": vllm_flags,
+        "env": extra_env,
+        "_snapshot_model_id": snap.model_id,
+    }
+
+
 def build_clone_payload(
     db: Session,
-    source: Deployment,
+    source,
     target_server: Server,
     *,
     service_name: Optional[str] = None,
@@ -248,14 +280,28 @@ def build_clone_payload(
 ) -> dict[str, Any]:
     """组装克隆所需的 DeployCreate 等价字段（不真正部署）。
 
+    Args:
+        source: Deployment（在线部署克隆）或 DeploymentSnapshot（从方案实例化）
+        target_server: 目标服务器
+        service_name: 新服务名；空则自动 <源名>-clone 或 <源名>-from-plan
+        gpus: 形如 "0,1"；空则自动挑空闲
+        port: 端口；空则复用源端口，占用则 +1
+
     Returns:
         {
           "service_name", "server_id", "model_id", "image", "port", "gpus",
           "template_name", "service_type", "extra_env" (dict)
         }
     """
-    spec = parse_clone_spec(source)
-    model = _find_model_for_spec(db, spec)
+    is_snap = _is_snapshot(source)
+    spec = _snapshot_spec(source) if is_snap else parse_clone_spec(source)
+
+    # 模型反查：snapshot 优先用 model_id 直查，找不到再走路径反查；deployment 走路径反查
+    model = None
+    if is_snap and spec.get("_snapshot_model_id"):
+        model = db.query(Model).filter(Model.id == int(spec["_snapshot_model_id"])).first()
+    if not model:
+        model = _find_model_for_spec(db, spec)
     if not model:
         raise ValueError(
             f"源部署引用的模型 {spec.get('model_path')} 在模型表中找不到，请先在模型页登记"
@@ -272,8 +318,10 @@ def build_clone_payload(
     # 端口：用户显式给 → 用；否则复用源端口，占用则自动 +1
     final_port = port if port else pick_free_port(target_server, spec["port"] or 34001)
 
-    # 服务名：默认源名 + "-clone"；与目标已有冲突时再 +序号
-    final_name = service_name or f"{source.service_name}-clone"
+    # 服务名：deployment 默认 "<源名>-clone"，snapshot 默认 "<源名>-from-plan"
+    base_name = source.source_service_name or source.service_name if is_snap else source.service_name
+    suffix = "from-plan" if is_snap else "clone"
+    final_name = service_name or f"{base_name}-{suffix}"
     existing = db.query(Deployment).filter(
         Deployment.service_name == final_name,
         Deployment.server_id == target_server.id,
@@ -281,7 +329,7 @@ def build_clone_payload(
     if existing:
         n = 1
         while True:
-            candidate = f"{source.service_name}-clone{n}"
+            candidate = f"{base_name}-{suffix}{n}"
             if not db.query(Deployment).filter(
                 Deployment.service_name == candidate,
                 Deployment.server_id == target_server.id,
@@ -301,6 +349,9 @@ def build_clone_payload(
     if len(gpu_list) > 1:
         extra_env["TENSOR_PARALLEL_SIZE"] = str(len(gpu_list))
 
+    src_template = (source.template_name or "") if is_snap else (source.template_name or "")
+    src_service_type = (source.service_type or "chat") if is_snap else (source.service_type or "chat")
+
     return {
         "service_name": final_name,
         "server_id": target_server.id,
@@ -308,12 +359,13 @@ def build_clone_payload(
         "image": spec["image"],
         "port": final_port,
         "gpus": gpus_str,
-        "template_name": template_name or (source.template_name or "vllm-chat"),
-        "service_type": source.service_type or "chat",
+        "template_name": template_name or (src_template or "vllm-chat"),
+        "service_type": src_service_type,
         "extra_env": extra_env,
         # 给上层做后续提示，不入 Deployment 表
         "_source_model_path": spec["model_path"],
         "_target_model_missing": _model_missing_on_target(db, model.id, target_server.id),
+        "_source_is_snapshot": is_snap,
     }
 
 

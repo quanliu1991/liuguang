@@ -3,6 +3,7 @@ import { ConfigProvider, theme } from 'antd';
 import Layout from './components/Layout';
 import DeployFormPage from './pages/DeployFormPage';
 import DeployListPage from './pages/DeployListPage';
+import DeploymentPlansPage from './pages/DeploymentPlansPage';
 import StatusPage from './pages/StatusPage';
 import ServerPage from './pages/ServerPage';
 import ModelPage from './pages/ModelPage';
@@ -74,6 +75,7 @@ function App() {
             <Route path="dashboard" element={<StatusPage />} />
             <Route path="deploy" element={<DeployFormPage />} />
             <Route path="status" element={<DeployListPage />} />
+            <Route path="plans" element={<DeploymentPlansPage />} />
             <Route path="servers" element={<ServerPage />} />
             <Route path="models" element={<ModelPage />} />
             <Route path="images" element={<ImagePage />} />

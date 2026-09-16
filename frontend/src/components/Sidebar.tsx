@@ -11,6 +11,7 @@ import {
   LayoutDashboard,
   Cpu,
   ShieldCheck,
+  BookMarked,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -23,6 +24,7 @@ const menuItems = [
   { key: '/code-audit', icon: ShieldCheck, label: '代码审计监控' },
   { key: '/deploy', icon: Rocket, label: '创建部署' },
   { key: '/status', icon: ListChecks, label: '部署列表' },
+  { key: '/plans', icon: BookMarked, label: '部署方案库' },
   { key: '/servers', icon: Server, label: '服务器管理' },
   { key: '/models', icon: Brain, label: '模型管理' },
   { key: '/images', icon: Network, label: '镜像版本' },

@@ -643,6 +643,134 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
     return deployment
 
 
+# ====== 部署方案库（DeploymentSnapshot） ======
+
+class SnapshotSaveRequest(BaseModel):
+    deployment_id: int
+    name: str = ""
+    description: str = ""
+
+
+class SnapshotDeployRequest(BaseModel):
+    target_server_id: int
+    service_name: str = ""
+    gpus: str = ""
+    port: _Optional[int] = None
+    preview_only: bool = False
+
+
+@app.get("/api/deployment-snapshots")
+def list_deployment_snapshots(db: Session = Depends(get_db)):
+    from services.deployment_snapshot_service import list_snapshots
+    return list_snapshots(db)
+
+
+@app.post("/api/deployment-snapshots")
+def save_deployment_snapshot(data: SnapshotSaveRequest, db: Session = Depends(get_db)):
+    """手动把部署保存为方案。同名 + 同源服务名幂等 upsert。"""
+    from services.deployment_snapshot_service import save_snapshot, snapshot_to_dict
+    from database.models import Deployment as _Deploy
+
+    deploy = db.query(_Deploy).filter(_Deploy.id == data.deployment_id).first()
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+    try:
+        snap = save_snapshot(db, deploy, name=data.name, description=data.description)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return snapshot_to_dict(snap, db)
+
+
+@app.get("/api/deployment-snapshots/{snapshot_id}")
+def get_deployment_snapshot(snapshot_id: int, db: Session = Depends(get_db)):
+    from services.deployment_snapshot_service import get_snapshot, snapshot_to_dict
+    snap = get_snapshot(db, snapshot_id)
+    if not snap:
+        raise HTTPException(404, "Snapshot not found")
+    return snapshot_to_dict(snap, db)
+
+
+@app.delete("/api/deployment-snapshots/{snapshot_id}")
+def delete_deployment_snapshot(snapshot_id: int, db: Session = Depends(get_db)):
+    from services.deployment_snapshot_service import delete_snapshot
+    ok = delete_snapshot(db, snapshot_id)
+    if not ok:
+        raise HTTPException(404, "Snapshot not found")
+    return {"status": "deleted", "snapshot_id": snapshot_id}
+
+
+@app.post("/api/deployment-snapshots/{snapshot_id}/deploy")
+def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Session = Depends(get_db)):
+    """从方案实例化部署；preview_only=True 只返回组装结果。"""
+    from services.deployment_snapshot_service import get_snapshot
+    from services.deployment_clone_service import build_clone_payload
+    from database.models import Server as _Server
+
+    snap = get_snapshot(db, snapshot_id)
+    if not snap:
+        raise HTTPException(404, "Snapshot not found")
+    target = db.query(_Server).filter(_Server.id == data.target_server_id).first()
+    if not target:
+        raise HTTPException(404, "Target server not found")
+
+    try:
+        payload = build_clone_payload(
+            db,
+            snap,
+            target,
+            service_name=data.service_name or None,
+            gpus=data.gpus or None,
+            port=data.port,
+        )
+        if data.preview_only:
+            payload["snapshot_id"] = snap.id
+            payload["snapshot_name"] = snap.name
+            payload["target_server_name"] = target.name
+            return payload
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    # 真正部署：复用 DeployCreate 流程
+    from api.deploy import DeployCreate, create_deployment
+    from services.deploy_service import run_deployment_async
+
+    create_req = DeployCreate(
+        service_name=payload["service_name"],
+        server_id=payload["server_id"],
+        model_id=payload["model_id"],
+        image=payload["image"],
+        port=payload["port"],
+        gpus=payload["gpus"],
+        template_name=payload["template_name"],
+        service_type=payload["service_type"],
+        extra_env=payload["extra_env"],
+    )
+    try:
+        deployment = create_deployment(db, create_req)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=create_req.server_id,
+        model_id=create_req.model_id,
+        image=create_req.image,
+        port=create_req.port,
+        gpus=create_req.gpus,
+        consul_host="consul.internal",
+        consul_token="auto-generated-token",
+        service_name=create_req.service_name,
+        template_name=create_req.template_name,
+        service_type=create_req.service_type,
+        api_key="",
+        protocol="http",
+        consul_port=8500,
+        allow_consul=False,
+        extra_env=create_req.extra_env,
+    )
+    return deployment
+
+
 @app.post("/api/deployments/scan")
 def scan_deployments(db: Session = Depends(get_db)):
     """手动触发全量容器扫描"""

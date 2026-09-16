@@ -1,0 +1,338 @@
+"""部署方案库（DeploymentSnapshot）功能单测。
+
+覆盖：
+- serialize_deployment 从容器扫描 yaml_content 提取方案字段
+- save_snapshot 同名幂等 upsert
+- delete_runtime_deployment 自动落库
+- build_clone_payload 兼容 snapshot source（duck-typed）
+- Agent 工具 prepare_save_snapshot / prepare_deploy_from_snapshot / prepare_delete_snapshot
+"""
+import json
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from database.models import (
+    Base, Deployment, DeploymentSnapshot, Model, ModelLocation, Server,
+)
+from services.deployment_clone_service import build_clone_payload
+from services.deployment_snapshot_service import (
+    delete_snapshot, get_snapshot, list_snapshots, save_snapshot,
+    serialize_deployment, snapshot_to_dict,
+)
+
+
+def _make_db():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def _make_source_deploy(db, model_id: int, server_id: int = 1) -> Deployment:
+    container_info = {
+        "name": "vllm-m5",
+        "image": "docker.das-security.cn/hb/vllm:v1",
+        "gpu_ids": [0, 1],
+        "argv": [
+            "/opt/nvidia/nvidia_entrypoint.sh",
+            "python3", "-m", "vllm.entrypoints.openai.api_server",
+            "--model", "/home/zhaoyu/models/qwen36_35b/hf_step80",
+            "--served-model-name", "m80_s42",
+            "--tensor-parallel-size", "2",
+            "--port", "18411",
+            "--max-model-len", "262144",
+            "--gpu-memory-utilization", "0.90",
+        ],
+        "env": ["PATH=/usr/bin", "SERVED_MODEL_NAME=m80_s42"],
+        "mounts": [{"Source": "/home/zhaoyu", "Destination": "/home/zhaoyu"}],
+        "model_path": "/home/zhaoyu/models/qwen36_35b/hf_step80",
+        "status": "running",
+        "running": True,
+    }
+    d = Deployment(
+        service_name="vllm-m5",
+        server_id=server_id,
+        model_id=model_id,
+        image=container_info["image"],
+        port=18411,
+        gpus="0,1",
+        status="running",
+        yaml_content=json.dumps(container_info, ensure_ascii=False),
+        from_source="scanned",
+        service_type="chat",
+        template_name="vllm-chat",
+    )
+    db.add(d)
+    db.commit()
+    db.refresh(d)
+    return d
+
+
+class SerializeDeploymentTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80", gpu_required=2)
+        self.db.add(self.model)
+        self.db.commit()
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id)
+
+    def test_extracts_core_fields(self):
+        data = serialize_deployment(self.deploy)
+        self.assertEqual(data["image"], "docker.das-security.cn/hb/vllm:v1")
+        self.assertEqual(data["port"], 18411)
+        self.assertEqual(data["gpu_count"], 2)
+        self.assertEqual(data["source_model_path"], "/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.assertEqual(data["model_id"], self.model.id)
+        self.assertEqual(data["template_name"], "vllm-chat")
+        self.assertEqual(data["source_service_name"], "vllm-m5")
+
+    def test_extracts_vllm_flags(self):
+        data = serialize_deployment(self.deploy)
+        self.assertEqual(data["vllm_flags"]["max_model_len"], "262144")
+        self.assertEqual(data["vllm_flags"]["gpu_memory_utilization"], "0.90")
+        self.assertEqual(data["vllm_flags"]["served_model_name"], "m80_s42")
+
+    def test_filters_base_env(self):
+        data = serialize_deployment(self.deploy)
+        self.assertNotIn("PATH", data["extra_env"])
+
+
+class SaveSnapshotTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.db.add(self.model)
+        self.db.commit()
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id)
+
+    def test_save_creates_snapshot(self):
+        snap = save_snapshot(self.db, self.deploy)
+        self.assertEqual(snap.name, "vllm-m5")
+        self.assertEqual(snap.image, "docker.das-security.cn/hb/vllm:v1")
+        self.assertEqual(snap.gpu_count, 2)
+
+    def test_save_idempotent_same_name_and_source(self):
+        s1 = save_snapshot(self.db, self.deploy)
+        s2 = save_snapshot(self.db, self.deploy, description="第二次")
+        self.assertEqual(s1.id, s2.id)
+        # 只有一条
+        self.assertEqual(self.db.query(DeploymentSnapshot).count(), 1)
+        # description 被覆盖
+        self.assertEqual(s2.description, "第二次")
+
+    def test_save_different_source_creates_separate(self):
+        d2 = Deployment(
+            service_name="vllm-other", server_id=1, model_id=self.model.id,
+            image="x", port=1, gpus="0", status="running",
+        )
+        self.db.add(d2)
+        self.db.commit()
+        save_snapshot(self.db, self.deploy, name="vllm-m5")  # 同名不同 source
+        save_snapshot(self.db, d2, name="vllm-m5")
+        self.assertEqual(self.db.query(DeploymentSnapshot).count(), 2)
+
+    def test_list_snapshots_returns_dict_with_model_name(self):
+        save_snapshot(self.db, self.deploy)
+        rows = list_snapshots(self.db)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["model_name"], "qwen36_35b")
+        self.assertFalse(rows[0]["model_missing"])
+        self.assertEqual(rows[0]["source_service_name"], "vllm-m5")
+
+    def test_delete_snapshot(self):
+        snap = save_snapshot(self.db, self.deploy)
+        self.assertTrue(delete_snapshot(self.db, snap.id))
+        self.assertFalse(delete_snapshot(self.db, snap.id))  # 再删返回 False
+
+
+class AutoSnapshotOnDeleteTest(unittest.TestCase):
+    """delete_runtime_deployment 自动落库验证。"""
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/x")
+        self.db.add(self.model)
+        self.db.commit()
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id)
+
+    @mock.patch("services.agent.action_executor.get_server")
+    def test_delete_triggers_snapshot(self, mock_get_server):
+        mock_get_server.return_value = None  # 无服务器配置 → 跳过远程删除
+        from services.agent.action_executor import delete_runtime_deployment
+        result = delete_runtime_deployment(self.db, self.deploy.id)
+        self.assertEqual(result["status"], "deleted")
+        # 方案表多了一条
+        snaps = self.db.query(DeploymentSnapshot).all()
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0].source_service_name, "vllm-m5")
+        self.assertEqual(snaps[0].gpu_count, 2)
+
+
+class BuildClonePayloadFromSnapshotTest(unittest.TestCase):
+    """snapshot 直接传 build_clone_payload 验证 duck-typed 兼容。"""
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.db.add(self.model)
+        src_srv = Server(name="src", ip="1.1.1.1", ssh_user="root")
+        tgt_srv = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add_all([src_srv, tgt_srv])
+        self.db.commit()
+        for s in (src_srv, tgt_srv):
+            self.db.refresh(s)
+        self.db.refresh(self.model)
+        self.src_srv, self.tgt_srv = src_srv, tgt_srv
+        self.deploy = _make_source_deploy(self.db, self.model.id, src_srv.id)
+        # 在目标服务器登记模型位置（避免 _target_model_missing 误报）
+        self.db.add(ModelLocation(model_id=self.model.id, server_id=tgt_srv.id, path="/data/qwen36_35b"))
+        self.db.commit()
+
+    def test_payload_from_snapshot(self):
+        snap = save_snapshot(self.db, self.deploy)
+        payload = build_clone_payload(self.db, snap, self.tgt_srv, gpus="4,5", port=29000)
+        # 服务名默认 -from-plan 后缀
+        self.assertEqual(payload["service_name"], "vllm-m5-from-plan")
+        self.assertEqual(payload["model_id"], self.model.id)
+        self.assertEqual(payload["image"], "docker.das-security.cn/hb/vllm:v1")
+        self.assertEqual(payload["gpus"], "4,5")
+        self.assertEqual(payload["port"], 29000)
+        # vLLM 参数从 snapshot 还原
+        self.assertEqual(payload["extra_env"].get("MAX_MODEL_LEN"), "262144")
+        self.assertEqual(payload["extra_env"].get("GPU_MEMORY_UTILIZATION"), "0.90")
+        # tp_size 按目标 GPU 数重算
+        self.assertEqual(payload["extra_env"].get("TENSOR_PARALLEL_SIZE"), "2")
+        self.assertTrue(payload["_source_is_snapshot"])
+
+    def test_payload_service_name_collision_appends_suffix(self):
+        snap = save_snapshot(self.db, self.deploy)
+        self.db.add(Deployment(
+            service_name="vllm-m5-from-plan", server_id=self.tgt_srv.id,
+            model_id=self.model.id, image="x", port=1, gpus="0", status="running",
+        ))
+        self.db.commit()
+        payload = build_clone_payload(self.db, snap, self.tgt_srv, gpus="4,5", port=29000)
+        self.assertEqual(payload["service_name"], "vllm-m5-from-plan1")
+
+    def test_snapshot_model_id_direct_lookup(self):
+        """snapshot.model_id 优先用，找不到再走路径反查。"""
+        snap = save_snapshot(self.db, self.deploy)
+        # 删掉 Model.path 让路径反查失败，验证 model_id 直查兜底
+        self.model.path = "/other/path"
+        self.db.commit()
+        payload = build_clone_payload(self.db, snap, self.tgt_srv, gpus="4,5", port=29000)
+        self.assertEqual(payload["model_id"], self.model.id)
+
+
+class AgentToolsTest(unittest.TestCase):
+    """Agent 工具：prepare_save_snapshot / prepare_deploy_from_snapshot / prepare_delete_snapshot。"""
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.db.add(self.model)
+        src_srv = Server(name="src", ip="1.1.1.1", ssh_user="root")
+        tgt_srv = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add_all([self.model, src_srv, tgt_srv])
+        self.db.commit()
+        for x in (self.model, src_srv, tgt_srv):
+            self.db.refresh(x)
+        self.src_srv, self.tgt_srv = src_srv, tgt_srv
+        self.deploy = _make_source_deploy(self.db, self.model.id, src_srv.id)
+        self.db.add(ModelLocation(model_id=self.model.id, server_id=tgt_srv.id, path="/data/qwen36_35b"))
+        self.db.commit()
+
+    def test_prepare_save_snapshot(self):
+        from services.agent.tools.registry import invoke_tool
+        result = invoke_tool(self.db, "prepare_save_snapshot", {
+            "deployment_id": self.deploy.id, "name": "my-plan", "description": "测试",
+        })
+        self.assertEqual(result["action_type"], "save_snapshot")
+        self.assertEqual(result["params"]["name"], "my-plan")
+        self.assertEqual(result["params"]["service_name"], "vllm-m5")
+
+    def test_list_snapshots_tool(self):
+        from services.agent.tools.registry import invoke_tool
+        save_snapshot(self.db, self.deploy)
+        result = invoke_tool(self.db, "list_deployment_snapshots", {})
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["source_service_name"], "vllm-m5")
+
+    def test_get_snapshot_tool(self):
+        from services.agent.tools.registry import invoke_tool
+        snap = save_snapshot(self.db, self.deploy)
+        result = invoke_tool(self.db, "get_deployment_snapshot", {"snapshot_id": snap.id})
+        self.assertEqual(result["name"], "vllm-m5")
+        self.assertEqual(result["vllm_flags"].get("max_model_len"), "262144")
+
+    def test_prepare_deploy_from_snapshot(self):
+        from services.agent.tools.registry import invoke_tool
+        snap = save_snapshot(self.db, self.deploy)
+        result = invoke_tool(self.db, "prepare_deploy_from_snapshot", {
+            "snapshot_id": snap.id, "target_server_id": self.tgt_srv.id,
+            "gpus": "4,5", "port": 29000,
+        })
+        self.assertEqual(result["action_type"], "deploy_from_snapshot")
+        self.assertEqual(result["params"]["snapshot_id"], snap.id)
+        self.assertEqual(result["params"]["service_name"], "vllm-m5-from-plan")
+        self.assertEqual(result["params"]["gpus"], "4,5")
+        self.assertEqual(result["params"]["port"], 29000)
+
+    def test_prepare_delete_snapshot(self):
+        from services.agent.tools.registry import invoke_tool
+        snap = save_snapshot(self.db, self.deploy)
+        result = invoke_tool(self.db, "prepare_delete_snapshot", {"snapshot_id": snap.id})
+        self.assertEqual(result["action_type"], "delete_snapshot")
+        # 提示不影响运行实例
+        self.assertIn("不会卸载", "".join(result["warnings"]))
+
+    def test_executor_save_and_delete_snapshot(self):
+        import hashlib
+        from database.models import AgentAction
+        from services.agent.action_executor import ActionExecutor
+        executor = ActionExecutor()
+
+        def _make_action(action_type: str, params: dict) -> AgentAction:
+            params_json = json.dumps(params, ensure_ascii=False, sort_keys=True)
+            a = AgentAction(
+                conversation_id=1,
+                action_type=action_type,
+                status="confirmed",
+                params_json=params_json,
+                params_hash=hashlib.sha256(params_json.encode()).hexdigest(),
+            )
+            self.db.add(a)
+            self.db.commit()
+            self.db.refresh(a)
+            return a
+
+        # save_snapshot
+        action = _make_action("save_snapshot", {
+            "deployment_id": self.deploy.id, "name": "my-plan",
+        })
+        executor.execute(self.db, action.id)
+        self.db.refresh(action)
+        self.assertEqual(action.status, "succeeded")
+        snaps = self.db.query(DeploymentSnapshot).all()
+        self.assertEqual(len(snaps), 1)
+        # delete_snapshot
+        action2 = _make_action("delete_snapshot", {
+            "snapshot_id": snaps[0].id, "name": snaps[0].name,
+        })
+        executor.execute(self.db, action2.id)
+        self.db.refresh(action2)
+        self.assertEqual(action2.status, "succeeded")
+        self.assertEqual(self.db.query(DeploymentSnapshot).count(), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

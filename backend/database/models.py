@@ -110,6 +110,36 @@ class Deployment(Base):
     extra_env = Column(Text, nullable=True)  # JSON object as string
 
 
+class DeploymentSnapshot(Base):
+    """部署方案库：部署删除时自动落库，也可手动保存；可一键实例化到其他服务器/GPU。"""
+
+    __tablename__ = "deployment_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(200), nullable=False, index=True)
+    description = Column(String(500), nullable=True)
+    # 方案核心字段（从 Deployment 复制）
+    image = Column(String(200), nullable=False)
+    model_id = Column(Integer, nullable=True, index=True)     # 反查到的 Model，可空
+    source_model_path = Column(String(500), nullable=True)    # 兜底：原始模型路径
+    port = Column(Integer, nullable=True)
+    gpu_count = Column(Integer, default=1)                    # 部署时挑 N 张空闲 GPU 的依据
+    template_name = Column(String(100), nullable=True)
+    service_type = Column(String(20), default="chat")
+    extra_env = Column(Text, nullable=True)                   # JSON: 容器 env（已过滤 CUDA 噪声）
+    vllm_flags = Column(Text, nullable=True)                  # JSON: tensor_parallel/max_model_len/...
+    source_deployment_id = Column(Integer, nullable=True)     # 源部署 ID（已删则保留作追溯）
+    source_service_name = Column(String(200), nullable=True)
+    source_server_id = Column(Integer, nullable=True)
+    yaml_content = Column(Text, nullable=True)                # 完整 docker inspect JSON（兜底）
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("name", "source_service_name", name="uq_snapshot_name_source"),
+    )
+
+
 class AgentConversation(Base):
     __tablename__ = "agent_conversations"
 

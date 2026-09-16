@@ -104,6 +104,20 @@ def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
             remote_error = str(exc)
             logger.warning("删除容器失败 %s: %s", deploy_id, exc)
 
+    # 部署删除前自动落库为方案（持久保存部署方式，便于后续快速复刻）
+    # 失败不阻断删除（用户删除意图优先）；可通过 LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭
+    import os as _os
+    if _os.environ.get("LIUGUANG_SNAPSHOT_ON_DELETE", "1") != "0":
+        try:
+            from services.deployment_snapshot_service import save_snapshot
+            snap = save_snapshot(db, deploy)
+            logger.info(
+                "部署删除前已自动落库为方案 #%s: %s", snap.id, snap.name,
+            )
+        except Exception as exc:
+            logger.warning("部署删除前保存方案失败（不阻断删除）: %s", exc)
+            db.rollback()
+
     if not delete_deployment(db, deploy_id):
         raise ActionExecutorError("deployment not found")
 
@@ -168,6 +182,92 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         "port": create_req.port,
         "gpus": create_req.gpus,
         "note": "克隆部署已启动，进度可通过部署详情 / 部署列表查看",
+    }
+
+
+# ====== 部署方案库 ======
+
+def execute_save_snapshot(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    """把部署保存为方案（params 由 prepare_save_snapshot 组装）。"""
+    from services.deployment_snapshot_service import save_snapshot, snapshot_to_dict
+    deploy = get_deployment(db, int(params["deployment_id"]))
+    if not deploy:
+        raise ActionExecutorError(f"deployment {params['deployment_id']} not found")
+    snap = save_snapshot(
+        db,
+        deploy,
+        name=params.get("name") or "",
+        description=params.get("description") or "",
+    )
+    return {
+        "status": "saved",
+        "snapshot_id": snap.id,
+        "name": snap.name,
+        **{k: v for k, v in snapshot_to_dict(snap, db).items() if k in ("image", "gpu_count", "port", "template_name")},
+    }
+
+
+def execute_delete_snapshot(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    from services.deployment_snapshot_service import delete_snapshot
+    ok = delete_snapshot(db, int(params["snapshot_id"]))
+    if not ok:
+        raise ActionExecutorError(f"snapshot {params['snapshot_id']} not found")
+    return {
+        "status": "deleted",
+        "snapshot_id": int(params["snapshot_id"]),
+        "name": params.get("name", ""),
+    }
+
+
+def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    """从方案实例化部署（params 由 prepare_deploy_from_snapshot 组装）。"""
+    from api.deploy import DeployCreate, create_deployment
+    from services.deploy_service import run_deployment_async
+
+    create_req = DeployCreate(
+        service_name=params["service_name"],
+        server_id=int(params["target_server_id"]),
+        model_id=int(params["model_id"]),
+        image=params["image"],
+        port=int(params["port"]),
+        gpus=params["gpus"],
+        template_name=params.get("template_name") or "",
+        service_type=params.get("service_type") or "chat",
+        extra_env=params.get("extra_env") or {},
+    )
+    try:
+        deployment = create_deployment(db, create_req)
+    except ValueError as exc:
+        raise ActionExecutorError(str(exc)) from exc
+
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=create_req.server_id,
+        model_id=create_req.model_id,
+        image=create_req.image,
+        port=create_req.port,
+        gpus=create_req.gpus,
+        consul_host="consul.internal",
+        consul_token="auto-generated-token",
+        service_name=create_req.service_name,
+        template_name=create_req.template_name,
+        service_type=create_req.service_type,
+        api_key="",
+        protocol="http",
+        consul_port=8500,
+        allow_consul=False,
+        extra_env=create_req.extra_env,
+    )
+    return {
+        "status": "deploying",
+        "deployment_id": deployment.id,
+        "snapshot_id": int(params.get("snapshot_id") or 0),
+        "snapshot_name": params.get("snapshot_name", ""),
+        "service_name": deployment.service_name,
+        "target_server_id": create_req.server_id,
+        "port": create_req.port,
+        "gpus": create_req.gpus,
+        "note": "从方案实例化的部署已启动，进度可通过部署列表查看",
     }
 
 
@@ -326,6 +426,9 @@ _ACTION_EXECUTORS: dict[str, Callable[[Session, dict[str, Any]], dict[str, Any]]
     "deploy": default_deploy,
     "undeploy": default_undeploy,
     "clone_deployment": execute_clone_deployment,
+    "save_snapshot": execute_save_snapshot,
+    "delete_snapshot": execute_delete_snapshot,
+    "deploy_from_snapshot": execute_deploy_from_snapshot,
     "create_server": execute_create_server,
     "update_server": execute_update_server,
     "delete_server": execute_delete_server,

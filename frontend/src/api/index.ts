@@ -132,6 +132,56 @@ export const cloneDeployment = (id: number, req: CloneDeployRequest) =>
 export const previewCloneDeployment = (id: number, req: CloneDeployRequest) =>
   API.post<CloneDeployPreview>(`/deployments/${id}/clone`, { ...req, preview_only: true });
 
+// 部署方案库（DeploymentSnapshot）
+export interface DeploymentPlan {
+  id: number;
+  name: string;
+  description: string;
+  image: string;
+  model_id: number | null;
+  model_name: string;
+  model_missing: boolean;
+  source_model_path: string;
+  port: number | null;
+  gpu_count: number;
+  template_name: string;
+  service_type: string;
+  extra_env: Record<string, string | number | boolean>;
+  vllm_flags: Record<string, string | number | boolean>;
+  source_deployment_id: number | null;
+  source_service_name: string;
+  source_server_id: number | null;
+  source_server_name: string;
+  yaml_content: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+export interface SavePlanRequest {
+  deployment_id: number;
+  name?: string;
+  description?: string;
+}
+export interface DeployPlanRequest {
+  target_server_id: number;
+  service_name?: string;
+  gpus?: string;
+  port?: number | null;
+  preview_only?: boolean;
+}
+export interface DeployPlanPreview extends CloneDeployPreview {
+  snapshot_id?: number;
+  snapshot_name?: string;
+}
+export const listDeploymentPlans = () => API.get<DeploymentPlan[]>('/deployment-snapshots');
+export const getDeploymentPlan = (id: number) => API.get<DeploymentPlan>(`/deployment-snapshots/${id}`);
+export const saveDeploymentPlan = (req: SavePlanRequest) =>
+  API.post<DeploymentPlan>('/deployment-snapshots', req);
+export const deleteDeploymentPlan = (id: number) => API.delete(`/deployment-snapshots/${id}`);
+export const previewDeployFromPlan = (id: number, req: DeployPlanRequest) =>
+  API.post<DeployPlanPreview>(`/deployment-snapshots/${id}/deploy`, { ...req, preview_only: true });
+export const deployFromPlan = (id: number, req: DeployPlanRequest) =>
+  API.post<Deployment>(`/deployment-snapshots/${id}/deploy`, req);
+
 // v0.0.3 new deployment APIs
 export const getDeploymentCurl = (id: number) => API.get(`/deployments/${id}/curl`);
 export const triggerHealthCheck = (id: number) => API.post(`/deployments/${id}/health-check`);
