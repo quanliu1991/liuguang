@@ -612,7 +612,15 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
         gpus=payload["gpus"],
         template_name=payload["template_name"],
         service_type=payload["service_type"],
-        extra_env=payload["extra_env"],
+        extra_env={
+            **payload["extra_env"],
+            # 源部署真实 vLLM 启动参数（已剥离 entrypoint），用于模板渲染 command；
+            # 镜像 ENTRYPOINT 为 ["vllm","serve"] 时模板必须用此参数否则 vLLM 报 unrecognized arguments
+            "vllm_command": payload.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
+            # 源部署的模型宿主路径前缀，用于把 --chat-template 等子路径重写为新容器内路径
+            "source_model_path": payload.get("_source_model_path") or "",
+        },
     )
 
     consul_host = "consul.internal"
@@ -743,7 +751,12 @@ def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Sess
         gpus=payload["gpus"],
         template_name=payload["template_name"],
         service_type=payload["service_type"],
-        extra_env=payload["extra_env"],
+        extra_env={
+            **payload["extra_env"],
+            "vllm_command": payload.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
+            "source_model_path": payload.get("_source_model_path") or "",
+        },
     )
     try:
         deployment = create_deployment(db, create_req)

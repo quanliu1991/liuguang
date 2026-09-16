@@ -6,6 +6,7 @@ import tempfile
 import threading
 import uuid
 from datetime import datetime
+from database.models import Deployment
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml
 from services.model_transfer_service import sync_model_rsync, sync_key_files, get_transfer
@@ -149,7 +150,13 @@ def _run_deployment_impl(
             .first()
         )
         if registered_loc:
-            exit_code, _, _ = ssh.exec_command(f"test -d {registered_loc.path}")
+            # 检测"目录存在但为空"：曾发现过的空目录（rsync 中断、误登记等）会导致
+            # 部署把空目录挂进容器，vLLM 报 chat_template 不存在等难懂错误。
+            # 必须看到至少一个 safetensors / bin / pt 文件才算有效模型目录。
+            exit_code, _, _ = ssh.exec_command(
+                f"test -d {registered_loc.path} && "
+                f"find {registered_loc.path} -maxdepth 1 -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' 2>/dev/null | head -1 | grep -q ."
+            )
             if exit_code == 0:
                 remote_model_path = registered_loc.path
                 logger.info(f"[部署 {deploy_id}] 使用登记路径: {remote_model_path}")
@@ -159,8 +166,12 @@ def _run_deployment_impl(
                 db.commit()
             else:
                 logger.warning(
-                    f"[部署 {deploy_id}] 登记路径 {registered_loc.path} 不存在, 改为搜索"
+                    f"[部署 {deploy_id}] 登记路径 {registered_loc.path} 不存在或为空目录, 改为搜索"
                 )
+                # 标记 verified=0：下次扫描会重新核实，避免持续引用一个空目录
+                if registered_loc.verified:
+                    registered_loc.verified = 0
+                    db.commit()
 
         if not remote_model_path:
             remote_model_path = _search_model_on_server(ssh, model.name)
@@ -258,7 +269,58 @@ def _run_deployment_impl(
                         "allow_consul": str(allow_consul).lower(),
                         "api_key": api_key,
                         "protocol": protocol,
+                        # vLLM 启动方式适配：克隆/方案部署时优先用源部署的真实启动参数；
+                        # 普通新建部署走模板默认（旧版 python3 -m 写法 / vllm serve 写法）
+                        "vllm_command": [],
+                        "is_vllm_serve_style": False,
                     }
+                    # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 时优先使用
+                    # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot 组装的 payload）
+                    if extra_env and isinstance(extra_env, dict):
+                        vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
+                        iss = extra_env.pop("is_vllm_serve_style", None)
+                        # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
+                        # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
+                        src_model_path = extra_env.pop("source_model_path", None) or ""
+                        if isinstance(vc, list) and vc:
+                            # 把源容器内的绝对路径重写为新容器内的等价路径。
+                            # 涉及：vllm serve 第一个位置参数（模型路径）、--model 值、
+                            #      --chat-template 等路径型 flag 值
+                            container_model = f"/workspace/{model_name_for_render}"
+                            # 源容器内路径 = 源宿主路径（vllm 镜像通常直接挂宿主路径，无 /workspace 重映射）
+                            src_container_prefix = src_model_path or remote_model_path
+                            rewritten = []
+                            i = 0
+                            _PATH_FLAGS = {"--model", "--chat-template"}
+                            while i < len(vc):
+                                tok = vc[i]
+                                if (
+                                    isinstance(tok, str)
+                                    and tok in _PATH_FLAGS
+                                    and i + 1 < len(vc)
+                                    and isinstance(vc[i + 1], str)
+                                    and vc[i + 1].startswith("/")
+                                ):
+                                    rewritten.append(tok)
+                                    rewritten.append(
+                                        _rewrite_container_path(
+                                            vc[i + 1], src_container_prefix, container_model
+                                        )
+                                    )
+                                    i += 2
+                                    continue
+                                # vllm serve 风格：第一个位置参数是模型路径
+                                if i == 0 and isinstance(tok, str) and tok.startswith("/") and not tok.startswith("--"):
+                                    rewritten.append(container_model)
+                                    i += 1
+                                    continue
+                                rewritten.append(tok)
+                                i += 1
+                            params["vllm_command"] = rewritten
+                        if isinstance(iss, bool):
+                            params["is_vllm_serve_style"] = iss
+                        elif isinstance(iss, str):
+                            params["is_vllm_serve_style"] = iss.lower() in ("1", "true", "yes")
                     if extra_env:
                         params.update(extra_env)
 
@@ -338,6 +400,27 @@ def _run_deployment_impl(
     finally:
         if ssh:
             ssh.close()
+
+
+def _rewrite_container_path(
+    path: str, src_host_prefix: str, dst_container_prefix: str
+) -> str:
+    """把源容器内的绝对路径重写为新容器内的等价路径。
+
+    源部署可能把模型挂在 /opt/models/...，但新容器统一挂到 /workspace/<name>。
+    重写规则：以 src_host_prefix 开头的路径替换前缀；其他路径保持原样（如 /dev/shm）。
+    """
+    if not path or not src_host_prefix or not dst_container_prefix:
+        return path
+    src = src_host_prefix.rstrip("/")
+    dst = dst_container_prefix.rstrip("/")
+    if not src:
+        return path
+    if path == src:
+        return dst
+    if path.startswith(src + "/"):
+        return dst + path[len(src):]
+    return path
 
 
 def _render_legacy_yaml(image, gpus, remote_model_path, port, tp_size, consul_host, consul_token, service_name, model_key_path, remote_key_dir, allow_consul, consul_port):

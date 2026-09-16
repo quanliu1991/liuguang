@@ -128,6 +128,8 @@ class DeploymentSnapshot(Base):
     service_type = Column(String(20), default="chat")
     extra_env = Column(Text, nullable=True)                   # JSON: 容器 env（已过滤 CUDA 噪声）
     vllm_flags = Column(Text, nullable=True)                  # JSON: tensor_parallel/max_model_len/...
+    vllm_command = Column(Text, nullable=True)                # JSON: 真实 vLLM 启动参数（不含 entrypoint）
+    is_vllm_serve_style = Column(Integer, default=0)          # 1 = 镜像 ENTRYPOINT 已是 ["vllm","serve"]
     source_deployment_id = Column(Integer, nullable=True)     # 源部署 ID（已删则保留作追溯）
     source_service_name = Column(String(200), nullable=True)
     source_server_id = Column(Integer, nullable=True)
@@ -343,6 +345,20 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE models ADD COLUMN {col_name} {col_type}"))
                 conn.commit()
                 logger.info(f"添加列 models.{col_name}")
+            except Exception:
+                pass  # 列已存在
+
+        # deployment_snapshots 新增列：保存源部署真实 vLLM 启动参数与镜像 ENTRYPOINT 风格
+        # （vllm serve 风格镜像必须用原始 command，否则 vLLM 报 unrecognized arguments）
+        snapshot_meta_columns = [
+            ("vllm_command", "TEXT"),
+            ("is_vllm_serve_style", "INTEGER DEFAULT 0"),
+        ]
+        for col_name, col_type in snapshot_meta_columns:
+            try:
+                conn.execute(text(f"ALTER TABLE deployment_snapshots ADD COLUMN {col_name} {col_type}"))
+                conn.commit()
+                logger.info(f"添加列 deployment_snapshots.{col_name}")
             except Exception:
                 pass  # 列已存在
 

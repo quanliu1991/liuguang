@@ -185,6 +185,68 @@ class PickFreeGpusTest(unittest.TestCase):
             pick_free_gpus(server, count=2)
 
 
+class VllmEntrypointSplitTest(unittest.TestCase):
+    """parse_clone_spec 区分 entrypoint vs command 的回归测试。
+
+    背景：vllm/vllm-openai v0.28.0 等新版镜像 ENTRYPOINT=["vllm","serve"]，
+    旧实现把 entrypoint+command 拼起来解析导致把 "vllm serve" 当 vLLM 标志读，
+    再渲染到模板 command 又叠一层 python3 -m 写法，最终容器报
+    `vllm: error: unrecognized arguments: python3 -m vllm.entrypoints.openai.api_server`。
+    """
+
+    def _run(self, info: dict) -> dict:
+        src = SimpleNamespace(
+            yaml_content=json.dumps(info), image=info.get("image") or "",
+            port=info.get("_port"), template_name="vllm-chat", service_type="chat",
+        )
+        return parse_clone_spec(src)
+
+    def test_new_image_vllm_serve_entrypoint(self):
+        """新版镜像：ENTRYPOINT=['vllm','serve']，CMD 才是真正的 vLLM 参数。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.28.0",
+            "entrypoint": ["vllm", "serve"],
+            "command": ["/opt/models/qwen", "--tensor-parallel-size", "2", "--port", "18080"],
+            "argv": ["vllm", "serve", "/opt/models/qwen", "--tensor-parallel-size", "2", "--port", "18080"],
+            "env": [], "mounts": [], "gpu_ids": [0, 1], "_port": 18080,
+        }
+        spec = self._run(info)
+        self.assertTrue(spec["is_vllm_serve_style"])
+        # command 不应再包含 "vllm"/"serve" entrypoint token
+        self.assertNotIn("vllm", spec["vllm_command"])
+        self.assertNotIn("serve", spec["vllm_command"])
+        self.assertEqual(spec["model_path"], "/opt/models/qwen")
+        self.assertEqual(spec["tp_size"], 2)
+
+    def test_legacy_image_python_m_entrypoint(self):
+        """旧版镜像：ENTRYPOINT=['nvidia_entrypoint.sh']，CMD 是 python3 -m ... 写法。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.6.3",
+            "entrypoint": ["nvidia_entrypoint.sh"],
+            "command": ["python3", "-m", "vllm.entrypoints.openai.api_server",
+                        "--model", "/workspace/qwen", "--port", "8000"],
+            "argv": ["python3", "-m", "vllm.entrypoints.openai.api_server",
+                     "--model", "/workspace/qwen", "--port", "8000"],
+            "env": [], "mounts": [], "gpu_ids": [0], "_port": 8000,
+        }
+        spec = self._run(info)
+        self.assertFalse(spec["is_vllm_serve_style"])
+        self.assertEqual(spec["vllm_command"][0], "python3")
+        self.assertEqual(spec["model_path"], "/workspace/qwen")
+
+    def test_no_explicit_command_only_argv(self):
+        """旧 yaml_content 没有 entrypoint/command 字段，只有拼接 argv 的兜底场景。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.28.0",
+            "argv": ["vllm", "serve", "/m/qwen", "--port", "8000"],
+            "env": [], "mounts": [], "gpu_ids": [0], "_port": 8000,
+        }
+        spec = self._run(info)
+        self.assertTrue(spec["is_vllm_serve_style"])
+        # 兜底分支应剥掉 "vllm serve" 前缀
+        self.assertEqual(spec["vllm_command"][0], "/m/qwen")
+
+
 class PickFreePortTest(unittest.TestCase):
     @mock.patch("services.deployment_clone_service.SSHService")
     def test_reuses_preferred_when_free(self, mock_cls):

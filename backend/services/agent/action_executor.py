@@ -149,7 +149,13 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         gpus=params["gpus"],
         template_name=params.get("template_name") or "",
         service_type=params.get("service_type") or "chat",
-        extra_env=params.get("extra_env") or {},
+        extra_env={
+            **(params.get("extra_env") or {}),
+            # 透传源部署的真实 vLLM 启动参数（vllm serve 风格镜像必须用，否则 unrecognized arguments）
+            "vllm_command": params.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(params.get("is_vllm_serve_style")),
+            "source_model_path": params.get("_source_model_path") or "",
+        },
     )
     try:
         deployment = create_deployment(db, create_req)
@@ -233,7 +239,13 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
         gpus=params["gpus"],
         template_name=params.get("template_name") or "",
         service_type=params.get("service_type") or "chat",
-        extra_env=params.get("extra_env") or {},
+        extra_env={
+            **(params.get("extra_env") or {}),
+            # 透传方案保存的真实 vLLM 启动参数
+            "vllm_command": params.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(params.get("is_vllm_serve_style")),
+            "source_model_path": params.get("_source_model_path") or "",
+        },
     )
     try:
         deployment = create_deployment(db, create_req)

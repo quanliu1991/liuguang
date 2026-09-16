@@ -21,7 +21,16 @@ environment:
 restart: always
 shm_size: 10g
 
+{% if vllm_command %}
+{# 源部署原始 vLLM 启动参数（已剥离 entrypoint）——vllm serve 风格镜像 / 含 trust-remote-code、reasoning-parser 等扩展参数时使用 #}
+command: [{% for c in vllm_command %}{% if not loop.first %}, {% endif %}{{ c | tojson }}{% endfor %}]
+{% elif is_vllm_serve_style %}
+{# 镜像 ENTRYPOINT 已是 ["vllm","serve"]，CMD 只传模型路径和参数（不能再用 python3 -m 写法）#}
+command: ["/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}"]
+{% else %}
+{# 旧版镜像 ENTRYPOINT=[nvidia_entrypoint.sh]，需要完整 python3 -m 写法 #}
 command: ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}"]
+{% endif %}
 require:
   gpus:
     device: {{ gpu_list }}

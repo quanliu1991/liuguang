@@ -36,6 +36,49 @@ _VLLM_FLAG_KEYS = (
 )
 
 
+# vLLM 调用约定随版本演进：
+# - 旧版（< v0.6）：ENTRYPOINT=[nvidia_entrypoint.sh]，CMD=[python3, -m, vllm.entrypoints.openai.api_server, --model, ...]
+# - 新版（v0.6+ 镜像）：ENTRYPOINT=["vllm","serve"]，CMD=[<model_path>, --tensor-parallel-size, ...]
+# 解析时优先用 Config.Cmd（真正传给 vLLM 的参数），再决定是否拼 entrypoint。
+# 检测方式：entrypoint 末尾是 "serve" / "api_server" → 该 entrypoint 是 vLLM 子命令本身，不应再拼到 CMD 前
+_VLLM_ENTRYPOINT_TAIL_TOKENS = {"serve", "api_server"}
+
+
+def _split_vllm_argv(info: dict[str, Any], argv: list[str]) -> tuple[list[str], bool]:
+    """根据容器 entrypoint 判断真实 vLLM argv 与是否新版 'vllm serve' 写法。
+
+    Args:
+        info: docker inspect 解析出的 dict（含 entrypoint / command / argv）
+        argv: 兜底用的拼接 argv
+
+    Returns:
+        (vllm_argv, is_vllm_serve_style)
+        - vllm_argv: 真正传给 vLLM 的参数列表（不含 entrypoint 中的 'vllm serve'）
+        - is_vllm_serve_style: True 表示镜像 ENTRYPOINT 已是 ["vllm","serve"]，
+          渲染 yaml 时 command 不能再用 'python3 -m vllm.entrypoints.openai.api_server' 写法
+    """
+    entrypoint = [str(t) for t in (info.get("entrypoint") or []) if isinstance(t, str)]
+    command = [str(t) for t in (info.get("command") or []) if isinstance(t, str)]
+
+    # case 1: 新版镜像 — entrypoint 含 "vllm serve"（或末尾是 serve/api_server）
+    if entrypoint:
+        tail = entrypoint[-1]
+        if "vllm" in entrypoint and (tail in _VLLM_ENTRYPOINT_TAIL_TOKENS or "serve" in entrypoint):
+            # command 才是真正的 vLLM 参数
+            return (command or argv, True)
+
+    # case 2: 旧版镜像 — entrypoint 是 nvidia_entrypoint.sh / 空，CMD 即 vLLM argv
+    if command:
+        return (command, False)
+
+    # case 3: 只有拼接的 argv，按内容判断写法
+    if argv and argv[:2] == ["vllm", "serve"]:
+        return (argv[2:], True)
+    if argv and argv[:1] == ["vllm"]:
+        return (argv[1:], True)
+    return (argv, False)
+
+
 def parse_clone_spec(source: Deployment) -> dict[str, Any]:
     """从源部署 yaml_content 提取克隆所需的部署参数。
 
@@ -48,6 +91,8 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
           "model_path": str,        # 源服务器上的实际路径
           "vllm_flags": dict,       # --tensor-parallel-size 等参数
           "env": dict,              # 容器 env（已剥离 PATH 等基础变量）
+          "vllm_command": list,     # 真实 vLLM 启动参数（不含 entrypoint），用于渲染 yaml
+          "is_vllm_serve_style": bool,  # 镜像 ENTRYPOINT 是否已是 ["vllm","serve"]
         }
     """
     try:
@@ -55,13 +100,16 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
     except json.JSONDecodeError:
         info = {}
 
-    argv = info.get("argv") or []
+    raw_argv = info.get("argv") or []
     env_list = info.get("env") or []
     env_dict: dict[str, str] = {}
     for e in env_list:
         if "=" in e:
             k, v = e.split("=", 1)
             env_dict[k] = v
+
+    # 关键修复：分开解析 entrypoint vs command，避免把 "vllm serve" 当 vLLM 标志
+    argv, is_vllm_serve_style = _split_vllm_argv(info, raw_argv)
 
     # 从 argv 解析 --key value / --key=value
     flags: dict[str, Any] = {}
@@ -84,10 +132,18 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
             flags[k] = True
             i += 1
 
+    # 模型路径：vllm serve 风格下模型是第一个位置参数（无 --model 前缀）
+    positional_model = ""
+    if is_vllm_serve_style and argv:
+        first = argv[0]
+        if isinstance(first, str) and first.startswith("/") and not first.startswith("--"):
+            positional_model = first
+
     # 优先从 argv/env 取实际挂载的模型路径（容器内视角），再从 mounts 还原宿主路径；
     # info["model_path"] 是容器扫描提取的宿主路径，作为兜底
     model_path = (
         flags.get("model")
+        or positional_model
         or env_dict.get("MODEL")
         or info.get("model_path")
         or ""
@@ -145,6 +201,9 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
         "model_path": model_path,
         "vllm_flags": vllm_flags,
         "env": filtered_env,
+        # 真实 vLLM 启动参数（已剥离 entrypoint），用于渲染 yaml 的 command
+        "vllm_command": argv,
+        "is_vllm_serve_style": is_vllm_serve_style,
     }
 
 
@@ -256,6 +315,10 @@ def _snapshot_spec(snap) -> dict[str, Any]:
         vllm_flags = _json.loads(snap.vllm_flags or "{}")
     except (json.JSONDecodeError, TypeError):
         vllm_flags = {}
+    try:
+        vllm_command = _json.loads(snap.vllm_command or "[]")
+    except (json.JSONDecodeError, TypeError):
+        vllm_command = []
     return {
         "image": snap.image,
         "port": snap.port or 0,
@@ -264,6 +327,8 @@ def _snapshot_spec(snap) -> dict[str, Any]:
         "model_path": snap.source_model_path or "",
         "vllm_flags": vllm_flags,
         "env": extra_env,
+        "vllm_command": vllm_command,
+        "is_vllm_serve_style": bool(snap.is_vllm_serve_style),
         "_snapshot_model_id": snap.model_id,
     }
 
@@ -362,6 +427,10 @@ def build_clone_payload(
         "template_name": template_name or (src_template or "vllm-chat"),
         "service_type": src_service_type,
         "extra_env": extra_env,
+        # 渲染 yaml 时直接复用原始 vLLM 启动参数（已剥离 entrypoint）；
+        # 镜像 ENTRYPOINT 为 ["vllm","serve"] 的场景必须用此参数否则 vLLM 报 unrecognized arguments
+        "vllm_command": spec.get("vllm_command") or [],
+        "is_vllm_serve_style": bool(spec.get("is_vllm_serve_style")),
         # 给上层做后续提示，不入 Deployment 表
         "_source_model_path": spec["model_path"],
         "_target_model_missing": _model_missing_on_target(db, model.id, target_server.id),
