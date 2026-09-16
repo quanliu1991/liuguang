@@ -9,6 +9,8 @@ export type Server = {
   status: string;
   gpu_count: number;
   gpu_available: number;
+  gpu_name: string | null;
+  gpu_memory_mi: number | null;
   created_at: string;
 }
 
@@ -27,6 +29,33 @@ export type Model = {
   gpu_required: number;
   size: string;
   created_at: string;
+  weight_bytes: number | null;
+  vram_overhead_gb: number | null;
+  vram_override_gb: number | null;
+}
+
+export type ModelLocation = {
+  id: number;
+  model_id: number;
+  server_id: number;
+  path: string;
+  source: string;
+  size_bytes: number | null;
+  verified: boolean;
+  last_seen_at: string | null;
+  updated_at: string | null;
+}
+
+export type GpuEstimate = {
+  model_id: number;
+  server_id: number;
+  needed_vram_gb: number;
+  basis: string;
+  cards: number | null;
+  gpu_memory_gb: number | null;
+  gpu_name?: string | null;
+  fallback_to_field?: number;
+  reason?: string;
 }
 
 export type Deployment = {
@@ -232,4 +261,88 @@ export type CodeAuditServiceStatus = {
 export type CodeAuditMonitorResponse = {
   updated_at: string;
   services: CodeAuditServiceStatus[];
+}
+
+export type AgentActionStatus =
+  | 'proposed'
+  | 'confirmed'
+  | 'running'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+  | 'expired';
+
+export type AgentActionType =
+  | 'deploy'
+  | 'undeploy'
+  | 'create_server'
+  | 'update_server'
+  | 'delete_server'
+  | 'create_model'
+  | 'update_model'
+  | 'delete_model'
+  | 'create_image'
+  | 'update_image'
+  | 'delete_image';
+
+export type AgentEventType =
+  | 'turn.started'
+  | 'turn.completed'
+  | 'turn.failed'
+  | 'message.delta'
+  | 'message.completed'
+  | 'user.message'
+  | 'tool.started'
+  | 'tool.completed'
+  | 'action.proposed'
+  | 'action.status'
+  | 'deployment.progress';
+
+export type AgentConversation = {
+  id: number;
+  title: string;
+  status: 'idle' | 'running' | 'error';
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export type AgentMessage = {
+  id: number;
+  conversation_id: number;
+  role: 'user' | 'assistant' | 'system' | 'tool';
+  content: string;
+  event_type: string | null;
+  payload: Record<string, unknown> | null;
+  created_at: string | null;
+}
+
+export type AgentAction = {
+  id: number;
+  conversation_id: number;
+  action_type: AgentActionType;
+  status: AgentActionStatus;
+  params: Record<string, unknown>;
+  params_hash: string;
+  warnings: string[];
+  result: Record<string, unknown>;
+  error: string | null;
+  deployment_id: number | null;
+  confirm_token?: string;
+  token_expires_at: string | null;
+  created_at: string | null;
+}
+
+export type AgentEvent = {
+  id: number;
+  conversation_id: number;
+  event_type: AgentEventType | string;
+  payload: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export type AgentPageContext = {
+  route: string;
+  title?: string;
+  selected_ids?: Record<string, number | string>;
+  public_status?: Record<string, string>;
 }

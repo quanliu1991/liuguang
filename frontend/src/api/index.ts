@@ -19,6 +19,60 @@ export const createModel = (data: any) => API.post('/models', data);
 export const updateModel = (id: number, data: any) => API.put(`/models/${id}`, data);
 export const deleteModel = (id: number) => API.delete(`/models/${id}`);
 
+// Model locations / VRAM / GPU estimate
+export interface ModelLocation {
+  id: number;
+  model_id: number;
+  server_id: number;
+  path: string;
+  source: string;
+  size_bytes: number | null;
+  verified: boolean;
+  last_seen_at?: string | null;
+  updated_at?: string | null;
+}
+export interface ModelLookupResult {
+  name: string;
+  model: { id: number; name: string; path: string } | null;
+  locations: Array<Omit<ModelLocation, 'model_id'>>;
+}
+export interface GpuEstimate {
+  model_id: number;
+  server_id: number;
+  needed_vram_gb: number;
+  basis: string;
+  cards: number | null;
+  gpu_memory_gb: number | null;
+  gpu_name?: string;
+  fallback_to_field?: number;
+  reason?: string;
+}
+export const lookupModelByName = (name: string) =>
+  API.get<ModelLookupResult>('/models/lookup', { params: { name } });
+export const getModelLocations = (modelId: number) =>
+  API.get<ModelLocation[]>(`/models/${modelId}/locations`);
+export const createModelLocation = (
+  modelId: number,
+  data: { server_id: number; path: string; source?: string; size_bytes?: number | null },
+) => API.post(`/models/${modelId}/locations`, data);
+export const updateModelLocation = (
+  modelId: number,
+  locationId: number,
+  data: { path: string; source?: string; size_bytes?: number | null },
+) => API.put(`/models/${modelId}/locations/${locationId}`, data);
+export const deleteModelLocation = (modelId: number, locationId: number) =>
+  API.delete(`/models/${modelId}/locations/${locationId}`);
+export const discoverModelOnServer = (modelId: number, serverId: number) =>
+  API.post(`/models/${modelId}/discover`, null, { params: { server_id: serverId } });
+export const discoverModelByName = (name: string) =>
+  API.post('/models/discover-by-name', null, { params: { name } });
+export const patchModelVram = (
+  modelId: number,
+  data: { weight_bytes?: number | null; vram_overhead_gb?: number | null; vram_override_gb?: number | null },
+) => API.patch(`/models/${modelId}/vram`, data);
+export const getModelGpuEstimate = (modelId: number, serverId: number) =>
+  API.get<GpuEstimate>(`/models/${modelId}/gpu-estimate`, { params: { server_id: serverId } });
+
 // Deployments
 export const getDeployments = () => API.get('/deployments');
 export const scanDeployments = () => API.post('/deployments/scan');
@@ -59,5 +113,34 @@ export const getDigitalTwin = () => API.get('/digital-twin');
 
 // Code Audit Monitor
 export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
+
+// Agent
+export const getAgentConversations = () => API.get('/agent/conversations');
+export const createAgentConversation = (title = '新对话') => API.post('/agent/conversations', { title });
+export const getAgentConversation = (id: number) => API.get(`/agent/conversations/${id}`);
+export const getAgentMessages = (id: number, afterId = 0) =>
+  API.get(`/agent/conversations/${id}/messages`, { params: { after_id: afterId } });
+export const getAgentEvents = (id: number, afterId = 0) =>
+  API.get(`/agent/conversations/${id}/events`, { params: { after_id: afterId } });
+export const sendAgentMessage = (
+  id: number,
+  content: string,
+  pageContext: Record<string, unknown> = {},
+  formDraft: Record<string, unknown> | null = null,
+) => API.post(`/agent/conversations/${id}/messages`, {
+  content,
+  page_context: pageContext,
+  form_draft: formDraft,
+});
+export const confirmAgentAction = (actionId: number, confirmToken: string, idempotencyKey: string) =>
+  API.post(`/agent/actions/${actionId}/confirm`, {
+    confirm_token: confirmToken,
+    idempotency_key: idempotencyKey,
+  });
+export const cancelAgentAction = (actionId: number) =>
+  API.post(`/agent/actions/${actionId}/cancel`, { reason: 'user_cancelled' });
+export const getAgentAction = (actionId: number) => API.get(`/agent/actions/${actionId}`);
+export const getAgentStreamUrl = (id: number, afterId = 0) =>
+  `/api/agent/conversations/${id}/stream?after_id=${afterId}`;
 
 export default API;
