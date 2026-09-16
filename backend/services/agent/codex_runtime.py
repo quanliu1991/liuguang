@@ -1,0 +1,422 @@
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
+
+import aiohttp
+
+from services.agent.tools.registry import get_openai_tools
+
+ExecuteTool = Callable[[str, dict[str, Any]], Awaitable[Any]]
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "agent_llm.json"
+SYSTEM_PROMPT = (
+    "你是流光（LiuGuang）GPU 模型部署平台助手。"
+    "只能使用提供的工具；禁止 Shell、SSH 或任意命令。"
+    "查询：list_*/get_*/validate_template/get_gpu_status/get_logs/get_health 可直接调用。"
+    "变更必须先调用 prepare_* 生成待用户确认的提案，禁止声称已经执行成功。"
+    "可用变更工具包括："
+    "prepare_deployment、prepare_undeploy；"
+    "prepare_create_server、prepare_update_server、prepare_delete_server；"
+    "prepare_create_model、prepare_update_model、prepare_delete_model；"
+    "prepare_create_image、prepare_update_image、prepare_delete_image。"
+    "删除平台模型记录请用 prepare_delete_model(model_id=...)，这与 prepare_undeploy（下线部署实例）不同。"
+    "创建模型时只有 name 是必填；path（中央源路径）和 gpu_required（卡数）都已可选——"
+    "位置由模型分布（ModelLocation）表达，卡数可由 weight_bytes+vram_overhead_gb 自动估算，"
+    "用户没给就不要追问这两个字段，直接生成提案即可。"
+    "部署模板只能查询与校验，不能修改模板文件。"
+    "不要索取或复述密钥、密码、token、ssh_key。"
+    "用中文简洁回答。"
+)
+
+
+class CodexRuntimeError(RuntimeError):
+    pass
+
+
+@dataclass
+class CodexEvent:
+    type: str
+    text: str | None = None
+    tool_name: str | None = None
+    tool_args: dict[str, Any] = field(default_factory=dict)
+    tool_call_id: str | None = None
+    output: Any = None
+
+
+def _load_file_config(path: Path | None = None) -> dict[str, Any]:
+    config_path = path or CONFIG_PATH
+    if not config_path.exists():
+        return {}
+    with config_path.open(encoding="utf-8") as handle:
+        data = json.load(handle)
+    return data if isinstance(data, dict) else {}
+
+
+def _normalize_base_url(raw: str) -> str:
+    url = raw.strip().rstrip("/")
+    if url and not url.endswith("/v1"):
+        url = f"{url}/v1"
+    return url
+
+
+@dataclass
+class IsolatedCodexSettings:
+    api_key: str
+    model: str
+    base_url: str = ""
+    provider: str = "openai_compatible"
+    sandbox: str = "read-only"
+    approval_mode: str = "never"
+    web_search: bool = False
+    workspace_dir: str = "/tmp/liuguang-codex-empty"
+    timeout_seconds: int = 120
+    max_tool_rounds: int = 8
+
+    @classmethod
+    def from_env(
+        cls,
+        env: dict[str, str] | None = None,
+        file_cfg: dict[str, Any] | None = None,
+    ) -> "IsolatedCodexSettings":
+        source = env if env is not None else os.environ
+        merged: dict[str, Any] = dict(file_cfg or {})
+        if env is None and file_cfg is None:
+            merged.update(_load_file_config())
+
+        provider = (
+            source.get("LIUGUANG_CODEX_PROVIDER")
+            or merged.get("provider")
+            or "openai_compatible"
+        ).strip()
+        model = (
+            source.get("LIUGUANG_CODEX_MODEL")
+            or merged.get("model")
+            or ("gpt-5.4" if provider == "codex_sdk" else "dsv4f")
+        ).strip()
+        api_key = (
+            source.get("LIUGUANG_CODEX_API_KEY")
+            or source.get("CODEX_API_KEY")
+            or merged.get("api_key")
+            or ""
+        ).strip()
+        base_url = _normalize_base_url(
+            source.get("LIUGUANG_CODEX_BASE_URL")
+            or merged.get("base_url")
+            or ""
+        )
+        workspace_dir = (
+            source.get("LIUGUANG_CODEX_WORKSPACE")
+            or merged.get("workspace_dir")
+            or "/tmp/liuguang-codex-empty"
+        ).strip()
+        timeout_seconds = int(
+            source.get("LIUGUANG_CODEX_TIMEOUT")
+            or merged.get("timeout_seconds")
+            or 120
+        )
+        max_tool_rounds = int(
+            source.get("LIUGUANG_CODEX_MAX_TOOL_ROUNDS")
+            or merged.get("max_tool_rounds")
+            or 8
+        )
+
+        if provider == "codex_sdk" and not api_key:
+            raise CodexRuntimeError("CODEX_API_KEY is not configured")
+        if provider == "openai_compatible" and not base_url:
+            raise CodexRuntimeError("LIUGUANG_CODEX_BASE_URL is not configured")
+
+        return cls(
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
+            provider=provider,
+            workspace_dir=workspace_dir,
+            timeout_seconds=timeout_seconds,
+            max_tool_rounds=max_tool_rounds,
+        )
+
+    @classmethod
+    def load(cls) -> "IsolatedCodexSettings":
+        return cls.from_env(None, None)
+
+
+class CodexRuntime(Protocol):
+    async def ensure_thread(self, conversation_key: str) -> str:
+        ...
+
+    async def run_turn(
+        self,
+        thread_id: str,
+        prompt: str,
+        page_context: dict[str, Any] | None = None,
+        execute_tool: ExecuteTool | None = None,
+    ) -> AsyncIterator[CodexEvent]:
+        ...
+
+    async def interrupt(self, thread_id: str) -> None:
+        ...
+
+
+class FakeCodexRuntime:
+    def __init__(self, script: list[CodexEvent] | None = None) -> None:
+        self.script = list(script or [])
+        self.threads: dict[str, str] = {}
+        self.prompts: list[str] = []
+        self.interrupted: list[str] = []
+
+    async def ensure_thread(self, conversation_key: str) -> str:
+        thread_id = self.threads.get(conversation_key)
+        if not thread_id:
+            thread_id = f"fake-thread-{conversation_key}"
+            self.threads[conversation_key] = thread_id
+        return thread_id
+
+    async def run_turn(
+        self,
+        thread_id: str,
+        prompt: str,
+        page_context: dict[str, Any] | None = None,
+        execute_tool: ExecuteTool | None = None,
+    ) -> AsyncIterator[CodexEvent]:
+        del page_context, execute_tool
+        self.prompts.append(prompt)
+        if not self.script:
+            yield CodexEvent(
+                type="message.completed",
+                text="智能体未配置模型地址。请在 backend/config/agent_llm.json 填写 base_url、model、api_key。",
+            )
+            return
+        for event in list(self.script):
+            yield event
+
+    async def interrupt(self, thread_id: str) -> None:
+        self.interrupted.append(thread_id)
+
+
+class OpenAICompatibleRuntime:
+    """Talks to a vLLM/OpenAI-compatible chat endpoint such as dsv4f."""
+
+    def __init__(
+        self,
+        settings: IsolatedCodexSettings,
+        chat_fn: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    ) -> None:
+        self.settings = settings
+        self._chat_fn = chat_fn
+        self._histories: dict[str, list[dict[str, Any]]] = {}
+
+    async def ensure_thread(self, conversation_key: str) -> str:
+        thread_id = f"oaicompat-{conversation_key}"
+        self._histories.setdefault(
+            thread_id,
+            [{"role": "system", "content": SYSTEM_PROMPT}],
+        )
+        return thread_id
+
+    async def run_turn(
+        self,
+        thread_id: str,
+        prompt: str,
+        page_context: dict[str, Any] | None = None,
+        execute_tool: ExecuteTool | None = None,
+    ) -> AsyncIterator[CodexEvent]:
+        history = self._histories.setdefault(
+            thread_id,
+            [{"role": "system", "content": SYSTEM_PROMPT}],
+        )
+        # Keep system prompt current across code updates / long-lived threads.
+        if history and history[0].get("role") == "system":
+            history[0] = {"role": "system", "content": SYSTEM_PROMPT}
+        else:
+            history.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+        user_content = prompt
+        if page_context:
+            user_content = f"{prompt}\n\n当前页面上下文: {json.dumps(page_context, ensure_ascii=False)}"
+        history.append({"role": "user", "content": user_content})
+
+        for _round in range(self.settings.max_tool_rounds):
+            response = await self._chat(history)
+            message = ((response.get("choices") or [{}])[0].get("message") or {})
+            tool_calls = message.get("tool_calls") or []
+            content = message.get("content") or ""
+
+            if tool_calls:
+                history.append(
+                    {
+                        "role": "assistant",
+                        "content": content or None,
+                        "tool_calls": tool_calls,
+                    }
+                )
+                for call in tool_calls:
+                    function = call.get("function") or {}
+                    name = function.get("name") or ""
+                    raw_args = function.get("arguments") or "{}"
+                    try:
+                        arguments = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    except json.JSONDecodeError:
+                        arguments = {}
+                    if not isinstance(arguments, dict):
+                        arguments = {}
+                    yield CodexEvent(
+                        type="tool.started",
+                        tool_name=name,
+                        tool_args=arguments,
+                        tool_call_id=call.get("id"),
+                    )
+                    if execute_tool is None:
+                        raise CodexRuntimeError("tool executor is not configured")
+                    result = await execute_tool(name, arguments)
+                    yield CodexEvent(
+                        type="tool.completed",
+                        tool_name=name,
+                        tool_args=arguments,
+                        tool_call_id=call.get("id"),
+                        output=result,
+                    )
+                    history.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id"),
+                            "name": name,
+                            "content": json.dumps(result, ensure_ascii=False, default=str),
+                        }
+                    )
+                continue
+
+            text = content.strip() if isinstance(content, str) else str(content)
+            history.append({"role": "assistant", "content": text})
+            yield CodexEvent(type="message.completed", text=text)
+            return
+
+        yield CodexEvent(type="message.completed", text="工具调用轮次过多，已停止。请补充更具体的参数后重试。")
+
+    async def interrupt(self, thread_id: str) -> None:
+        del thread_id
+
+    async def _chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        payload = {
+            "model": self.settings.model,
+            "messages": messages,
+            "tools": get_openai_tools(),
+            "temperature": 0.2,
+            "max_tokens": 2048,
+        }
+        if self._chat_fn is not None:
+            return await self._chat_fn(payload)
+
+        headers = {"Content-Type": "application/json"}
+        if self.settings.api_key:
+            headers["Authorization"] = f"Bearer {self.settings.api_key}"
+        url = f"{self.settings.base_url}/chat/completions"
+        timeout = aiohttp.ClientTimeout(total=self.settings.timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload, headers=headers) as response:
+                body = await response.text()
+                if response.status >= 400:
+                    raise CodexRuntimeError(f"dsv4f/chat failed: HTTP {response.status} {body[:400]}")
+                return json.loads(body)
+
+
+class SdkCodexRuntime:
+    """Optional adapter around the official Codex Python SDK."""
+
+    def __init__(self, settings: IsolatedCodexSettings) -> None:
+        self.settings = settings
+        self._threads: dict[str, Any] = {}
+
+    def _ensure_workspace(self) -> str:
+        os.makedirs(self.settings.workspace_dir, exist_ok=True)
+        gitkeep = os.path.join(self.settings.workspace_dir, ".gitkeep")
+        if not os.path.exists(gitkeep):
+            with open(gitkeep, "w", encoding="utf-8") as handle:
+                handle.write("")
+        return self.settings.workspace_dir
+
+    async def ensure_thread(self, conversation_key: str) -> str:
+        existing = self._threads.get(conversation_key)
+        if existing:
+            return existing
+        try:
+            from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
+        except ImportError as exc:
+            raise CodexRuntimeError("openai-codex is not installed") from exc
+
+        os.environ.setdefault("CODEX_API_KEY", self.settings.api_key)
+        self._ensure_workspace()
+        overrides = [
+            f'model="{self.settings.model}"',
+            'sandbox_mode="read-only"',
+            'approval_policy="never"',
+        ]
+        if self.settings.base_url:
+            overrides.extend(
+                [
+                    'model_provider="liuguang"',
+                    "model_providers.liuguang={"
+                    f'name="LiuGuang", base_url="{self.settings.base_url}", '
+                    'env_key="CODEX_API_KEY", wire_api="responses"}',
+                ]
+            )
+        client = AsyncCodex(
+            config=CodexConfig(
+                env={"CODEX_API_KEY": self.settings.api_key, "OPENAI_API_KEY": self.settings.api_key},
+                config_overrides=tuple(overrides),
+            )
+        )
+        await client.__aenter__()
+        thread = await client.thread_start(
+            model=self.settings.model,
+            sandbox=Sandbox.read_only,
+            approval_mode=ApprovalMode.never,
+            cwd=self.settings.workspace_dir,
+            developer_instructions=SYSTEM_PROMPT,
+        )
+        thread_id = getattr(thread, "id", None) or f"sdk-thread-{conversation_key}"
+        self._threads[conversation_key] = thread_id
+        self._threads[f"{thread_id}:client"] = client
+        self._threads[f"{thread_id}:thread"] = thread
+        return thread_id
+
+    async def run_turn(
+        self,
+        thread_id: str,
+        prompt: str,
+        page_context: dict[str, Any] | None = None,
+        execute_tool: ExecuteTool | None = None,
+    ) -> AsyncIterator[CodexEvent]:
+        del execute_tool
+        thread = self._threads.get(f"{thread_id}:thread")
+        if thread is None:
+            raise CodexRuntimeError("Codex thread is not initialized")
+        context_note = ""
+        if page_context:
+            context_note = f"\n\nCurrent page context: {page_context}"
+        result = await thread.run(prompt + context_note)
+        text = getattr(result, "final_response", None) or str(result)
+        yield CodexEvent(type="message.completed", text=text)
+
+    async def interrupt(self, thread_id: str) -> None:
+        thread = self._threads.get(f"{thread_id}:thread")
+        if thread is None:
+            return
+        turn = getattr(thread, "interrupt", None)
+        if callable(turn):
+            await turn()
+
+
+def build_runtime(env: dict[str, str] | None = None) -> CodexRuntime:
+    source = env if env is not None else os.environ
+    if source.get("LIUGUANG_AGENT_FAKE"):
+        return FakeCodexRuntime()
+    try:
+        settings = IsolatedCodexSettings.from_env(source if env is not None else None)
+    except CodexRuntimeError:
+        return FakeCodexRuntime()
+    if settings.provider == "openai_compatible":
+        return OpenAICompatibleRuntime(settings)
+    return SdkCodexRuntime(settings)

@@ -41,9 +41,10 @@ class Model(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(100), nullable=False, unique=True)
-    path = Column(String(500), nullable=False)
+    # 多机路径时代：中央源路径可空，实际位置由 ModelLocation 表达
+    path = Column(String(500), nullable=True, default="")
     key_path = Column(String(500), nullable=True)
-    gpu_required = Column(Integer, nullable=False)
+    gpu_required = Column(Integer, nullable=False, default=1)
     size = Column(String(50))
     created_at = Column(DateTime, default=datetime.utcnow)
     weight_bytes = Column(Integer, nullable=True)

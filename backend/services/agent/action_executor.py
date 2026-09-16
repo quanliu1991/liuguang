@@ -1,0 +1,342 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from datetime import datetime
+from typing import Any, Callable
+
+from sqlalchemy.orm import Session
+
+from api.agent import get_action, mark_action_status, write_audit
+from api.deploy import DeployCreate, create_deployment, delete_deployment, get_deployment
+from api.image import ImageVersionCreate, ImageVersionUpdate, create_image_version, delete_image_version, update_image_version
+from api.model import ModelCreate, ModelUpdate, create_model, delete_model, update_model
+from api.server import ServerCreate, ServerUpdate, create_server, delete_server, get_server, update_server
+from services.agent.constants import UNDEPLOY_RISK_WARNING
+from services.agent.redaction import redact_value
+from services.agent.state_machine import InvalidActionTransition
+from services.deploy_service import run_deployment_async
+from services.ssh_service import SSHService
+
+logger = logging.getLogger(__name__)
+
+DeployFn = Callable[[Session, dict[str, Any]], dict[str, Any]]
+UndeployFn = Callable[[Session, dict[str, Any]], dict[str, Any]]
+
+UNDEPLOY_RESULT_MESSAGE = "删除请求已执行，不代表实例已确认释放资源。"
+
+
+class ActionExecutorError(ValueError):
+    pass
+
+
+def _hash_text(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def default_deploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    data = DeployCreate(
+        service_name=params["service_name"],
+        server_id=int(params["server_id"]),
+        model_id=int(params["model_id"]),
+        image=params["image"],
+        port=int(params["port"]),
+        gpus=str(params["gpus"]),
+        template_name=params.get("template_name") or "",
+        service_type=params.get("service_type") or "chat",
+        api_key=params.get("api_key") or "",
+        protocol=params.get("protocol") or "http",
+        consul_host=params.get("consul_host") or "",
+        consul_port=int(params.get("consul_port") or 8500),
+        allow_consul=bool(params.get("allow_consul") or False),
+        extra_env=params.get("extra_env") or {},
+    )
+    deployment = create_deployment(db, data)
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=data.server_id,
+        model_id=data.model_id,
+        image=data.image,
+        port=data.port,
+        gpus=data.gpus,
+        consul_host=data.consul_host,
+        consul_token="",
+        service_name=data.service_name,
+        template_name=data.template_name,
+        service_type=data.service_type,
+        api_key=data.api_key,
+        protocol=data.protocol,
+        consul_port=data.consul_port,
+        allow_consul=data.allow_consul,
+        extra_env=data.extra_env,
+    )
+    return {"id": deployment.id, "status": deployment.status}
+
+
+def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise ActionExecutorError("deployment not found")
+
+    remote_deleted = False
+    remote_error = None
+    server = get_server(db, deploy.server_id)
+    if server:
+        try:
+            ssh = SSHService(
+                host=server.ip,
+                username=server.ssh_user,
+                key_content=server.ssh_key,
+            )
+            exit_code, _output, error = ssh.exec_command(f"docker rm -f {deploy.service_name}")
+            ssh.close()
+            remote_deleted = exit_code == 0
+            if not remote_deleted:
+                remote_error = error or f"exit_code={exit_code}"
+            logger.info(
+                "容器删除: %s on %s, exit_code=%s",
+                deploy.service_name,
+                server.ip,
+                exit_code,
+            )
+        except Exception as exc:
+            remote_error = str(exc)
+            logger.warning("删除容器失败 %s: %s", deploy_id, exc)
+
+    if not delete_deployment(db, deploy_id):
+        raise ActionExecutorError("deployment not found")
+
+    return {
+        "status": "deleted",
+        "warnings": [UNDEPLOY_RISK_WARNING],
+        "message": UNDEPLOY_RESULT_MESSAGE,
+        "remote_deleted": remote_deleted,
+        "remote_error": remote_error,
+        "executed_at": datetime.utcnow().isoformat(),
+    }
+
+
+def default_undeploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    return delete_runtime_deployment(db, int(params["deployment_id"]))
+
+
+def execute_create_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    server = create_server(
+        db,
+        ServerCreate(
+            name=params["name"],
+            ip=params["ip"],
+            ssh_user=params["ssh_user"],
+            ssh_port=int(params.get("ssh_port") or 22),
+            gpu_count=int(params.get("gpu_count") or 0),
+        ),
+    )
+    return {"id": server.id, "name": server.name, "ip": server.ip, "status": "created"}
+
+
+def execute_update_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    server_id = int(params["server_id"])
+    updates = {
+        key: params[key]
+        for key in ("name", "ip", "ssh_user", "ssh_port", "gpu_count")
+        if key in params
+    }
+    server = update_server(db, server_id, ServerUpdate(**updates))
+    if not server:
+        raise ActionExecutorError("server not found")
+    return {"id": server.id, "name": server.name, "ip": server.ip, "status": "updated"}
+
+
+def execute_delete_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    server_id = int(params["server_id"])
+    if not delete_server(db, server_id):
+        raise ActionExecutorError("server not found")
+    return {"id": server_id, "status": "deleted"}
+
+
+def execute_create_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    model = create_model(
+        db,
+        ModelCreate(
+            name=params["name"],
+            path=params.get("path"),
+            gpu_required=int(params.get("gpu_required") or 1),
+            size=params.get("size"),
+            key_path=params.get("key_path"),
+            weight_bytes=params.get("weight_bytes"),
+            vram_overhead_gb=params.get("vram_overhead_gb"),
+            vram_override_gb=params.get("vram_override_gb"),
+        ),
+    )
+    return {"id": model.id, "name": model.name, "status": "created"}
+
+
+def execute_update_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    model_id = int(params["model_id"])
+    updates = {
+        key: params[key]
+        for key in (
+            "name",
+            "path",
+            "gpu_required",
+            "size",
+            "key_path",
+            "weight_bytes",
+            "vram_overhead_gb",
+            "vram_override_gb",
+        )
+        if key in params
+    }
+    model = update_model(db, model_id, ModelUpdate(**updates))
+    if not model:
+        raise ActionExecutorError("model not found")
+    return {"id": model.id, "name": model.name, "status": "updated"}
+
+
+def execute_delete_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    model_id = int(params["model_id"])
+    if not delete_model(db, model_id):
+        raise ActionExecutorError("model not found")
+    return {"id": model_id, "status": "deleted"}
+
+
+def execute_create_image(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    image = create_image_version(
+        db,
+        ImageVersionCreate(
+            name=params["name"],
+            version=params["version"],
+            image_url=params["image_url"],
+            is_latest=bool(params.get("is_latest") or False),
+        ),
+    )
+    return {
+        "id": image.id,
+        "name": image.name,
+        "version": image.version,
+        "status": "created",
+    }
+
+
+def execute_update_image(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    image_id = int(params["image_id"])
+    updates = {
+        key: params[key]
+        for key in ("name", "version", "image_url", "is_latest")
+        if key in params
+    }
+    image = update_image_version(db, image_id, ImageVersionUpdate(**updates))
+    if not image:
+        raise ActionExecutorError("image not found")
+    return {
+        "id": image.id,
+        "name": image.name,
+        "version": image.version,
+        "status": "updated",
+    }
+
+
+def execute_delete_image(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    image_id = int(params["image_id"])
+    if not delete_image_version(db, image_id):
+        raise ActionExecutorError("image not found")
+    return {"id": image_id, "status": "deleted"}
+
+
+_ACTION_EXECUTORS: dict[str, Callable[[Session, dict[str, Any]], dict[str, Any]]] = {
+    "deploy": default_deploy,
+    "undeploy": default_undeploy,
+    "create_server": execute_create_server,
+    "update_server": execute_update_server,
+    "delete_server": execute_delete_server,
+    "create_model": execute_create_model,
+    "update_model": execute_update_model,
+    "delete_model": execute_delete_model,
+    "create_image": execute_create_image,
+    "update_image": execute_update_image,
+    "delete_image": execute_delete_image,
+}
+
+
+class ActionExecutor:
+    def __init__(
+        self,
+        deploy_fn: DeployFn | None = None,
+        undeploy_fn: UndeployFn | None = None,
+    ) -> None:
+        self.deploy_fn = deploy_fn or default_deploy
+        self.undeploy_fn = undeploy_fn or default_undeploy
+        self._locks: set[int] = set()
+
+    def execute(self, db: Session, action_id: int) -> Any:
+        action = get_action(db, action_id)
+        if not action:
+            raise ActionExecutorError("action not found")
+        if action.status == "succeeded":
+            return action
+        if action.status != "confirmed":
+            raise ActionExecutorError("action is not confirmed")
+        if _hash_text(action.params_json) != action.params_hash:
+            raise ActionExecutorError("action params hash mismatch")
+        if action.id in self._locks:
+            return action
+        self._locks.add(action.id)
+        try:
+            try:
+                action = mark_action_status(db, action.id, "running")
+            except InvalidActionTransition as exc:
+                raise ActionExecutorError(str(exc)) from exc
+            params = json.loads(action.params_json)
+            if action.action_type == "deploy":
+                result = self.deploy_fn(db, params)
+                action = mark_action_status(
+                    db,
+                    action.id,
+                    "succeeded",
+                    result=redact_value(result),
+                    deployment_id=result.get("id"),
+                )
+            elif action.action_type == "undeploy":
+                result = self.undeploy_fn(db, params)
+                if "warnings" not in result:
+                    result["warnings"] = [UNDEPLOY_RISK_WARNING]
+                result.setdefault("message", UNDEPLOY_RESULT_MESSAGE)
+                action = mark_action_status(db, action.id, "succeeded", result=result)
+            elif action.action_type in _ACTION_EXECUTORS:
+                result = _ACTION_EXECUTORS[action.action_type](db, params)
+                action = mark_action_status(
+                    db,
+                    action.id,
+                    "succeeded",
+                    result=redact_value(result),
+                    deployment_id=result.get("deployment_id"),
+                )
+            else:
+                raise ActionExecutorError(f"unsupported action type {action.action_type}")
+            write_audit(
+                db,
+                event="action.executed",
+                conversation_id=action.conversation_id,
+                action_id=action.id,
+                actor="system",
+                summary={"action_type": action.action_type, "result": result},
+                status="succeeded",
+            )
+            return action
+        except Exception as exc:
+            mark_action_status(db, action_id, "failed", error=str(exc))
+            write_audit(
+                db,
+                event="action.failed",
+                conversation_id=action.conversation_id,
+                action_id=action_id,
+                actor="system",
+                summary={"error": str(exc)},
+                status="failed",
+            )
+            if isinstance(exc, ActionExecutorError):
+                raise
+            raise ActionExecutorError(str(exc)) from exc
+        finally:
+            self._locks.discard(action.id)

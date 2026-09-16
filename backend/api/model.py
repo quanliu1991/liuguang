@@ -7,10 +7,15 @@ from datetime import datetime
 
 class ModelCreate(BaseModel):
     name: str
-    path: str
+    # 多机路径时代 path 不再必填：位置由 ModelLocation 表达
+    path: Optional[str] = None
     key_path: Optional[str] = None
-    gpu_required: int
+    # 卡数不再必填：可由 weight_bytes + vram_overhead_gb 与服务器 gpu_memory_mi 自动估算
+    gpu_required: Optional[int] = 1
     size: Optional[str] = None
+    weight_bytes: Optional[int] = None
+    vram_overhead_gb: Optional[int] = None
+    vram_override_gb: Optional[int] = None
 
 
 class ModelUpdate(BaseModel):
@@ -19,6 +24,9 @@ class ModelUpdate(BaseModel):
     key_path: Optional[str] = None
     gpu_required: Optional[int] = None
     size: Optional[str] = None
+    weight_bytes: Optional[int] = None
+    vram_overhead_gb: Optional[int] = None
+    vram_override_gb: Optional[int] = None
 
 
 class ModelResponse(BaseModel):
