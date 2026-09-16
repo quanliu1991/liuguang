@@ -69,6 +69,18 @@ from services.curl_generate_service import (
 )
 from services.deployment_runtime_service import fetch_runtime_inference_meta
 from services.model_transfer_service import get_transfer, list_transfers
+from services.model_location_service import (
+    list_locations,
+    upsert_location,
+    delete_location as delete_model_location,
+    lookup_locations_by_name,
+    discover_on_server,
+    discover_by_name,
+    patch_vram,
+    estimate_gpus,
+)
+from pydantic import BaseModel
+from typing import Optional as _Optional
 import json
 import time
 import asyncio
@@ -252,6 +264,163 @@ def remove_model(model_id: int, db: Session = Depends(get_db)):
     if not delete_model(db, model_id):
         raise HTTPException(404, "Model not found")
     return {"status": "deleted"}
+
+
+# ====== ModelLocation / VRAM / GPU Estimate API ======
+class ModelLocationCreate(BaseModel):
+    server_id: int
+    path: str
+    source: str = "manual"
+    size_bytes: _Optional[int] = None
+
+
+class ModelLocationUpdate(BaseModel):
+    path: str
+    source: _Optional[str] = None
+    size_bytes: _Optional[int] = None
+
+
+class VramPatch(BaseModel):
+    weight_bytes: _Optional[int] = None
+    vram_overhead_gb: _Optional[int] = None
+    vram_override_gb: _Optional[int] = None
+
+
+@app.get("/api/models/lookup")
+def model_lookup(name: str, db: Session = Depends(get_db)):
+    model, locations = lookup_locations_by_name(db, name)
+    if not model:
+        return {"name": name, "model": None, "locations": []}
+    return {
+        "name": name,
+        "model": {"id": model.id, "name": model.name, "path": model.path},
+        "locations": [
+            {
+                "id": loc.id,
+                "server_id": loc.server_id,
+                "path": loc.path,
+                "source": loc.source,
+                "size_bytes": loc.size_bytes,
+                "verified": bool(loc.verified),
+            }
+            for loc in locations
+        ],
+    }
+
+
+@app.get("/api/models/{model_id}/locations")
+def model_list_locations(model_id: int, db: Session = Depends(get_db)):
+    if not get_model(db, model_id):
+        raise HTTPException(404, "Model not found")
+    locations = list_locations(db, model_id)
+    return [
+        {
+            "id": loc.id,
+            "model_id": loc.model_id,
+            "server_id": loc.server_id,
+            "path": loc.path,
+            "source": loc.source,
+            "size_bytes": loc.size_bytes,
+            "verified": bool(loc.verified),
+            "last_seen_at": loc.last_seen_at.isoformat() if loc.last_seen_at else None,
+            "updated_at": loc.updated_at.isoformat() if loc.updated_at else None,
+        }
+        for loc in locations
+    ]
+
+
+@app.post("/api/models/{model_id}/locations")
+def model_add_location(model_id: int, data: ModelLocationCreate, db: Session = Depends(get_db)):
+    if not get_model(db, model_id):
+        raise HTTPException(404, "Model not found")
+    loc = upsert_location(
+        db,
+        model_id=model_id,
+        server_id=data.server_id,
+        path=data.path,
+        source=data.source,
+        size_bytes=data.size_bytes,
+        verified=True,
+    )
+    return {"id": loc.id, "model_id": loc.model_id, "server_id": loc.server_id, "path": loc.path}
+
+
+@app.put("/api/models/{model_id}/locations/{location_id}")
+def model_update_location(
+    model_id: int,
+    location_id: int,
+    data: ModelLocationUpdate,
+    db: Session = Depends(get_db),
+):
+    if not get_model(db, model_id):
+        raise HTTPException(404, "Model not found")
+    loc = next((l for l in list_locations(db, model_id) if l.id == location_id), None)
+    if not loc:
+        raise HTTPException(404, "Location not found")
+    updated = upsert_location(
+        db,
+        model_id=model_id,
+        server_id=loc.server_id,
+        path=data.path,
+        source=data.source or loc.source,
+        size_bytes=data.size_bytes if data.size_bytes is not None else loc.size_bytes,
+        verified=bool(loc.verified),
+    )
+    return {"id": updated.id, "model_id": updated.model_id, "server_id": updated.server_id, "path": updated.path}
+
+
+@app.delete("/api/models/{model_id}/locations/{location_id}")
+def model_remove_location(model_id: int, location_id: int, db: Session = Depends(get_db)):
+    if not delete_model_location(db, model_id, location_id):
+        raise HTTPException(404, "Location not found")
+    return {"status": "deleted"}
+
+
+@app.post("/api/models/{model_id}/discover")
+def model_discover_on_server(model_id: int, server_id: int, db: Session = Depends(get_db)):
+    result = discover_on_server(db, model_id, server_id)
+    if result.get("error") == "model_not_found":
+        raise HTTPException(404, "Model not found")
+    if result.get("error") == "server_not_found":
+        raise HTTPException(404, "Server not found")
+    return result
+
+
+@app.post("/api/models/discover-by-name")
+def model_discover_by_name(name: str, db: Session = Depends(get_db)):
+    return discover_by_name(db, name)
+
+
+@app.patch("/api/models/{model_id}/vram")
+def model_patch_vram(model_id: int, data: VramPatch, db: Session = Depends(get_db)):
+    try:
+        model = patch_vram(
+            db,
+            model_id,
+            weight_bytes=data.weight_bytes,
+            vram_overhead_gb=data.vram_overhead_gb,
+            vram_override_gb=data.vram_override_gb,
+        )
+    except ValueError:
+        raise HTTPException(404, "Model not found")
+    return {
+        "id": model.id,
+        "weight_bytes": model.weight_bytes,
+        "vram_overhead_gb": model.vram_overhead_gb,
+        "vram_override_gb": model.vram_override_gb,
+    }
+
+
+@app.get("/api/models/{model_id}/gpu-estimate")
+def model_gpu_estimate(model_id: int, server_id: int, db: Session = Depends(get_db)):
+    model = get_model(db, model_id)
+    if not model:
+        raise HTTPException(404, "Model not found")
+    from api.server import get_server as _get_server
+    server = _get_server(db, server_id)
+    if not server:
+        raise HTTPException(404, "Server not found")
+    return estimate_gpus(model, server)
 
 
 # ====== Deploy API ======
