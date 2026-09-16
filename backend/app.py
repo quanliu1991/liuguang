@@ -452,11 +452,15 @@ def model_gpu_estimates(model_id: int, refresh: bool = False, db: Session = Depe
     - refresh=true 时 SSH 到所有服务器搜索模型并 du 实测
     - 兜底 Model.path 本地测量
     - 不做名字推断（那是猜测，不能作为部署依据）
+
+    GPU 元数据缺失的服务器会自动补探测（SSH 失败时按 server.name 机型标注兜底），
+    避免 estimates 里出现大量 "unknown / cards=null"。
     """
     model = get_model(db, model_id)
     if not model:
         raise HTTPException(404, "Model not found")
     from api.server import get_servers as _get_servers
+    from services.gpu_meta_service import ensure_servers_gpu_meta as _ensure_gpu_meta
     from services.model_location_service import (
         auto_fill_weight_bytes as _auto_fill,
         estimate_gpus_per_gpu_type as _per_type,
@@ -464,6 +468,14 @@ def model_gpu_estimates(model_id: int, refresh: bool = False, db: Session = Depe
     servers = _get_servers(db)
     if not servers:
         return {"model_id": model.id, "name": model.name, "weight_bytes": model.weight_bytes, "estimates": [], "reason": "no_servers"}
+    # 先补全 GPU 元数据，再分组估算；refresh=True 时强制重新探测
+    try:
+        _ensure_gpu_meta(db, servers, force=False)
+        db.refresh(model)  # commit 后 model 过期，刷新避免后续访问触发刷新 SQL 失败
+        servers = _get_servers(db)
+    except Exception as e:
+        logger.warning("GPU 元数据自动补全失败（忽略，继续用现有数据估算）: %s", e)
+        db.rollback()
     weight_before = model.weight_bytes
     weight = _auto_fill(db, model, servers if refresh else None)
     return {

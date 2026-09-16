@@ -49,6 +49,16 @@ def match_gpu_memory(gpu_name: str | None, gpu_memory_mi: int | None) -> int | N
     return None
 
 
+def _gpu_display_name(gpu_name: str | None) -> str:
+    """把显卡名归一化为短机型名（如 NVIDIA A800-SXM4-80GB → A800），便于前端分组展示。"""
+    if not gpu_name:
+        return "unknown"
+    for prefix in KNOWN_GPU_MEMORY_MI:
+        if prefix.lower() in gpu_name.lower():
+            return prefix
+    return gpu_name
+
+
 def _ssh_for(server) -> SSHService:
     return SSHService(
         host=server.ip,
@@ -638,12 +648,13 @@ def estimate_gpus(model: Model, server: Server) -> dict:
 
 
 def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict]:
-    """按 (gpu_name, gpu_memory_mi) 分组所有服务器，对每种机型分别估算卡数。
+    """按机型（短名）分组所有服务器，对每种机型分别估算卡数。
 
     Returns:
         [
-          {"gpu_name": "NVIDIA A800-SXM4-80GB", "gpu_memory_gb": 80.0,
-           "server_ids": [1,2,3], "cards": 2, "basis": "weight+overhead"},
+          {"gpu_name": "A800", "gpu_name_raw": "NVIDIA A800-SXM4-80GB",
+           "gpu_memory_gb": 80.0, "server_ids": [1,2,3],
+           "cards": 2, "basis": "weight+overhead"},
           ...
         ]
         gpu_memory_mi 缺失时尝试按 gpu_name 推断，仍无法确定则 cards=None。
@@ -655,13 +666,15 @@ def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict
     else:
         if not model.weight_bytes:
             # 权重未实测：返回每台机型的元信息，但 cards=None 提示需要实测
-            groups_meta: dict[tuple[str | None, int], dict] = {}
+            groups_meta: dict[tuple[str, int], dict] = {}
             for s in servers:
                 mem_mi = match_gpu_memory(s.gpu_name, s.gpu_memory_mi)
-                key = (s.gpu_name or "unknown", mem_mi or 0)
+                short = _gpu_display_name(s.gpu_name)
+                key = (short, mem_mi or 0)
                 if key not in groups_meta:
                     groups_meta[key] = {
-                        "gpu_name": s.gpu_name,
+                        "gpu_name": short,
+                        "gpu_name_raw": s.gpu_name,
                         "gpu_memory_mi": mem_mi,
                         "gpu_memory_gb": (mem_mi / 1024.0) if mem_mi else None,
                         "server_ids": [],
@@ -671,7 +684,8 @@ def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict
             for entry in groups_meta.values():
                 out.append(
                     {
-                        "gpu_name": entry["gpu_name"] or "unknown",
+                        "gpu_name": entry["gpu_name"],
+                        "gpu_name_raw": entry["gpu_name_raw"],
                         "gpu_memory_mi": entry["gpu_memory_mi"],
                         "gpu_memory_gb": entry["gpu_memory_gb"],
                         "server_ids": entry["server_ids"],
@@ -688,13 +702,15 @@ def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict
         needed_gb = weight_gb + overhead
         basis = "weight+overhead"
 
-    groups: dict[tuple[str | None, int], dict] = {}
+    groups: dict[tuple[str, int], dict] = {}
     for s in servers:
         mem_mi = match_gpu_memory(s.gpu_name, s.gpu_memory_mi)
-        key = (s.gpu_name or "unknown", mem_mi or 0)
+        short = _gpu_display_name(s.gpu_name)
+        key = (short, mem_mi or 0)
         if key not in groups:
             groups[key] = {
-                "gpu_name": s.gpu_name,
+                "gpu_name": short,
+                "gpu_name_raw": s.gpu_name,
                 "gpu_memory_mi": mem_mi,
                 "gpu_memory_gb": (mem_mi / 1024.0) if mem_mi else None,
                 "server_ids": [],
@@ -709,7 +725,8 @@ def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict
             cards = None
         result.append(
             {
-                "gpu_name": entry["gpu_name"] or "unknown",
+                "gpu_name": entry["gpu_name"],
+                "gpu_name_raw": entry["gpu_name_raw"],
                 "gpu_memory_mi": entry["gpu_memory_mi"],
                 "gpu_memory_gb": entry["gpu_memory_gb"],
                 "server_ids": entry["server_ids"],

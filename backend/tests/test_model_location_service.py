@@ -70,7 +70,8 @@ class EstimatePerGpuTypeTest(unittest.TestCase):
         out = estimate_gpus_per_gpu_type(m, servers)
         self.assertEqual(len(out), 3)
         by_name = {e["gpu_name"]: e for e in out}
-        a800 = by_name["NVIDIA A800-SXM4-80GB"]
+        a800 = by_name["A800"]
+        self.assertEqual(a800["gpu_name_raw"], "NVIDIA A800-SXM4-80GB")
         self.assertEqual(a800["cards"], 2)
         self.assertEqual(a800["server_ids"], [1, 2])
         h20 = by_name["H20"]

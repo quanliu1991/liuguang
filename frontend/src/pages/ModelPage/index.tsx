@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Brain, MapPin, Search } from 'lucide-react';
-import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimates, type ModelLocationPayload, type GpuEstimatesResponse } from '../../api';
+import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimates, type ModelLocationPayload, type GpuEstimatesResponse, type GpuEstimateEntry } from '../../api';
 import type { Model as ModelType, Server as ServerType } from '../../types';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
@@ -333,9 +333,17 @@ const ModelPage: React.FC = () => {
                     const entry = gpuEstimates?.estimates?.find((e) => e.server_ids.includes(record.server_id));
                     if (!entry) return <span className="text-xs text-text-muted">-</span>;
                     if (entry.cards === null) {
-                      return <span className="text-xs text-amber-600">未知（{entry.gpu_name || '未探测机型'}，需 detect-gpu）</span>;
+                      return (
+                        <span className="text-xs text-amber-600" title={entry.gpu_name_raw || entry.gpu_name || ''}>
+                          未知（{entry.gpu_name || '未探测机型'}，需 detect-gpu）
+                        </span>
+                      );
                     }
-                    return <span className="text-xs">{entry.gpu_name || '未知机型'} · {entry.cards} 卡 · 需 {entry.needed_vram_gb}GB</span>;
+                    return (
+                      <span className="text-xs" title={entry.gpu_name_raw || ''}>
+                        {entry.gpu_name || '未知机型'} · {entry.cards} 卡 · 需 {entry.needed_vram_gb}GB
+                      </span>
+                    );
                   },
                 },
                 {
@@ -412,7 +420,13 @@ const ModelPage: React.FC = () => {
                 dataSource={gpuEstimates.estimates}
                 rowKey={(r) => `${r.gpu_name}-${r.gpu_memory_mi ?? 0}`}
                 columns={[
-                  { title: '显卡', dataIndex: 'gpu_name', render: (v: string) => <span className="font-mono text-xs">{v || '未知'}</span> },
+                  {
+                    title: '显卡',
+                    dataIndex: 'gpu_name',
+                    render: (v: string, r: GpuEstimateEntry) => (
+                      <span className="font-mono text-xs" title={r.gpu_name_raw || v}>{v || '未知'}</span>
+                    ),
+                  },
                   { title: '单卡显存', dataIndex: 'gpu_memory_gb', render: (v: number | null) => v ? `${v} GB` : '-' },
                   { title: '涉及服务器', dataIndex: 'server_ids', render: (ids: number[]) => ids.length + ' 台' },
                   { title: '所需显存', dataIndex: 'needed_vram_gb', render: (v: number) => `${v} GB` },

@@ -71,6 +71,7 @@ export const patchModelVram = (
 ) => API.patch(`/models/${modelId}/vram`, data);
 export interface GpuEstimateEntry {
   gpu_name: string;
+  gpu_name_raw?: string | null;
   gpu_memory_mi: number | null;
   gpu_memory_gb: number | null;
   server_ids: number[];
