@@ -351,6 +351,9 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
 
     deployment.yaml_content = json.dumps(container_info, indent=2, ensure_ascii=False)
 
+    # 已存在部署的镜像若未登记，也补一份（覆盖部署后换镜像的场景）
+    _register_image_version(db, container_info.get("image", ""))
+
     try:
         from services.deployment_runtime_service import apply_runtime_from_container_info
         apply_runtime_from_container_info(db, deployment, server, container_info)
@@ -370,6 +373,7 @@ def _try_auto_match_model(db: Session, server_id: int, container_info: dict) -> 
     3. 从 Mounts Destination 路径中提取
     4. 从 model_path 中提取最后一段目录名作为兜底
     5. 如果 model_path 包含已注册模型的路径关键词，也尝试匹配
+    6. 仍未匹配且有完整路径 → 自动登记 Model + ModelLocation
     """
     model_path = container_info.get("model_path", "")
 
@@ -484,6 +488,54 @@ def _auto_register_model(db: Session, server_id: int, model_path: str) -> int | 
         return None
 
 
+def _register_image_version(db: Session, image_ref: str) -> None:
+    """扫描时自动登记新镜像到 image_versions（幂等，已存在或解析失败则跳过）。
+
+    镜像 ref 形如:
+      - registry/repo/name:tag       → name=registry/repo/name, version=tag
+      - registry/repo/name@sha256:xx → version=sha256:xx（截断显示）
+      - name:tag                     → name=name, version=tag
+      - name（无 tag，本地构建）      → version="latest"
+    """
+    from database.models import ImageVersion
+    from sqlalchemy.exc import IntegrityError
+
+    if not image_ref or image_ref in ("unknown", ""):
+        return
+    ref = image_ref.strip()
+    # 排除 docker ps 输出里偶见的纯 hash（无 tag 信息，登记无意义）
+    if len(ref) == 12 and all(c in "0123456789abcdef" for c in ref.lower()):
+        return
+
+    if "@" in ref:
+        base, digest = ref.split("@", 1)
+        name, version = base, digest[:50]
+    elif ":" in ref.rsplit("/", 1)[-1]:
+        # 只在最后一段（tag 位置）切，避免误切 registry:port
+        name, _, version = ref.rpartition(":")
+    else:
+        name, version = ref, "latest"
+    if not name:
+        return
+
+    existing = db.query(ImageVersion).filter(
+        ImageVersion.name == name, ImageVersion.version == version
+    ).first()
+    if existing:
+        return
+
+    try:
+        db.add(ImageVersion(name=name, version=version, image_url=ref, is_latest=0))
+        db.commit()
+        logger.info(f"扫描自动登记镜像: {name}:{version}")
+    except IntegrityError:
+        # 并发场景下其他事务已写入
+        db.rollback()
+    except Exception as exc:
+        db.rollback()
+        logger.warning(f"登记镜像失败 {ref}: {exc}")
+
+
 def _create_deployment_from_container(
     db: Session, server, container_info: dict, model_id: int
 ):
@@ -497,6 +549,9 @@ def _create_deployment_from_container(
 
     # Detected model name from host mount path or startup config
     detected_name = container_info.get("model_name_from_host") or container_info.get("model_name", "")
+
+    # 新镜像自动登记到 image_versions（幂等）
+    _register_image_version(db, container_info.get("image", ""))
 
     deploy = Deployment(
         service_name=container_info["name"],
