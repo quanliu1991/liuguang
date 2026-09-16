@@ -3,10 +3,16 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.declarative import declarative_base
 from datetime import datetime
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
-DATABASE_URL = "sqlite:///./deploy_platform.db"
+# 优先读取环境变量 LIUGUANG_DATABASE_URL / DATABASE_URL，便于测试与多环境部署
+DATABASE_URL = (
+    os.environ.get("LIUGUANG_DATABASE_URL")
+    or os.environ.get("DATABASE_URL")
+    or "sqlite:///./deploy_platform.db"
+)
 
 # SQLite uses StaticPool for threaded access; pool_size etc are for connection-pooling DBs
 engine = create_engine(
@@ -178,6 +184,52 @@ class ImageVersion(Base):
 
 
 def init_db():
+    import os as _os
+    from datetime import datetime as _dt
+
+    # 自动备份：启动时若默认 DB 存在，复制一份到 backend/backups/（保留最近 7 份）
+    if DATABASE_URL.startswith("sqlite:///"):
+        db_path = DATABASE_URL[len("sqlite:///"):]
+        if db_path and not _os.path.isabs(db_path) and not db_path.startswith("./"):
+            db_path = "./" + db_path
+        if db_path and _os.path.exists(db_path):
+            try:
+                import shutil
+                backup_dir = _os.path.join(_os.path.dirname(_os.path.abspath(db_path)) or ".", "backups")
+                _os.makedirs(backup_dir, exist_ok=True)
+                stamp = _dt.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                backup_path = _os.path.join(backup_dir, f"deploy_platform-{stamp}.db")
+                shutil.copy2(db_path, backup_path)
+                # 保留最近 7 份
+                backups = sorted(
+                    f for f in _os.listdir(backup_dir) if f.startswith("deploy_platform-") and f.endswith(".db")
+                )
+                for old in backups[:-7]:
+                    _os.remove(_os.path.join(backup_dir, old))
+                logger.info("数据库已备份: %s", backup_path)
+            except Exception as exc:
+                logger.warning("数据库备份失败（不阻断启动）: %s", exc)
+
+
+    # 防呆：默认数据库文件若意外缺失，写 ERROR 日志并要求显式确认
+    # （防止脚本悄悄重建空库覆盖丢失感知窗口）
+    if DATABASE_URL.startswith("sqlite:///"):
+        db_path = DATABASE_URL[len("sqlite:///"):]
+        if db_path.lstrip("./") == ":memory:" or db_path == ":memory:":
+            db_path = ""
+        if db_path and not _os.path.isabs(db_path) and not db_path.startswith("./"):
+            db_path = "./" + db_path
+        if db_path and not _os.path.exists(db_path):
+            logger.error(
+                "数据库文件不存在，将创建空库: %s "
+                "（若是误删，请立即停止服务并从备份恢复；确认要新建请设置 LIUGUANG_ALLOW_DB_CREATE=1）",
+                db_path,
+            )
+            if _os.environ.get("LIUGUANG_ALLOW_DB_CREATE") != "1":
+                raise RuntimeError(
+                    f"拒绝静默新建数据库 {db_path}。如确要新建空库，请设置 LIUGUANG_ALLOW_DB_CREATE=1 后重试。"
+                )
+
     Base.metadata.create_all(bind=engine)
     # 兼容旧数据库: 逐列添加新字段
     with engine.connect() as conn:

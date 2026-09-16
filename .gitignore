@@ -12,6 +12,7 @@ venv/
 .venv/
 env/
 *.db
+backend/backups/
 
 # Node
 frontend/node_modules/
@@ -33,6 +34,7 @@ logs/
 # Environment
 .env
 .env.local
+backend/config/agent_llm.local.json
 
 # OS
 .DS_Store
