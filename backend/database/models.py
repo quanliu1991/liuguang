@@ -46,6 +46,23 @@ class Model(Base):
     gpu_required = Column(Integer, nullable=False)
     size = Column(String(50))
     created_at = Column(DateTime, default=datetime.utcnow)
+    weight_bytes = Column(Integer, nullable=True)
+    vram_overhead_gb = Column(Integer, default=15)
+    vram_override_gb = Column(Integer, nullable=True)
+
+
+class ModelLocation(Base):
+    __tablename__ = "model_locations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    model_id = Column(Integer, nullable=False, index=True)
+    server_id = Column(Integer, nullable=False, index=True)
+    path = Column(String(500), nullable=False)
+    source = Column(String(20), default="manual")
+    size_bytes = Column(Integer, nullable=True)
+    verified = Column(Integer, default=0)
+    last_seen_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class Deployment(Base):
@@ -209,6 +226,19 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE servers ADD COLUMN {col_name} {col_type}"))
                 conn.commit()
                 logger.info(f"添加列 servers.{col_name}")
+            except Exception:
+                pass  # 列已存在
+
+        model_meta_columns = [
+            ("weight_bytes", "INTEGER"),
+            ("vram_overhead_gb", "INTEGER DEFAULT 15"),
+            ("vram_override_gb", "INTEGER"),
+        ]
+        for col_name, col_type in model_meta_columns:
+            try:
+                conn.execute(text(f"ALTER TABLE models ADD COLUMN {col_name} {col_type}"))
+                conn.commit()
+                logger.info(f"添加列 models.{col_name}")
             except Exception:
                 pass  # 列已存在
 
