@@ -23,6 +23,8 @@ class ServerUpdate(BaseModel):
     ssh_port: Optional[int] = None
     ssh_key: Optional[str] = None
     gpu_count: Optional[int] = None
+    gpu_name: Optional[str] = None
+    gpu_memory_mi: Optional[int] = None
 
 
 class ServerResponse(BaseModel):
@@ -34,6 +36,8 @@ class ServerResponse(BaseModel):
     status: str
     gpu_count: int
     gpu_available: int
+    gpu_name: Optional[str] = None
+    gpu_memory_mi: Optional[int] = None
     created_at: datetime
 
     class Config:

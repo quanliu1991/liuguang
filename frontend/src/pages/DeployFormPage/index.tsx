@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Form, Select, Input, InputNumber, message, Modal, Card, Progress, Tag, Button, Table, Switch, Tooltip, Alert } from 'antd';
 import { Rocket, FileText, Terminal, Cpu, Server as ServerIcon, Layers, CheckCircle, AlertCircle, Loader2, RefreshCw, Code, Activity, Copy } from 'lucide-react';
-import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl, getModelLocations, getModelGpuEstimate } from '../../api';
+import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl, getModelLocations, getModelGpuEstimates } from '../../api';
 import type { Server, Model, GpuInfo, Deployment, TemplateInfo, DeploymentCurlResponse } from '../../types';
 import { quoteAgentFormDraft } from '../../components/agent/useAgentPageContext';
 
@@ -208,7 +208,7 @@ const DeployFormPage: React.FC = () => {
     try {
       const [locRes, estRes] = await Promise.all([
         getModelLocations(modelId),
-        getModelGpuEstimate(modelId, selectedServerId).catch(() => null),
+        getModelGpuEstimates(modelId).catch(() => null),
       ]);
       const parts: string[] = [];
       if (locRes.data.length > 0) {
@@ -221,13 +221,22 @@ const DeployFormPage: React.FC = () => {
       } else {
         parts.push('无登记路径，将尝试同步');
       }
-      if (estRes?.data) {
-        const est = estRes.data;
+      if (estRes?.data?.estimates?.length) {
+        // 找到当前服务器对应的机型，未匹配则取首条
+        const all = estRes.data.estimates;
+        const est = all.find((e) => e.server_ids.includes(selectedServerId)) || all[0];
+        const weight = estRes.data.weight_bytes;
+        const weightNote = weight
+          ? `权重 ${Math.round(weight / 1e9)}GB${estRes.data.weight_source === 'auto' ? '（自动推断）' : ''}`
+          : '权重未知';
         parts.push(
           est.cards === null
-            ? `卡数未知（需 detect-gpu）`
-            : `预估 ${est.cards} 卡 / 需 ${est.needed_vram_gb}GB`,
+            ? `${weightNote} · 卡数未知（该机型显存未知）`
+            : `${weightNote} · ${est.gpu_name || '未知机型'} 预估 ${est.cards} 卡 / 需 ${est.needed_vram_gb}GB`,
         );
+        if (all.length > 1) {
+          parts.push(`其他机型: ${all.slice(1, 4).map((e) => `${e.gpu_name || '未知'} ${e.cards ?? '?'}卡`).join(', ')}`);
+        }
       }
       setModelEstimate(parts.join(' · '));
     } catch (e) {

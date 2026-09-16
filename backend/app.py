@@ -423,6 +423,38 @@ def model_gpu_estimate(model_id: int, server_id: int, db: Session = Depends(get_
     return estimate_gpus(model, server)
 
 
+@app.get("/api/models/{model_id}/gpu-estimates")
+def model_gpu_estimates(model_id: int, refresh: bool = False, db: Session = Depends(get_db)):
+    """按所有服务器上的显卡型号分别估算卡数。
+
+    weight_bytes 优先取实际查询值：
+    - ModelLocation 历史实测 size_bytes（discovery 时的 du 输出）
+    - refresh=true 时 SSH 到所有服务器搜索模型并 du 实测
+    - 兜底 Model.path 本地测量
+    - 不做名字推断（那是猜测，不能作为部署依据）
+    """
+    model = get_model(db, model_id)
+    if not model:
+        raise HTTPException(404, "Model not found")
+    from api.server import get_servers as _get_servers
+    from services.model_location_service import (
+        auto_fill_weight_bytes as _auto_fill,
+        estimate_gpus_per_gpu_type as _per_type,
+    )
+    servers = _get_servers(db)
+    if not servers:
+        return {"model_id": model.id, "name": model.name, "weight_bytes": model.weight_bytes, "estimates": [], "reason": "no_servers"}
+    weight_before = model.weight_bytes
+    weight = _auto_fill(db, model, servers if refresh else None)
+    return {
+        "model_id": model.id,
+        "name": model.name,
+        "weight_bytes": weight,
+        "weight_source": ("user" if weight_before else "measured") if weight else None,
+        "estimates": _per_type(model, servers),
+    }
+
+
 # ====== Deploy API ======
 @app.get("/api/deployments")
 def list_deployments(db: Session = Depends(get_db)):

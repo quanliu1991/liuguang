@@ -69,8 +69,28 @@ export const patchModelVram = (
   modelId: number,
   data: { weight_bytes?: number | null; vram_overhead_gb?: number | null; vram_override_gb?: number | null },
 ) => API.patch(`/models/${modelId}/vram`, data);
-export const getModelGpuEstimate = (modelId: number, serverId: number) =>
-  API.get<GpuEstimatePayload>(`/models/${modelId}/gpu-estimate`, { params: { server_id: serverId } });
+export interface GpuEstimateEntry {
+  gpu_name: string;
+  gpu_memory_mi: number | null;
+  gpu_memory_gb: number | null;
+  server_ids: number[];
+  cards: number | null;
+  needed_vram_gb: number;
+  basis: string;
+  reason?: string | null;
+}
+export interface GpuEstimatesResponse {
+  model_id: number;
+  name: string;
+  weight_bytes: number | null;
+  weight_source?: 'user' | 'measured' | null;
+  estimates: GpuEstimateEntry[];
+  reason?: string;
+}
+export const getModelGpuEstimates = (modelId: number, refresh = false) =>
+  API.get<GpuEstimatesResponse>(`/models/${modelId}/gpu-estimates`, {
+    params: refresh ? { refresh: 1 } : undefined,
+  });
 
 // Deployments
 export const getDeployments = () => API.get('/deployments');

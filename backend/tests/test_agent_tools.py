@@ -103,6 +103,49 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(result["action_type"], "undeploy")
         self.assertIn("docker rm -f", result["warnings"][0])
 
+    def test_estimate_model_cards_per_gpu_type(self):
+        # 同一模型在不同机型上分别估算：A800→2 卡；H20→1 卡；未知→None
+        h20 = Server(name="gpu-h20", ip="10.0.0.2", ssh_user="root", gpu_count=8,
+                     gpu_name="H20", gpu_memory_mi=96768)
+        unknown = Server(name="gpu-x", ip="10.0.0.3", ssh_user="root", gpu_count=4)
+        self.db.add_all([h20, unknown]); self.db.commit()
+        self.db.refresh(h20); self.db.refresh(unknown)
+        self.server.gpu_name = "NVIDIA A800-SXM4-80GB"
+        self.server.gpu_memory_mi = 81920
+        self.model.weight_bytes = 70_000_000_000
+        self.db.commit()
+
+        result = invoke_tool(self.db, "estimate_model_cards", {"model_id": self.model.id})
+        by_name = {e["gpu_name"]: e for e in result["estimates"]}
+        self.assertEqual(by_name["NVIDIA A800-SXM4-80GB"]["cards"], 2)
+        self.assertEqual(by_name["H20"]["cards"], 1)
+        # gpu_name 缺失的机器 → 归并为 "unknown"，cards 为 None
+        self.assertIsNone(by_name["unknown"]["cards"])
+
+    def test_estimate_model_cards_no_inference_by_default(self):
+        # 默认（refresh=false）不做名字推断，weight_bytes 留空等用户实测
+        self.model.name = "Llama-3-70B"
+        self.model.weight_bytes = None
+        self.model.path = None
+        self.db.commit()
+        result = invoke_tool(self.db, "estimate_model_cards", {"model_id": self.model.id})
+        self.assertIsNone(result["weight_bytes"])
+
+    def test_estimate_model_cards_uses_location_size(self):
+        # 实际查询：discovery 历史记录的 size_bytes 反写 weight_bytes
+        from database.models import ModelLocation
+        self.model.weight_bytes = None
+        self.model.path = None
+        self.db.add(ModelLocation(
+            model_id=self.model.id, server_id=self.server.id,
+            path="/data/models/qwen", source="discovered",
+            size_bytes=70_500_000_000, verified=1,
+        ))
+        self.db.commit()
+        result = invoke_tool(self.db, "estimate_model_cards", {"model_id": self.model.id})
+        self.assertEqual(result["weight_bytes"], 70_500_000_000)
+        self.assertEqual(result["weight_source"], "measured")
+
     def test_prepare_create_server_returns_proposal(self):
         result = invoke_tool(
             self.db,
@@ -128,6 +171,17 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(result["params"]["name"], "Qwen3.6-35B-A3B")
         self.assertIsNone(result["params"]["path"])
         self.assertEqual(result["params"]["gpu_required"], 1)
+        # weight_bytes 不做名字推断（猜测值不能作为部署依据）；用户未提供则留空
+        self.assertNotIn("weight_bytes", result["params"])
+
+    def test_prepare_create_model_passes_user_weight(self):
+        # 用户显式提供 weight_bytes 时透传
+        result = invoke_tool(
+            self.db,
+            "prepare_create_model",
+            {"name": "Qwen2.5-32B-Instruct-AWQ", "weight_bytes": 16_400_000_000},
+        )
+        self.assertEqual(result["params"]["weight_bytes"], 16_400_000_000)
 
     def test_prepare_create_model_accepts_vram_fields(self):
         result = invoke_tool(

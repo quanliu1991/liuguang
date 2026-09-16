@@ -19,6 +19,35 @@ logger = logging.getLogger(__name__)
 DEFAULT_VRAM_OVERHEAD_GB = 15
 BYTES_PER_GB = 1_000_000_000
 
+# 常见显卡的默认显存（MiB），用于"按机型分别估算"
+# 未探测到 gpu_memory_mi 时按此表推导；新增机型直接在此登记
+KNOWN_GPU_MEMORY_MI: dict[str, int] = {
+    "A100": 81920,
+    "A800": 81920,
+    "H100": 81920,
+    "H800": 81920,
+    "H20": 96768,
+    "H200": 141312,
+    "B200": 192512,
+    "L40S": 49152,
+    "L20": 49152,
+    "4090": 24564,
+    "4090D": 24564,
+    "3090": 24564,
+}
+
+
+def match_gpu_memory(gpu_name: str | None, gpu_memory_mi: int | None) -> int | None:
+    """按显卡名推断单卡显存（MiB）；已有显存值直接返回；未匹配返回 None。"""
+    if gpu_memory_mi:
+        return int(gpu_memory_mi)
+    if not gpu_name:
+        return None
+    for prefix, mem in KNOWN_GPU_MEMORY_MI.items():
+        if prefix.lower() in gpu_name.lower():
+            return mem
+    return None
+
 
 def _ssh_for(server) -> SSHService:
     return SSHService(
@@ -137,7 +166,12 @@ def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
                     size_bytes=size_bytes,
                     verified=True,
                 )
-                return {"found": True, "location": loc, "path": target}
+                # 反写 weight_bytes：模型尚未填时优先用磁盘占用（≈权重上限）
+                if size_bytes and not model.weight_bytes:
+                    model.weight_bytes = size_bytes
+                    db.commit()
+                    db.refresh(model)
+                return {"found": True, "location": loc, "path": target, "size_bytes": size_bytes}
         return {"found": False}
     except Exception as exc:
         logger.warning("discover_on_server 失败: %s", exc)
@@ -148,7 +182,7 @@ def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
 
 
 def discover_by_name(db: Session, name: str) -> dict:
-    """在所有服务器上按模型名搜索，命中即登记。"""
+    """在所有服务器上按模型名搜索，命中即登记；并把首个发现的尺寸写入 Model.weight_bytes。"""
     servers = db.query(Server).all()
     hits = []
     errors = []
@@ -160,12 +194,14 @@ def discover_by_name(db: Session, name: str) -> dict:
                 target = f"{base.rstrip('/')}/{name}"
                 exit_code, _, _ = ssh.exec_command(f"test -d {target}")
                 if exit_code == 0:
+                    size_bytes = _measure_remote_path(ssh, target)
                     hits.append(
                         {
                             "server_id": server.id,
                             "server_ip": server.ip,
                             "server_name": server.name,
                             "path": target,
+                            "size_bytes": size_bytes,
                         }
                     )
                     break
@@ -174,7 +210,164 @@ def discover_by_name(db: Session, name: str) -> dict:
         finally:
             if ssh:
                 ssh.close()
+
+    # 反写 Model.weight_bytes
+    if hits:
+        model = db.query(Model).filter(Model.name == name).first()
+        if model and not model.weight_bytes:
+            for hit in hits:
+                if hit.get("size_bytes"):
+                    model.weight_bytes = hit["size_bytes"]
+                    db.commit()
+                    db.refresh(model)
+                    break
     return {"name": name, "servers": hits, "errors": errors}
+
+
+# === weight_bytes 自动获取：从模型名推断 ===
+# 常见命名: <家族><参数量><变体>，参数量单位 B/M；量化后缀降低有效字节数
+_QUANT_BYTES_PER_PARAM = {
+    "fp32": 4.0,
+    "fp16": 2.0,
+    "bf16": 2.0,
+    "fp8": 1.0,
+    "int8": 1.0,
+    "q8": 1.0,
+    "int4": 0.5,
+    "q4": 0.5,
+    "awq": 0.5,
+    "gptq": 0.5,
+    "gguf-q4": 0.5,
+}
+
+
+def infer_weight_bytes_from_name(name: str) -> int | None:
+    """从模型名推断权重字节数。
+
+    支持: Qwen3.6-35B-A3B / Llama-3-70B / deepseek-v3-671B /
+          Qwen2.5-32B-Instruct-AWQ / mixtral-8x7B
+    未识别返回 None。
+    """
+    import re
+
+    n = name.lower()
+    if not n:
+        return None
+    # 量化后缀（先匹配更具体的）
+    quant = 2.0  # 默认按 bf16
+    for suffix, bpp in sorted(_QUANT_BYTES_PER_PARAM.items(), key=lambda x: -len(x[0])):
+        if suffix in n:
+            quant = bpp
+            break
+    # 主参数量: 数字+B/M
+    main = re.search(r"(\d+(?:\.\d+)?)([bm])(?![a-z0-9])", n)
+    # MoE: 8x7B → 用激活参数 7B
+    moe = re.search(r"(\d+)x(\d+(?:\.\d+)?)([bm])", n)
+    if moe:
+        try:
+            active = float(moe.group(2))
+            unit = moe.group(3)
+            params = active * (1e9 if unit == "b" else 1e6)
+        except ValueError:
+            return None
+    elif main:
+        try:
+            val = float(main.group(1))
+            unit = main.group(2)
+            params = val * (1e9 if unit == "b" else 1e6)
+        except ValueError:
+            return None
+    else:
+        return None
+    return int(params * quant)
+
+
+# === weight_bytes 自动获取：本地路径测量 ===
+def measure_weight_bytes_from_path(path: str | None) -> int | None:
+    """本地 du 测量；路径不存在或失败返回 None。"""
+    if not path:
+        return None
+    import os
+
+    if not os.path.exists(path):
+        return None
+    try:
+        total = 0
+        if os.path.isfile(path):
+            return os.path.getsize(path)
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, f))
+                except OSError:
+                    pass
+        return total or None
+    except Exception:
+        return None
+
+
+def auto_fill_weight_bytes(db: Session, model: Model, servers: list[Server] | None = None) -> int | None:
+    """自动获取 weight_bytes，全部走"实际查询"，**不做模型名推断**：
+
+    1. 已有值直接返回（不覆盖）
+    2. ModelLocation 中已有 size_bytes（取最大值——历史 discovery 实测）
+    3. SSH 到服务器常见目录搜索模型并 du 实测（仅当显式传入 servers 时）
+    4. Model.path 本地测量（中心源路径）
+
+    Args:
+        servers: 参与远程搜索的服务器列表；None 时跳过 SSH（用于只读场景避免阻塞）。
+    """
+    if model.weight_bytes:
+        return model.weight_bytes
+
+    # 1. ModelLocation 已有 size（来自上次 discovery 的 du 实测）
+    loc_size = (
+        db.query(ModelLocation)
+        .filter(ModelLocation.model_id == model.id, ModelLocation.size_bytes.isnot(None))
+        .order_by(ModelLocation.size_bytes.desc())
+        .first()
+    )
+    if loc_size and loc_size.size_bytes:
+        model.weight_bytes = loc_size.size_bytes
+        db.commit()
+        db.refresh(model)
+        return model.weight_bytes
+
+    # 2. SSH 实测（重，仅在显式提供 servers 时执行）
+    if servers:
+        remote = _measure_weight_bytes_remote(db, model, servers)
+        if remote:
+            model.weight_bytes = remote
+            db.commit()
+            db.refresh(model)
+            return model.weight_bytes
+
+    # 3. 本地路径测量（最后一道"实际查询"）
+    local = measure_weight_bytes_from_path(model.path)
+    if local:
+        model.weight_bytes = local
+        db.commit()
+        db.refresh(model)
+        return model.weight_bytes
+    # 全部失败：返回 None；不做模型名推断（猜测值不能作为部署依据，
+    # 用户可显式调用 estimate_model_cards(refresh=true) 重新实测）
+    return None
+
+
+def _measure_weight_bytes_remote(db: Session, model: Model, servers: list[Server]) -> int | None:
+    """SSH 到每台服务器常见目录搜索模型名，du 实测尺寸；取最大值返回。"""
+    best: int | None = None
+    for server in servers:
+        try:
+            result = discover_on_server(db, model.id, server.id)
+        except Exception as exc:
+            logger.warning("远端尺寸测量失败 server=%s: %s", server.ip, exc)
+            continue
+        if result.get("found") and result.get("size_bytes"):
+            size = int(result["size_bytes"])
+            if best is None or size > best:
+                best = size
+    return best
 
 
 def patch_vram(
@@ -235,3 +428,89 @@ def estimate_gpus(model: Model, server: Server) -> dict:
         "gpu_memory_gb": round(gpu_memory_gb, 2),
         "gpu_name": server.gpu_name,
     }
+
+
+def estimate_gpus_per_gpu_type(model: Model, servers: list[Server]) -> list[dict]:
+    """按 (gpu_name, gpu_memory_mi) 分组所有服务器，对每种机型分别估算卡数。
+
+    Returns:
+        [
+          {"gpu_name": "NVIDIA A800-SXM4-80GB", "gpu_memory_gb": 80.0,
+           "server_ids": [1,2,3], "cards": 2, "basis": "weight+overhead"},
+          ...
+        ]
+        gpu_memory_mi 缺失时尝试按 gpu_name 推断，仍无法确定则 cards=None。
+        weight_bytes 未实测且无 override 时 cards=None（避免误导）。
+    """
+    if model.vram_override_gb:
+        needed_gb = float(model.vram_override_gb)
+        basis = "override"
+    else:
+        if not model.weight_bytes:
+            # 权重未实测：返回每台机型的元信息，但 cards=None 提示需要实测
+            groups_meta: dict[tuple[str | None, int], dict] = {}
+            for s in servers:
+                mem_mi = match_gpu_memory(s.gpu_name, s.gpu_memory_mi)
+                key = (s.gpu_name or "unknown", mem_mi or 0)
+                if key not in groups_meta:
+                    groups_meta[key] = {
+                        "gpu_name": s.gpu_name,
+                        "gpu_memory_mi": mem_mi,
+                        "gpu_memory_gb": (mem_mi / 1024.0) if mem_mi else None,
+                        "server_ids": [],
+                    }
+                groups_meta[key]["server_ids"].append(s.id)
+            out = []
+            for entry in groups_meta.values():
+                out.append(
+                    {
+                        "gpu_name": entry["gpu_name"] or "unknown",
+                        "gpu_memory_mi": entry["gpu_memory_mi"],
+                        "gpu_memory_gb": entry["gpu_memory_gb"],
+                        "server_ids": entry["server_ids"],
+                        "cards": None,
+                        "needed_vram_gb": None,
+                        "basis": "weight+overhead",
+                        "reason": "weight_not_measured",
+                    }
+                )
+            out.sort(key=lambda x: -(x["gpu_memory_gb"] or 0))
+            return out
+        weight_gb = model.weight_bytes / BYTES_PER_GB
+        overhead = model.vram_overhead_gb or DEFAULT_VRAM_OVERHEAD_GB
+        needed_gb = weight_gb + overhead
+        basis = "weight+overhead"
+
+    groups: dict[tuple[str | None, int], dict] = {}
+    for s in servers:
+        mem_mi = match_gpu_memory(s.gpu_name, s.gpu_memory_mi)
+        key = (s.gpu_name or "unknown", mem_mi or 0)
+        if key not in groups:
+            groups[key] = {
+                "gpu_name": s.gpu_name,
+                "gpu_memory_mi": mem_mi,
+                "gpu_memory_gb": (mem_mi / 1024.0) if mem_mi else None,
+                "server_ids": [],
+            }
+        groups[key]["server_ids"].append(s.id)
+
+    result = []
+    for entry in groups.values():
+        if entry["gpu_memory_gb"]:
+            cards = int(math.ceil(needed_gb / entry["gpu_memory_gb"]))
+        else:
+            cards = None
+        result.append(
+            {
+                "gpu_name": entry["gpu_name"] or "unknown",
+                "gpu_memory_mi": entry["gpu_memory_mi"],
+                "gpu_memory_gb": entry["gpu_memory_gb"],
+                "server_ids": entry["server_ids"],
+                "cards": cards,
+                "needed_vram_gb": round(needed_gb, 2),
+                "basis": basis,
+                "reason": None if entry["gpu_memory_gb"] else "gpu_memory_unknown",
+            }
+        )
+    result.sort(key=lambda x: -(x["gpu_memory_gb"] or 0))
+    return result

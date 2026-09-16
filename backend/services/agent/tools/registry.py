@@ -105,6 +105,8 @@ def _server_public(server) -> dict[str, Any]:
         "status": server.status,
         "gpu_count": server.gpu_count,
         "gpu_available": server.gpu_available,
+        "gpu_name": server.gpu_name,
+        "gpu_memory_mi": server.gpu_memory_mi,
     }
 
 
@@ -365,10 +367,53 @@ def prepare_create_model(db: Session, **kwargs) -> dict[str, Any]:
         "size": str(kwargs.get("size") or "").strip() or None,
         "key_path": str(kwargs.get("key_path") or "").strip() or None,
     }
+    # weight_bytes 仅在用户显式提供时录入；
+    # 未提供则留空，等用户调用 estimate_model_cards(refresh=true) 实测获取。
+    # 不做名字推断（猜测值不能作为部署依据）。
     for opt in ("weight_bytes", "vram_overhead_gb", "vram_override_gb"):
         if kwargs.get(opt) not in (None, ""):
             params[opt] = int(kwargs[opt])
     return _proposal("create_model", params)
+
+
+def estimate_model_cards(db: Session, model_id: int, refresh: bool = False) -> dict[str, Any]:
+    """只读工具：返回该模型在所有不同显卡机型上的卡数估算。
+
+    Args:
+        refresh: True 时 SSH 到所有服务器实测模型尺寸并写回 weight_bytes；
+                 默认 False 用已有 weight_bytes / ModelLocation 缓存，不阻塞。
+    """
+    from services.model_location_service import (
+        auto_fill_weight_bytes,
+        estimate_gpus_per_gpu_type,
+    )
+
+    model = get_model(db, int(model_id))
+    if not model:
+        raise ToolError("model not found")
+    servers = get_servers(db)
+    if not servers:
+        return {
+            "model_id": model.id,
+            "name": model.name,
+            "weight_bytes": model.weight_bytes,
+            "weight_source": None,
+            "estimates": [],
+            "reason": "no_servers",
+        }
+    weight_before = model.weight_bytes
+    weight = auto_fill_weight_bytes(db, model, servers if refresh else None)
+    estimates = estimate_gpus_per_gpu_type(model, servers)
+    source: str | None = None
+    if weight:
+        source = "user" if weight_before else "measured"
+    return {
+        "model_id": model.id,
+        "name": model.name,
+        "weight_bytes": weight,
+        "weight_source": source,
+        "estimates": estimates,
+    }
 
 
 def prepare_update_model(db: Session, **kwargs) -> dict[str, Any]:
@@ -480,6 +525,7 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_templates": list_templates,
     "get_server": get_server_tool,
     "get_model": get_model_tool,
+    "estimate_model_cards": estimate_model_cards,
     "get_image": get_image_tool,
     "get_template": get_template_tool,
     "validate_template": validate_template_tool,
@@ -508,6 +554,7 @@ READ_ONLY_TOOLS = {
     "list_templates",
     "get_server",
     "get_model",
+    "estimate_model_cards",
     "get_image",
     "get_template",
     "validate_template",
@@ -558,6 +605,18 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "get_model": {
         "type": "object",
         "properties": {"model_id": {"type": "integer"}},
+        "required": ["model_id"],
+        "additionalProperties": False,
+    },
+    "estimate_model_cards": {
+        "type": "object",
+        "properties": {
+            "model_id": {"type": "integer"},
+            "refresh": {
+                "type": "boolean",
+                "description": "True 时 SSH 实测模型尺寸并刷新 weight_bytes（慢，几秒）；默认 False 用缓存",
+            },
+        },
         "required": ["model_id"],
         "additionalProperties": False,
     },
@@ -738,6 +797,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "list_templates": "列出部署模板",
     "get_server": "查询单台服务器详情（不含 SSH 密钥）",
     "get_model": "查询单个模型详情",
+    "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",
     "get_image": "查询单个镜像版本详情",
     "get_template": "查询部署模板详情与 YAML 预览",
     "validate_template": "校验部署参数是否满足模板要求",

@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Brain, MapPin, Search } from 'lucide-react';
-import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimate, type ModelLocationPayload, type GpuEstimatePayload } from '../../api';
+import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimates, type ModelLocationPayload, type GpuEstimatesResponse } from '../../api';
 import type { Model as ModelType, Server as ServerType } from '../../types';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
@@ -18,7 +18,8 @@ const ModelPage: React.FC = () => {
   const [servers, setServers] = useState<ServerType[]>([]);
   const [locationLoading, setLocationLoading] = useState(false);
   const [locForm] = Form.useForm();
-  const [estimates, setEstimates] = useState<Record<number, GpuEstimatePayload>>({});
+  const [gpuEstimates, setGpuEstimates] = useState<GpuEstimatesResponse | null>(null);
+  const [refreshingWeight, setRefreshingWeight] = useState(false);
   const [vramForm] = Form.useForm();
 
   const fetchModels = async () => {
@@ -76,22 +77,14 @@ const ModelPage: React.FC = () => {
     setLocationDrawerOpen(true);
     setLocationLoading(true);
     try {
-      const [locRes, srvRes] = await Promise.all([getModelLocations(record.id), getServers()]);
+      const [locRes, srvRes, estRes] = await Promise.all([
+        getModelLocations(record.id),
+        getServers(),
+        getModelGpuEstimates(record.id).catch(() => null),
+      ]);
       setLocations(locRes.data);
       setServers(srvRes.data);
-      // 并发取每台服务器上的卡数估算
-      const estimateMap: Record<number, GpuEstimatePayload> = {};
-      await Promise.all(
-        locRes.data.map(async (loc: ModelLocationPayload) => {
-          try {
-            const est = await getModelGpuEstimate(record.id, loc.server_id);
-            estimateMap[loc.server_id] = est.data;
-          } catch (e) {
-            // 单台失败忽略
-          }
-        })
-      );
-      setEstimates(estimateMap);
+      setGpuEstimates(estRes?.data ?? null);
     } catch (e) {
       message.error('加载模型分布失败');
     }
@@ -337,12 +330,12 @@ const ModelPage: React.FC = () => {
                   title: '卡数估算',
                   key: 'estimate',
                   render: (_: any, record: ModelLocationPayload) => {
-                    const est = estimates[record.server_id];
-                    if (!est) return <span className="text-xs text-text-muted">-</span>;
-                    if (est.cards === null) {
-                      return <span className="text-xs text-amber-600">未知（请先 detect-gpu）</span>;
+                    const entry = gpuEstimates?.estimates?.find((e) => e.server_ids.includes(record.server_id));
+                    if (!entry) return <span className="text-xs text-text-muted">-</span>;
+                    if (entry.cards === null) {
+                      return <span className="text-xs text-amber-600">未知（{entry.gpu_name || '未探测机型'}，需 detect-gpu）</span>;
                     }
-                    return <span className="text-xs">{est.cards} 卡 · 需 {est.needed_vram_gb}GB</span>;
+                    return <span className="text-xs">{entry.gpu_name || '未知机型'} · {entry.cards} 卡 · 需 {entry.needed_vram_gb}GB</span>;
                   },
                 },
                 {
@@ -374,6 +367,66 @@ const ModelPage: React.FC = () => {
               </Form.Item>
               <Button type="primary" onClick={handleAddLocation}>登记</Button>
             </Form>
+          </div>
+
+          <div>
+            <div className="text-sm font-medium mb-2 flex items-center gap-2">
+              <span>多机型卡数估算</span>
+              {gpuEstimates?.weight_bytes ? (
+                <span className="text-xs text-text-muted">
+                  权重 {Math.round(gpuEstimates.weight_bytes / 1e9)}GB
+                  {gpuEstimates.weight_source === 'measured' ? '（实测）' : ''}
+                </span>
+              ) : (
+                <span className="text-xs text-amber-600">权重未实测，无法估算卡数</span>
+              )}
+              <Button
+                size="small"
+                icon={<RefreshCw size={12} />}
+                loading={refreshingWeight}
+                onClick={async () => {
+                  if (!locationModel) return;
+                  setRefreshingWeight(true);
+                  try {
+                    const res = await getModelGpuEstimates(locationModel.id, true);
+                    setGpuEstimates(res.data);
+                    const m = models.find((m) => m.id === locationModel.id);
+                    if (m && res.data.weight_bytes) {
+                      m.weight_bytes = res.data.weight_bytes;
+                      setModels([...models]);
+                    }
+                    message.success(res.data.weight_bytes ? '已实测' : '所有服务器均未找到该模型');
+                  } catch (e) {
+                    message.error('实测失败');
+                  }
+                  setRefreshingWeight(false);
+                }}
+              >
+                SSH 实测权重
+              </Button>
+            </div>
+            {gpuEstimates?.estimates?.length ? (
+              <Table
+                size="small"
+                pagination={false}
+                dataSource={gpuEstimates.estimates}
+                rowKey={(r) => `${r.gpu_name}-${r.gpu_memory_mi ?? 0}`}
+                columns={[
+                  { title: '显卡', dataIndex: 'gpu_name', render: (v: string) => <span className="font-mono text-xs">{v || '未知'}</span> },
+                  { title: '单卡显存', dataIndex: 'gpu_memory_gb', render: (v: number | null) => v ? `${v} GB` : '-' },
+                  { title: '涉及服务器', dataIndex: 'server_ids', render: (ids: number[]) => ids.length + ' 台' },
+                  { title: '所需显存', dataIndex: 'needed_vram_gb', render: (v: number) => `${v} GB` },
+                  {
+                    title: '预估卡数',
+                    dataIndex: 'cards',
+                    render: (v: number | null) =>
+                      v === null ? <span className="text-amber-600 text-xs">未知</span> : <span className="font-medium">{v} 卡</span>,
+                  },
+                ]}
+              />
+            ) : (
+              <div className="text-xs text-text-muted">无可用估算（无服务器或权重未实测）</div>
+            )}
           </div>
 
           <div>
