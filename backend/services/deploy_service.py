@@ -29,6 +29,11 @@ REMOTE_MODEL_SEARCH_DIRS = [
     "/home",
 ]
 
+# find 递归深度：3 = <root>/<user>/<model>，4 = <root>/<user>/<subdir>/<model>
+# 实测 74 服务器：4 个根全 miss 时 3→0.24s、4→2.8s、5→2.9s、6→2.9s
+# 取 4 平衡覆盖度与耗时；如需更深的非标路径，通过 LIUGUANG_MODEL_FIND_MAXDEPTH 覆盖
+REMOTE_MODEL_FIND_MAXDEPTH = int(os.environ.get("LIUGUANG_MODEL_FIND_MAXDEPTH", "4"))
+
 # In-memory progress store: {deploy_id: {"step": str, "message": str, "percent": int, "status": str}}
 # 注意：进程内 dict，多 worker / 重启会丢失；前端发现拿不到时会回退到查询 Deployment.status
 _deploy_progress: dict[int, dict] = {}
@@ -62,7 +67,10 @@ def _search_model_on_server(ssh: SSHService, model_name: str) -> str | None:
         找到的模型绝对路径, 或 None
     """
     for search_dir in REMOTE_MODEL_SEARCH_DIRS:
-        cmd = f"find {search_dir} -maxdepth 3 -type d -name '{model_name}' 2>/dev/null | head -1"
+        cmd = (
+            f"find {search_dir} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
+            f"-type d -name '{model_name}' 2>/dev/null | head -1"
+        )
         exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
         if exit_code == 0:
             found_path = output.strip()

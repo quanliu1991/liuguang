@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 
 from database.models import Model, ModelLocation, Server
 from services.ssh_service import SSHService
-from services.deploy_service import REMOTE_MODEL_SEARCH_DIRS
+from services.deploy_service import REMOTE_MODEL_SEARCH_DIRS, REMOTE_MODEL_FIND_MAXDEPTH
 
 logger = logging.getLogger(__name__)
 
@@ -309,12 +309,13 @@ def _measure_remote_path(ssh: SSHService, path: str) -> Optional[int]:
 def _find_remote_model(ssh: SSHService, model_name: str) -> Optional[str]:
     """在 REMOTE_MODEL_SEARCH_DIRS 下递归查找名为 model_name 的目录，返回第一个命中路径。
 
-    与 deploy_service._search_model_on_server 保持一致（find -maxdepth 3），
+    与 deploy_service._search_model_on_server 保持一致（find -maxdepth 共用常量），
     解决 "模型在 /home/<user>/llm_models/<name>" 这种二级目录探测不到的问题。
     """
     for search_dir in REMOTE_MODEL_SEARCH_DIRS:
         cmd = (
-            f"find {search_dir} -maxdepth 3 -type d -name '{model_name}' 2>/dev/null | head -1"
+            f"find {search_dir} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
+            f"-type d -name '{model_name}' 2>/dev/null | head -1"
         )
         exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
         if exit_code == 0 and output.strip():
