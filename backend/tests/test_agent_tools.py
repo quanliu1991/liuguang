@@ -146,6 +146,14 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(result["weight_bytes"], 70_500_000_000)
         self.assertEqual(result["weight_source"], "measured")
 
+    def test_discover_model_locations_returns_proposal_inputs(self):
+        # 用户说"添加模型 X"前应先调用此工具获取真实位置
+        result = invoke_tool(self.db, "discover_model_locations", {"name": "some-model"})
+        self.assertIn("servers", result)
+        self.assertIn("hint", result)
+        # ssh 不可达（测试 stub server），但应优雅返回而非抛错
+        self.assertIsInstance(result["servers"], list)
+
     def test_prepare_create_server_returns_proposal(self):
         result = invoke_tool(
             self.db,

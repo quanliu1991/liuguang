@@ -171,6 +171,28 @@ def get_model_tool(db: Session, model_id: int, **_kwargs) -> dict[str, Any]:
     return _model_public(model)
 
 
+def discover_model_locations(db: Session, name: str, **_kwargs) -> dict[str, Any]:
+    """在所有服务器上按模型名搜索模型位置（SSH 实测），命中即登记 ModelLocation
+    并把 du 实测尺寸写入 Model.weight_bytes。
+
+    用户要"添加模型 X"时，应先调用此工具获取真实位置与权重，
+    再生成 prepare_create_model 提案；模型不存在时返回 servers=[]。
+    """
+    from services.model_location_service import discover_by_name
+
+    result = discover_by_name(db, str(name).strip())
+    return {
+        "name": result["name"],
+        "servers": result["servers"],  # [{server_id, server_ip, server_name, path, size_bytes}]
+        "errors": result["errors"],
+        "hint": (
+            "已在以上服务器找到该模型并自动登记；size_bytes 为 du 实测权重。"
+            if result["servers"]
+            else "所有服务器均未发现该模型；准备创建时 path/weight_bytes 可留空，等用户后续部署时同步。"
+        ),
+    }
+
+
 def get_image_tool(db: Session, image_id: int, **_kwargs) -> dict[str, Any]:
     image = get_image_version(db, int(image_id))
     if not image:
@@ -526,6 +548,7 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "get_server": get_server_tool,
     "get_model": get_model_tool,
     "estimate_model_cards": estimate_model_cards,
+    "discover_model_locations": discover_model_locations,
     "get_image": get_image_tool,
     "get_template": get_template_tool,
     "validate_template": validate_template_tool,
@@ -555,6 +578,7 @@ READ_ONLY_TOOLS = {
     "get_server",
     "get_model",
     "estimate_model_cards",
+    "discover_model_locations",
     "get_image",
     "get_template",
     "validate_template",
@@ -618,6 +642,17 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             },
         },
         "required": ["model_id"],
+        "additionalProperties": False,
+    },
+    "discover_model_locations": {
+        "type": "object",
+        "properties": {
+            "name": {
+                "type": "string",
+                "description": "模型名（如 Qwen3.6-35B-A3B）；会在所有服务器常见目录搜索 + du 实测",
+            },
+        },
+        "required": ["name"],
         "additionalProperties": False,
     },
     "get_image": {
@@ -798,6 +833,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_server": "查询单台服务器详情（不含 SSH 密钥）",
     "get_model": "查询单个模型详情",
     "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",
+    "discover_model_locations": "按模型名在所有服务器上搜索模型位置（SSH find + du 实测），命中即登记 ModelLocation 并写入 weight_bytes。用户说'添加/新增模型 X'时必须先调用此工具获取真实位置与权重，再生成 prepare_create_model 提案",
     "get_image": "查询单个镜像版本详情",
     "get_template": "查询部署模板详情与 YAML 预览",
     "validate_template": "校验部署参数是否满足模板要求",
