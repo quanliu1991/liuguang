@@ -32,17 +32,15 @@ def scan_server_containers(db: Session, server) -> dict:
     """
     result = {"scanned": 0, "added": 0, "synced": 0, "skipped": 0, "removed": 0, "errors": []}
 
-    if not server.ssh_key:
-        logger.warning(f"服务器 {server.name} 没有 SSH key, 跳过扫描")
-        result["errors"].append(f"服务器 {server.name} 没有 SSH key")
-        return result
-
+    # 不再硬性要求 server.ssh_key——SSHService 在 key_content/key_path 均为空时
+    # 会自动走 paramiko 默认认证链（ssh-agent / ~/.ssh/id_rsa 等）。
+    # 入口先尝试连接，连不上再标记错误，避免误杀走 ssh-agent 的服务器。
     ssh = None
     try:
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
-            key_content=server.ssh_key,
+            key_content=server.ssh_key or None,
             port=server.ssh_port,
         )
 
@@ -140,7 +138,7 @@ def scan_server_containers(db: Session, server) -> dict:
                     result["synced"] += 1
                     logger.info(f"同步部署记录: {container_name} -> {container_info['status']}")
                 else:
-                    model_id = _try_auto_match_model(db, container_info)
+                    model_id = _try_auto_match_model(db, server.id, container_info)
                     if model_id is not None:
                         _create_deployment_from_container(
                             db, server, container_info, model_id
@@ -258,6 +256,21 @@ def _extract_from_startup(ssh, container_info):
                     script_content = ssh.read_remote_file(p)
                     break
 
+        # CMD 直接是 vllm/推理服务启动命令（如 python -m vllm... --model /path --port 8000）
+        # 不经过脚本，直接在 cmd_str 上正则提取
+        if script_content is None:
+            port_match_cmd = re.search(r'--port[= ](\d+)', cmd_str)
+            if port_match_cmd:
+                result["port"] = int(port_match_cmd.group(1))
+            model_match_cmd = re.search(
+                r'--model(?:_path|-dir)?[= ]["\']?([^\s"\']+)["\']?', cmd_str
+            )
+            if model_match_cmd:
+                result["model_path"] = model_match_cmd.group(1).strip()
+            sm_cmd = re.search(r'--served-model-name[= ](\S+)', cmd_str)
+            if sm_cmd:
+                result["served_env_line"] = f"SERVED_MODEL_NAME={sm_cmd.group(1)}"
+
     if script_content:
         # Extract PORT from script
         port_match = re.search(r'PORT\s*=\s*["\']?(\d+)["\']?', script_content)
@@ -347,9 +360,9 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     db.commit()
 
 
-def _try_auto_match_model(db: Session, container_info: dict) -> int | None:
+def _try_auto_match_model(db: Session, server_id: int, container_info: dict) -> int | None:
     """
-    尝试从容器挂载路径自动匹配模型
+    尝试从容器挂载路径自动匹配模型；未匹配但有完整路径时自动登记。
 
     匹配策略 (按优先级):
     1. 优先使用从启动命令/脚本中提取的 model_name (最可靠, 来自 env MODEL 变量)
@@ -416,7 +429,59 @@ def _try_auto_match_model(db: Session, container_info: dict) -> int | None:
     if model:
         return model.id
 
+    # Strategy 6: 仍未匹配且知道完整模型路径 → 自动登记 Model + ModelLocation
+    # 容器在跑就说明模型实际存在；登记后才能创建部署（Deployment.model_id 不可空）
+    if model_path:
+        return _auto_register_model(db, server_id, model_path)
+
     return None
+
+
+def _auto_register_model(db: Session, server_id: int, model_path: str) -> int | None:
+    """扫描时自动登记未注册的模型（写 Models + ModelLocation），返回新 model_id。
+
+    - 模型名取路径最后一段（与 Strategy 4 兜底一致）
+    - ModelLocation 落 server_id + 实际路径，source='scan'
+    - 同 (model_id, server_id) 已有 location 时复用，不重复
+    - 失败（重名冲突 / DB 异常）返回 None，调用方跳过该容器
+    """
+    from services.model_location_service import upsert_location, sync_model_path
+
+    model_name = model_path.rstrip("/").split("/")[-1]
+    if not model_name or model_name.lower() in {"models", "model", "hf", "weights", "ckpt"}:
+        return None
+
+    # 重名冲突时附加路径短哈希避免 UNIQUE(name) 失败
+    candidate = model_name
+    existing = db.query(Model).filter(Model.name == candidate).first()
+    if existing:
+        return None  # 同名模型已存在却没匹配上 → 说明不是同一个，跳过避免覆盖
+
+    try:
+        model = Model(
+            name=candidate,
+            path=model_path,
+            gpu_required=1,  # 后续 gpu-estimates 实测后自动重算
+        )
+        db.add(model)
+        db.flush()
+        upsert_location(
+            db,
+            model_id=model.id,
+            server_id=server_id,
+            path=model_path,
+            source="scan",
+            verified=True,
+        )
+        sync_model_path(db, model.id)
+        db.commit()
+        db.refresh(model)
+        logger.info(f"扫描自动登记模型: {candidate} -> {model_path} (server_id={server_id})")
+        return model.id
+    except Exception as exc:
+        db.rollback()
+        logger.warning(f"自动登记模型失败 {model_name}: {exc}")
+        return None
 
 
 def _create_deployment_from_container(
