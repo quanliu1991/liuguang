@@ -2,8 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Form, Select, Input, InputNumber, message, Modal, Card, Progress, Tag, Button, Table, Switch, Tooltip, Alert } from 'antd';
 import { Rocket, FileText, Terminal, Cpu, Server as ServerIcon, Layers, CheckCircle, AlertCircle, Loader2, RefreshCw, Code, Activity, Copy } from 'lucide-react';
-import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl } from '../../api';
+import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl, getModelLocations, getModelGpuEstimate } from '../../api';
 import type { Server, Model, GpuInfo, Deployment, TemplateInfo, DeploymentCurlResponse } from '../../types';
+import { quoteAgentFormDraft } from '../../components/agent/useAgentPageContext';
 
 const { Option } = Select;
 
@@ -194,6 +195,43 @@ const DeployFormPage: React.FC = () => {
     if (tpl) {
       setSelectedServiceType(tpl.metadata.type || 'chat');
       form.setFieldsValue({ port: tpl.metadata.default_port || 34001 });
+    }
+  };
+
+  const [modelEstimate, setModelEstimate] = useState<string>('');
+
+  const handleModelChange = async (modelId: number) => {
+    if (!modelId || !selectedServerId) {
+      setModelEstimate('');
+      return;
+    }
+    try {
+      const [locRes, estRes] = await Promise.all([
+        getModelLocations(modelId),
+        getModelGpuEstimate(modelId, selectedServerId).catch(() => null),
+      ]);
+      const parts: string[] = [];
+      if (locRes.data.length > 0) {
+        const onThis = locRes.data.find((l) => l.server_id === selectedServerId);
+        if (onThis) {
+          parts.push(`本机已登记: ${onThis.path}`);
+        } else {
+          parts.push(`已登记 ${locRes.data.length} 台服务器，本机未登记`);
+        }
+      } else {
+        parts.push('无登记路径，将尝试同步');
+      }
+      if (estRes?.data) {
+        const est = estRes.data;
+        parts.push(
+          est.cards === null
+            ? `卡数未知（需 detect-gpu）`
+            : `预估 ${est.cards} 卡 / 需 ${est.needed_vram_gb}GB`,
+        );
+      }
+      setModelEstimate(parts.join(' · '));
+    } catch (e) {
+      setModelEstimate('');
     }
   };
 
@@ -479,8 +517,8 @@ const DeployFormPage: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-2 gap-x-6">
-              <Form.Item name="model_id" label="模型" rules={[{ required: true, message: '请选择模型' }]}>
-                <Select placeholder="选择模型">
+              <Form.Item name="model_id" label="模型" rules={[{ required: true, message: '请选择模型' }]} extra={modelEstimate || undefined}>
+                <Select placeholder="选择模型" onChange={handleModelChange}>
                   {models.map((m) => (
                     <Option key={m.id} value={m.id}>{m.name} ({m.size}, 需要 {m.gpu_required} 卡)</Option>
                   ))}
@@ -614,9 +652,33 @@ const DeployFormPage: React.FC = () => {
             </div>
 
             <Form.Item>
-              <Button type="primary" onClick={handleDeploy} loading={deploying} className="!px-8">
-                部署
-              </Button>
+              <div className="flex gap-3">
+                <Button type="primary" onClick={handleDeploy} loading={deploying} className="!px-8">
+                  部署
+                </Button>
+                <Button
+                  onClick={() => {
+                    const values = form.getFieldsValue();
+                    quoteAgentFormDraft({
+                      service_name: values.service_name,
+                      server_id: values.server_id,
+                      model_id: values.model_id,
+                      image: values.image,
+                      port: values.port,
+                      gpus: values.gpus,
+                      template_name: selectedTemplate,
+                      service_type: selectedServiceType,
+                      protocol,
+                      consul_host: consulHost,
+                      consul_port: consulPort,
+                      allow_consul: allowConsul,
+                    });
+                    message.success('已引用当前表单到智能体（不含密钥）');
+                  }}
+                >
+                  引用当前表单
+                </Button>
+              </div>
             </Form.Item>
           </Form>
         </Card>
