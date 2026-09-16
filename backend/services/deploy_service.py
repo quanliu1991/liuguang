@@ -5,12 +5,14 @@ import tarfile
 import tempfile
 import threading
 import uuid
+from datetime import datetime
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml
 from services.model_transfer_service import sync_model_rsync, sync_key_files, get_transfer
 from services.template_service import get_template_service
 from services.curl_generate_service import generate_health_check_url
 from api.deploy import update_deployment_status
+from database.models import ModelLocation
 from sqlalchemy.orm import Session
 
 logger = logging.getLogger(__name__)
@@ -130,7 +132,57 @@ def _run_deployment_impl(
         set_deploy_progress(deploy_id, "check_model", "正在检查模型是否存在...", 25)
         logger.info(f"[部署 {deploy_id}] 步骤3: 检查/同步模型")
 
-        remote_model_path = _search_model_on_server(ssh, model.name)
+        # 优先使用已登记的 ModelLocation（手动登记或部署时登记的路径）
+        remote_model_path = None
+        registered_loc = (
+            db.query(ModelLocation)
+            .filter(ModelLocation.model_id == model.id, ModelLocation.server_id == server.id)
+            .first()
+        )
+        if registered_loc:
+            exit_code, _, _ = ssh.exec_command(f"test -d {registered_loc.path}")
+            if exit_code == 0:
+                remote_model_path = registered_loc.path
+                logger.info(f"[部署 {deploy_id}] 使用登记路径: {remote_model_path}")
+                # 部署成功使用后刷新 last_seen_at
+                registered_loc.last_seen_at = datetime.utcnow()
+                registered_loc.verified = 1
+                db.commit()
+            else:
+                logger.warning(
+                    f"[部署 {deploy_id}] 登记路径 {registered_loc.path} 不存在, 改为搜索"
+                )
+
+        if not remote_model_path:
+            remote_model_path = _search_model_on_server(ssh, model.name)
+            if remote_model_path:
+                # 命中即登记（避免下次再扫）
+                loc = (
+                    db.query(ModelLocation)
+                    .filter(
+                        ModelLocation.model_id == model.id,
+                        ModelLocation.server_id == server.id,
+                    )
+                    .first()
+                )
+                if loc:
+                    loc.path = remote_model_path
+                    loc.source = "discovered"
+                    loc.last_seen_at = datetime.utcnow()
+                    loc.verified = 1
+                else:
+                    db.add(
+                        ModelLocation(
+                            model_id=model.id,
+                            server_id=server.id,
+                            path=remote_model_path,
+                            source="discovered",
+                            verified=1,
+                            last_seen_at=datetime.utcnow(),
+                        )
+                    )
+                db.commit()
+
         remote_key_dir = f"{REMOTE_KEY_DIR}/{model.name}"
 
         if remote_model_path:
