@@ -31,7 +31,6 @@ from api.deploy import (
     get_deployments,
     get_deployment,
     create_deployment,
-    delete_deployment,
 )
 from api.image import (
     ImageVersionCreate,
@@ -49,6 +48,7 @@ from services.deploy_service import (
     clear_deploy_progress,
 )
 from services.gpu_service import get_gpu_status
+from services.gpu_meta_service import detect_gpu_meta
 from services.digital_twin_service import (
     get_digital_twin_data,
     get_resource_summary,
@@ -56,6 +56,10 @@ from services.digital_twin_service import (
     get_schedule_suggestions,
 )
 from services.code_audit_monitor_service import get_monitor_snapshot
+from api.agent_routes import create_agent_router
+from services.agent.action_executor import ActionExecutor, delete_runtime_deployment
+from services.agent.codex_runtime import build_runtime
+from services.agent.orchestrator import AgentOrchestrator
 from services.template_service import get_template_service
 from services.consul_service import get_consul_service
 from services.curl_generate_service import (
@@ -83,12 +87,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(create_agent_router())
+
 
 @app.on_event("startup")
 def startup():
     init_db()
     # Initialize template service
     get_template_service()
+    app.state.orchestrator = AgentOrchestrator(runtime=build_runtime())
+    app.state.executor = ActionExecutor()
+    app.state.session_factory = SessionLocal
     from services.scan_scheduler import ScanScheduler
     scheduler = ScanScheduler(app, interval=3600)
     scheduler.start()
@@ -201,14 +210,19 @@ def server_detect_gpu(server_id: int, db: Session = Depends(get_db)):
         gpu_status = get_gpu_status(server)
         total_count = len(gpu_status)
         available_count = sum(1 for g in gpu_status if g["free"])
+        meta = detect_gpu_meta(server)
         server.gpu_count = total_count
         server.gpu_available = available_count
+        server.gpu_name = meta["gpu_name"]
+        server.gpu_memory_mi = meta["gpu_memory_mi"]
         db.commit()
         db.refresh(server)
         return {
             "total": total_count,
             "available": available_count,
             "gpus": gpu_status,
+            "gpu_name": server.gpu_name,
+            "gpu_memory_mi": server.gpu_memory_mi,
         }
     except Exception as e:
         raise HTTPException(500, f"GPU 检测失败: {str(e)}")
@@ -297,32 +311,12 @@ def create_deploy(data: DeployCreate, db: Session = Depends(get_db)):
 
 @app.delete("/api/deployments/{deploy_id}")
 def delete_deploy(deploy_id: int, db: Session = Depends(get_db)):
-    from api.deploy import get_deployment
-    from api.server import get_server
-    from services.ssh_service import SSHService
-
-    deploy = get_deployment(db, deploy_id)
-    if not deploy:
-        raise HTTPException(404, "Deployment not found")
-
-    server = get_server(db, deploy.server_id)
-    if server:
-        try:
-            ssh = SSHService(
-                host=server.ip,
-                username=server.ssh_user,
-                key_content=server.ssh_key,
-            )
-            service_name = deploy.service_name
-            exit_code, output, error = ssh.exec_command(f"docker rm -f {service_name}")
-            ssh.close()
-            logger.info(f"容器删除: {service_name} on {server.ip}, exit_code={exit_code}")
-        except Exception as e:
-            logger.warning(f"删除容器失败 {deploy_id}: {str(e)}")
-
-    if not delete_deployment(db, deploy_id):
-        raise HTTPException(404, "Deployment not found")
-    return {"status": "deleted"}
+    try:
+        return delete_runtime_deployment(db, deploy_id)
+    except Exception as exc:
+        if "not found" in str(exc).lower():
+            raise HTTPException(404, "Deployment not found") from exc
+        raise HTTPException(500, str(exc)) from exc
 
 
 @app.get("/api/deployments/{deploy_id}/yaml")
