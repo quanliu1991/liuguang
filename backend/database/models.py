@@ -31,6 +31,8 @@ class Server(Base):
     status = Column(String(20), default="offline")
     gpu_count = Column(Integer, default=0)
     gpu_available = Column(Integer, default=0)
+    gpu_name = Column(String(120), nullable=True)
+    gpu_memory_mi = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -76,6 +78,74 @@ class Deployment(Base):
     consul_port = Column(Integer, default=8500)
     allow_consul = Column(Boolean, default=False)
     extra_env = Column(Text, nullable=True)  # JSON object as string
+
+
+class AgentConversation(Base):
+    __tablename__ = "agent_conversations"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(200), default="新对话")
+    status = Column(String(20), default="idle")
+    codex_thread_id = Column(String(200), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentMessage(Base):
+    __tablename__ = "agent_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, nullable=False, index=True)
+    role = Column(String(20), nullable=False)
+    content = Column(Text, default="")
+    event_type = Column(String(50), nullable=True)
+    payload = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentAction(Base):
+    __tablename__ = "agent_actions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, nullable=False, index=True)
+    action_type = Column(String(50), nullable=False)
+    status = Column(String(20), default="proposed")
+    params_json = Column(Text, nullable=False)
+    params_hash = Column(String(64), nullable=False)
+    confirm_token = Column(String(128), nullable=True)
+    token_expires_at = Column(DateTime, nullable=True)
+    idempotency_key = Column(String(128), nullable=True)
+    result_json = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    deployment_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentAuditLog(Base):
+    __tablename__ = "agent_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, nullable=True, index=True)
+    action_id = Column(Integer, nullable=True, index=True)
+    actor = Column(String(50), default="agent")
+    event = Column(String(80), nullable=False)
+    tool_name = Column(String(80), nullable=True)
+    summary = Column(Text, nullable=True)
+    status = Column(String(20), nullable=True)
+    duration_ms = Column(Integer, nullable=True)
+    client_id = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AgentEvent(Base):
+    __tablename__ = "agent_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(Integer, nullable=False, index=True)
+    event_type = Column(String(50), nullable=False)
+    payload = Column(Text, default="{}")
+    created_at = Column(DateTime, default=datetime.utcnow)
 
 
 class ImageVersion(Base):
@@ -127,6 +197,18 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE deployments ADD COLUMN {col_name} {col_type}"))
                 conn.commit()
                 logger.info(f"添加列: {col_name}")
+            except Exception:
+                pass  # 列已存在
+
+        server_meta_columns = [
+            ("gpu_name", "VARCHAR(120)"),
+            ("gpu_memory_mi", "INTEGER"),
+        ]
+        for col_name, col_type in server_meta_columns:
+            try:
+                conn.execute(text(f"ALTER TABLE servers ADD COLUMN {col_name} {col_type}"))
+                conn.commit()
+                logger.info(f"添加列 servers.{col_name}")
             except Exception:
                 pass  # 列已存在
 
