@@ -14,9 +14,11 @@ class _SSHStub:
 
     def exec_command(self, cmd, timeout=60):
         self.commands.append(cmd)
-        if cmd.startswith("test -d "):
-            # 模型在 /data/models/<name> 存在
-            return (0, "", "") if "/data/models/" in cmd else (1, "", "")
+        if cmd.startswith("find "):
+            # 模型在 /data/models/<name> 存在（maxdepth 3 内）
+            if cmd.startswith("find /data/models"):
+                return (0, "/data/models/qwen-35b\n", "")
+            return (0, "", "")
         if cmd.startswith("du -sb"):
             return (0, "70500000000\n", "")
         return (1, "", "")
@@ -64,6 +66,43 @@ class DiscoverWritesSizeTest(unittest.TestCase):
             )
             # 70.5GB + 15GB = 85.5GB / 80GB 单卡 → 2 卡
             self.assertEqual(est[0]["cards"], 2)
+        finally:
+            svc.SSHService = original
+
+    @mock.patch.object(_ssh_mod, "SSHService", _SSHStub)
+    def test_discover_finds_nested_model_dir(self):
+        """模型在 <root>/<user>/llm_models/<name> 二级目录下也要能找到（74 服务器场景）。"""
+        import services.model_location_service as svc
+        original = svc.SSHService
+
+        class _NestedSSHStub(_SSHStub):
+            def exec_command(self, cmd, timeout=60):
+                if cmd.startswith("find "):
+                    if cmd.startswith("find /home "):
+                        return (0, "/home/qjsys/llm_models/qwen-35b\n", "")
+                    return (0, "", "")
+                return super().exec_command(cmd, timeout)
+
+        svc.SSHService = _NestedSSHStub
+        try:
+            from sqlalchemy import create_engine
+            from sqlalchemy.orm import sessionmaker
+            from sqlalchemy.pool import StaticPool
+            from database.models import Base, Model, Server
+
+            engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+            Base.metadata.create_all(engine)
+            Session = sessionmaker(bind=engine)
+            db = Session()
+            server = Server(name="s", ip="1.1.1.1", ssh_user="root")
+            model = Model(name="qwen-35b", path="", gpu_required=1)
+            db.add_all([server, model])
+            db.commit()
+            db.refresh(server); db.refresh(model)
+
+            result = svc.discover_on_server(db, model.id, server.id)
+            self.assertTrue(result["found"])
+            self.assertEqual(result["path"], "/home/qjsys/llm_models/qwen-35b")
         finally:
             svc.SSHService = original
 

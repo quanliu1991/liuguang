@@ -159,6 +159,9 @@ def create_agent_router() -> APIRouter:
             while True:
                 if await request.is_disconnected():
                     return
+                # 应用关机中：立即结束 SSE，避免阻塞 uvicorn graceful shutdown
+                if getattr(request.app.state, "shutting_down", False):
+                    return
                 stream_db = session_factory()
                 try:
                     rows = list_events(stream_db, conversation_id, after_id=last_id)

@@ -306,6 +306,22 @@ def _measure_remote_path(ssh: SSHService, path: str) -> Optional[int]:
         return None
 
 
+def _find_remote_model(ssh: SSHService, model_name: str) -> Optional[str]:
+    """在 REMOTE_MODEL_SEARCH_DIRS 下递归查找名为 model_name 的目录，返回第一个命中路径。
+
+    与 deploy_service._search_model_on_server 保持一致（find -maxdepth 3），
+    解决 "模型在 /home/<user>/llm_models/<name>" 这种二级目录探测不到的问题。
+    """
+    for search_dir in REMOTE_MODEL_SEARCH_DIRS:
+        cmd = (
+            f"find {search_dir} -maxdepth 3 -type d -name '{model_name}' 2>/dev/null | head -1"
+        )
+        exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
+        if exit_code == 0 and output.strip():
+            return output.strip().splitlines()[0]
+    return None
+
+
 def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
     """在指定服务器常见目录下搜索模型名，命中则登记为 discovered location。"""
     model = db.query(Model).get(model_id)
@@ -318,28 +334,24 @@ def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
     ssh = None
     try:
         ssh = _ssh_for(server)
-        model_name = model.name
-        candidate_dirs = list(REMOTE_MODEL_SEARCH_DIRS) + [model.path.rstrip("/").split("/")[-1]]
-        for base in candidate_dirs:
-            target = f"{base.rstrip('/')}/{model_name}"
-            exit_code, _, _ = ssh.exec_command(f"test -d {target}")
-            if exit_code == 0:
-                size_bytes = _measure_remote_path(ssh, target)
-                loc = upsert_location(
-                    db,
-                    model_id=model.id,
-                    server_id=server.id,
-                    path=target,
-                    source="discovered",
-                    size_bytes=size_bytes,
-                    verified=True,
-                )
-                # 反写 weight_bytes：模型尚未填时优先用磁盘占用（≈权重上限）
-                if size_bytes and not model.weight_bytes:
-                    model.weight_bytes = size_bytes
-                    db.commit()
-                    db.refresh(model)
-                return {"found": True, "location": loc, "path": target, "size_bytes": size_bytes}
+        target = _find_remote_model(ssh, model.name)
+        if target:
+            size_bytes = _measure_remote_path(ssh, target)
+            loc = upsert_location(
+                db,
+                model_id=model.id,
+                server_id=server.id,
+                path=target,
+                source="discovered",
+                size_bytes=size_bytes,
+                verified=True,
+            )
+            # 反写 weight_bytes：模型尚未填时优先用磁盘占用（≈权重上限）
+            if size_bytes and not model.weight_bytes:
+                model.weight_bytes = size_bytes
+                db.commit()
+                db.refresh(model)
+            return {"found": True, "location": loc, "path": target, "size_bytes": size_bytes}
         return {"found": False}
     except Exception as exc:
         logger.warning("discover_on_server 失败: %s", exc)
@@ -370,35 +382,30 @@ def discover_by_name(db: Session, name: str) -> dict:
         ssh = None
         try:
             ssh = _ssh_for(server)
-            found_here = False
-            for base in REMOTE_MODEL_SEARCH_DIRS:
-                target = f"{base.rstrip('/')}/{name}"
-                exit_code, _, _ = ssh.exec_command(f"test -d {target}")
-                if exit_code == 0:
-                    size_bytes = _measure_remote_path(ssh, target)
-                    hits.append(
-                        {
-                            "server_id": server.id,
-                            "server_ip": server.ip,
-                            "server_name": server.name,
-                            "path": target,
-                            "size_bytes": size_bytes,
-                        }
+            target = _find_remote_model(ssh, name)
+            if target:
+                size_bytes = _measure_remote_path(ssh, target)
+                hits.append(
+                    {
+                        "server_id": server.id,
+                        "server_ip": server.ip,
+                        "server_name": server.name,
+                        "path": target,
+                        "size_bytes": size_bytes,
+                    }
+                )
+                # 模型已存在：真正落库 ModelLocation（修复 docstring 与实现不符）
+                if model:
+                    upsert_location(
+                        db,
+                        model_id=model.id,
+                        server_id=server.id,
+                        path=target,
+                        source="discovered",
+                        size_bytes=size_bytes,
+                        verified=True,
                     )
-                    # 模型已存在：真正落库 ModelLocation（修复 docstring 与实现不符）
-                    if model:
-                        upsert_location(
-                            db,
-                            model_id=model.id,
-                            server_id=server.id,
-                            path=target,
-                            source="discovered",
-                            size_bytes=size_bytes,
-                            verified=True,
-                        )
-                    found_here = True
-                    break
-            if not found_here:
+            else:
                 not_found.append(
                     {
                         "server_id": server.id,

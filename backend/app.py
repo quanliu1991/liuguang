@@ -110,10 +110,18 @@ def startup():
     app.state.orchestrator = AgentOrchestrator(runtime=build_runtime())
     app.state.executor = ActionExecutor()
     app.state.session_factory = SessionLocal
+    app.state.shutting_down = False
     from services.scan_scheduler import ScanScheduler
     scheduler = ScanScheduler(app, interval=3600)
     scheduler.start()
     logger.info("定时容器扫描调度器已启动 (每小时)")
+
+
+@app.on_event("shutdown")
+def shutdown():
+    """标记关机中，让 SSE 流式响应尽快返回，避免 uvicorn 'Waiting for connections to close' 卡住。"""
+    app.state.shutting_down = True
+    logger.info("应用关机：通知 SSE 连接尽快结束")
 
 
 # ====== Database ======
