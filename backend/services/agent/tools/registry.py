@@ -181,12 +181,45 @@ def discover_model_locations(db: Session, name: str, **_kwargs) -> dict[str, Any
     from services.model_location_service import discover_by_name
 
     result = discover_by_name(db, str(name).strip())
+    # 内联按机型估算卡数：ceil((weight/1e9 + overhead) / gpu_memory_gb)
+    # 让智能体一次调用就能拿到 path + weight + cards
+    import math
+    weight = None
+    for hit in result["servers"]:
+        if hit.get("size_bytes"):
+            weight = hit["size_bytes"]
+            break
+    cards_by_gpu: dict[str, dict[str, Any]] = {}
+    if weight:
+        servers_all = get_servers(db)
+        needed_gb = weight / 1e9 + 15
+        for s in servers_all:
+            mem_mi = s.gpu_memory_mi
+            gpu_name = s.gpu_name or "unknown"
+            if not mem_mi:
+                cards_by_gpu.setdefault(
+                    gpu_name, {"gpu_memory_gb": None, "server_ids": [], "cards": None}
+                )
+                cards_by_gpu[gpu_name]["server_ids"].append(s.id)
+                continue
+            gb = mem_mi / 1024.0
+            entry = cards_by_gpu.setdefault(
+                gpu_name, {"gpu_memory_gb": round(gb, 1), "server_ids": [], "cards": None}
+            )
+            entry["server_ids"].append(s.id)
+            if entry["cards"] is None:
+                entry["cards"] = int(math.ceil(needed_gb / gb))
+                entry["needed_vram_gb"] = round(needed_gb, 1)
+
     return {
         "name": result["name"],
         "servers": result["servers"],  # [{server_id, server_ip, server_name, path, size_bytes}]
+        "not_found": result.get("not_found", []),  # 已连接但未命中的服务器（透明呈现）
         "errors": result["errors"],
+        "cards_by_gpu": cards_by_gpu,  # 命中后按显卡型号分别给出的预估卡数
         "hint": (
-            "已在以上服务器找到该模型并自动登记；size_bytes 为 du 实测权重。"
+            "已在以上服务器找到该模型并自动登记；size_bytes 为 du 实测权重，"
+            "cards_by_gpu 为按各机型分别预估的卡数，请在提案中使用（不要用默认 1）。"
             if result["servers"]
             else "所有服务器均未发现该模型；准备创建时 path/weight_bytes 可留空，等用户后续部署时同步。"
         ),

@@ -182,14 +182,22 @@ def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
 
 
 def discover_by_name(db: Session, name: str) -> dict:
-    """在所有服务器上按模型名搜索，命中即登记；并把首个发现的尺寸写入 Model.weight_bytes。"""
+    """在所有服务器上按模型名搜索，命中即登记；并把首个发现的尺寸写入 Model.weight_bytes。
+
+    返回结构包含：
+    - servers: 命中列表 [{server_id, server_ip, server_name, path, size_bytes}]
+    - not_found: 已成功连接但未找到该模型的服务器（透明呈现，证明"已查询未命中"）
+    - errors: 连接/认证失败的服务器
+    """
     servers = db.query(Server).all()
     hits = []
+    not_found = []
     errors = []
     for server in servers:
         ssh = None
         try:
             ssh = _ssh_for(server)
+            found_here = False
             for base in REMOTE_MODEL_SEARCH_DIRS:
                 target = f"{base.rstrip('/')}/{name}"
                 exit_code, _, _ = ssh.exec_command(f"test -d {target}")
@@ -204,7 +212,17 @@ def discover_by_name(db: Session, name: str) -> dict:
                             "size_bytes": size_bytes,
                         }
                     )
+                    found_here = True
                     break
+            if not found_here:
+                not_found.append(
+                    {
+                        "server_id": server.id,
+                        "server_ip": server.ip,
+                        "server_name": server.name,
+                        "searched_dirs": list(REMOTE_MODEL_SEARCH_DIRS),
+                    }
+                )
         except Exception as exc:
             errors.append({"server_id": server.id, "server_ip": server.ip, "error": str(exc)})
         finally:
@@ -221,7 +239,7 @@ def discover_by_name(db: Session, name: str) -> dict:
                     db.commit()
                     db.refresh(model)
                     break
-    return {"name": name, "servers": hits, "errors": errors}
+    return {"name": name, "servers": hits, "not_found": not_found, "errors": errors}
 
 
 # === weight_bytes 自动获取：从模型名推断 ===
