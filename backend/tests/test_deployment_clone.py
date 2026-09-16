@@ -1,0 +1,214 @@
+"""克隆部署功能单测：spec 解析、模型反查、GPU/端口挑选、payload 组装。"""
+import json
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from database.models import Base, Deployment, Model, ModelLocation, Server
+from services.deployment_clone_service import (
+    build_clone_payload,
+    parse_clone_spec,
+    pick_free_gpus,
+    pick_free_port,
+)
+
+
+def _make_db():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+def _make_source_deploy(db, model_id: int, server_id: int = 1) -> Deployment:
+    """构造一个模仿容器扫描产出的 Deployment（yaml_content 是 docker inspect 结果）。"""
+    container_info = {
+        "name": "vllm-m5",
+        "image": "docker.das-security.cn/hb/vllm:v1",
+        "gpu_ids": [0, 1],
+        "argv": [
+            "/opt/nvidia/nvidia_entrypoint.sh",
+            "python3", "-m", "vllm.entrypoints.openai.api_server",
+            "--model", "/home/zhaoyu/models/qwen36_35b/hf_step80",
+            "--served-model-name", "m80_s42",
+            "--tensor-parallel-size", "2",
+            "--port", "18411",
+            "--max-model-len", "262144",
+            "--gpu-memory-utilization", "0.90",
+        ],
+        "env": ["PATH=/usr/bin", "MODEL=/home/zhaoyu/models/qwen36_35b/hf_step80", "PORT=18411"],
+        "mounts": [{"Source": "/home/zhaoyu", "Destination": "/home/zhaoyu"}],
+        "model_path": "/home/zhaoyu/models/qwen36_35b/hf_step80",
+        "status": "running",
+        "running": True,
+    }
+    d = Deployment(
+        service_name="vllm-m5",
+        server_id=server_id,
+        model_id=model_id,
+        image=container_info["image"],
+        port=18411,
+        gpus="0,1",
+        status="running",
+        yaml_content=json.dumps(container_info, ensure_ascii=False),
+        from_source="scanned",
+        service_type="chat",
+    )
+    db.add(d)
+    db.commit()
+    db.refresh(d)
+    return d
+
+
+class ParseCloneSpecTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80", gpu_required=2)
+        self.db.add(self.model)
+        self.db.commit()
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id)
+
+    def test_extracts_basic_fields(self):
+        spec = parse_clone_spec(self.deploy)
+        self.assertEqual(spec["image"], "docker.das-security.cn/hb/vllm:v1")
+        self.assertEqual(spec["port"], 18411)
+        self.assertEqual(spec["tp_size"], 2)
+        self.assertEqual(spec["gpu_count"], 2)
+        self.assertEqual(spec["model_path"], "/home/zhaoyu/models/qwen36_35b/hf_step80")
+
+    def test_extracts_vllm_flags(self):
+        spec = parse_clone_spec(self.deploy)
+        self.assertEqual(spec["vllm_flags"]["max_model_len"], "262144")
+        self.assertEqual(spec["vllm_flags"]["gpu_memory_utilization"], "0.90")
+        self.assertEqual(spec["vllm_flags"]["served_model_name"], "m80_s42")
+
+    def test_filters_base_env(self):
+        spec = parse_clone_spec(self.deploy)
+        self.assertNotIn("PATH", spec["env"])
+
+    def test_handles_workspace_path_via_mounts(self):
+        """容器内 /workspace/<name> 路径通过 mounts 还原为宿主路径。"""
+        container_info = json.loads(self.deploy.yaml_content)
+        container_info["argv"] = [
+            "python3", "--model", "/workspace/my-model", "--port", "8000",
+        ]
+        container_info["mounts"] = [
+            {"Source": "/data/models/my-model", "Destination": "/workspace/my-model"},
+        ]
+        self.deploy.yaml_content = json.dumps(container_info, ensure_ascii=False)
+        self.db.commit()
+        spec = parse_clone_spec(self.deploy)
+        self.assertEqual(spec["model_path"], "/data/models/my-model")
+
+    def test_handles_empty_yaml(self):
+        self.deploy.yaml_content = ""
+        self.db.commit()
+        spec = parse_clone_spec(self.deploy)
+        self.assertEqual(spec["port"], 18411)  # 退化为 source.port
+        self.assertEqual(spec["gpu_count"], 1)
+
+
+class BuildClonePayloadTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80", gpu_required=2)
+        self.db.add(self.model)
+        self.src_server = Server(name="src", ip="1.1.1.1", ssh_user="root")
+        self.tgt_server = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add_all([self.src_server, self.tgt_server])
+        self.db.commit()
+        for s in (self.src_server, self.tgt_server):
+            self.db.refresh(s)
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id, self.src_server.id)
+
+    def test_payload_with_explicit_gpus_and_port(self):
+        # mock SSH 调用（port pick 不应触发——用户已显式给）
+        payload = build_clone_payload(
+            self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000,
+        )
+        self.assertEqual(payload["service_name"], "vllm-m5-clone")
+        self.assertEqual(payload["server_id"], self.tgt_server.id)
+        self.assertEqual(payload["model_id"], self.model.id)
+        self.assertEqual(payload["gpus"], "4,5")
+        self.assertEqual(payload["port"], 29000)
+        # extra_env 中 tp_size 按 GPU 数重算
+        self.assertEqual(payload["extra_env"].get("TENSOR_PARALLEL_SIZE"), "2")
+        self.assertTrue(payload["_target_model_missing"])
+
+    def test_service_name_collision_appends_suffix(self):
+        # 预占一个同名部署
+        self.db.add(Deployment(
+            service_name="vllm-m5-clone", server_id=self.tgt_server.id,
+            model_id=self.model.id, image="x", port=1, gpus="0", status="running",
+        ))
+        self.db.commit()
+        payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
+        self.assertEqual(payload["service_name"], "vllm-m5-clone1")
+
+    def test_uses_template_from_source(self):
+        self.deploy.template_name = "vllm-chat"
+        self.db.commit()
+        payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
+        self.assertEqual(payload["template_name"], "vllm-chat")
+
+
+class PickFreeGpusTest(unittest.TestCase):
+    def _ssh_stub(self, free_count, total=8):
+        lines = []
+        for i in range(total):
+            used = "0" if i < free_count else "70000"
+            lines.append(f"{i}, {used} MiB")
+        return SimpleNamespace(
+            exec_command=lambda cmd, timeout=60: (0, "\n".join(lines) + "\n", ""),
+            close=lambda: None,
+        )
+
+    @mock.patch("services.deployment_clone_service.SSHService")
+    def test_picks_first_n_free(self, mock_cls):
+        mock_cls.return_value = self._ssh_stub(free_count=4)
+        server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
+        got = pick_free_gpus(server, count=2)
+        self.assertEqual(got, [0, 1])
+
+    @mock.patch("services.deployment_clone_service.SSHService")
+    def test_raises_when_insufficient(self, mock_cls):
+        mock_cls.return_value = self._ssh_stub(free_count=1)
+        server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
+        with self.assertRaises(RuntimeError):
+            pick_free_gpus(server, count=2)
+
+
+class PickFreePortTest(unittest.TestCase):
+    @mock.patch("services.deployment_clone_service.SSHService")
+    def test_reuses_preferred_when_free(self, mock_cls):
+        # grep 命中 → ec=0；未命中 → ec=1
+        mock_cls.return_value = SimpleNamespace(
+            exec_command=lambda cmd, timeout=60: (1, "", ""),
+            close=lambda: None,
+        )
+        server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
+        self.assertEqual(pick_free_port(server, prefer=8000), 8000)
+
+    @mock.patch("services.deployment_clone_service.SSHService")
+    def test_increments_when_busy(self, mock_cls):
+        # 第一次（8000）占用，第二次（8001）空闲
+        calls = {"n": 0}
+
+        def fake_exec(cmd, timeout=60):
+            calls["n"] += 1
+            return (0 if calls["n"] == 1 else 1, "", "")
+
+        mock_cls.return_value = SimpleNamespace(exec_command=fake_exec, close=lambda: None)
+        server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
+        self.assertEqual(pick_free_port(server, prefer=8000), 8001)
+
+
+if __name__ == "__main__":
+    unittest.main()

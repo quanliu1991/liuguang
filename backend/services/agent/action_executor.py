@@ -121,6 +121,56 @@ def default_undeploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
     return delete_runtime_deployment(db, int(params["deployment_id"]))
 
 
+def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    """克隆部署：params 已由 prepare_clone_deployment 组装好，直接走部署流程。"""
+    from api.deploy import DeployCreate, create_deployment
+    from services.deploy_service import run_deployment_async
+
+    create_req = DeployCreate(
+        service_name=params["service_name"],
+        server_id=int(params["target_server_id"]),
+        model_id=int(params["model_id"]),
+        image=params["image"],
+        port=int(params["port"]),
+        gpus=params["gpus"],
+        template_name=params.get("template_name") or "",
+        service_type=params.get("service_type") or "chat",
+        extra_env=params.get("extra_env") or {},
+    )
+    try:
+        deployment = create_deployment(db, create_req)
+    except ValueError as exc:
+        raise ActionExecutorError(str(exc)) from exc
+
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=create_req.server_id,
+        model_id=create_req.model_id,
+        image=create_req.image,
+        port=create_req.port,
+        gpus=create_req.gpus,
+        consul_host="consul.internal",
+        consul_token="auto-generated-token",
+        service_name=create_req.service_name,
+        template_name=create_req.template_name,
+        service_type=create_req.service_type,
+        api_key="",
+        protocol="http",
+        consul_port=8500,
+        allow_consul=False,
+        extra_env=create_req.extra_env,
+    )
+    return {
+        "status": "cloning",
+        "deployment_id": deployment.id,
+        "service_name": deployment.service_name,
+        "target_server_id": create_req.server_id,
+        "port": create_req.port,
+        "gpus": create_req.gpus,
+        "note": "克隆部署已启动，进度可通过部署详情 / 部署列表查看",
+    }
+
+
 def execute_create_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:
     server = create_server(
         db,
@@ -275,6 +325,7 @@ def execute_delete_image(db: Session, params: dict[str, Any]) -> dict[str, Any]:
 _ACTION_EXECUTORS: dict[str, Callable[[Session, dict[str, Any]], dict[str, Any]]] = {
     "deploy": default_deploy,
     "undeploy": default_undeploy,
+    "clone_deployment": execute_clone_deployment,
     "create_server": execute_create_server,
     "update_server": execute_update_server,
     "delete_server": execute_delete_server,

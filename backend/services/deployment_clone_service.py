@@ -1,0 +1,345 @@
+"""克隆已有部署到另一台服务器 / 其他显卡。
+
+源部署的 yaml_content 在容器扫描时已存了完整的容器信息（image / argv / env /
+mounts / gpu_ids），克隆流程：
+1. 从源 yaml_content 解析 image、模型路径、端口、tensor_parallel、关键 vLLM 参数
+2. 在目标服务器上挑 GPU（自动选空闲；用户可显式覆盖）
+3. 决定端口（复用源端口；占用则向 +1 探测空闲端口）
+4. 模型在目标不存在时 rsync 同步（复用 deploy_service 的 sync_model_rsync）
+5. 渲染 vllm-chat 模板 + das-start 启动（与正常部署共用 _run_deployment_impl）
+"""
+import json
+import logging
+from typing import Any, Optional
+
+from sqlalchemy.orm import Session
+
+from database.models import Deployment, Model, ModelLocation, Server
+from services.ssh_service import SSHService
+
+logger = logging.getLogger(__name__)
+
+
+# 从源容器 argv / env 中提取与部署强相关的参数
+# tensor_parallel_size 决定 GPU 数；max_model_len / gpu_memory_utilization / dtype
+# 直接影响显存占用，必须保留原值；served-model-name 用于 OpenAI API 调用方
+_VLLM_FLAG_KEYS = (
+    "tensor_parallel_size",
+    "max_model_len",
+    "gpu_memory_utilization",
+    "dtype",
+    "enforce_eager",
+    "max_num_seqs",
+    "served_model_name",
+    "enable_auto_tool_choice",
+    "tool_call_parser",
+)
+
+
+def parse_clone_spec(source: Deployment) -> dict[str, Any]:
+    """从源部署 yaml_content 提取克隆所需的部署参数。
+
+    Returns:
+        {
+          "image": str,
+          "port": int,
+          "tp_size": int,
+          "gpu_count": int,
+          "model_path": str,        # 源服务器上的实际路径
+          "vllm_flags": dict,       # --tensor-parallel-size 等参数
+          "env": dict,              # 容器 env（已剥离 PATH 等基础变量）
+        }
+    """
+    try:
+        info = json.loads(source.yaml_content or "{}")
+    except json.JSONDecodeError:
+        info = {}
+
+    argv = info.get("argv") or []
+    env_list = info.get("env") or []
+    env_dict: dict[str, str] = {}
+    for e in env_list:
+        if "=" in e:
+            k, v = e.split("=", 1)
+            env_dict[k] = v
+
+    # 从 argv 解析 --key value / --key=value
+    flags: dict[str, Any] = {}
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if not isinstance(tok, str) or not tok.startswith("--"):
+            i += 1
+            continue
+        if "=" in tok:
+            k, v = tok[2:].split("=", 1)
+            flags[k.replace("-", "_")] = v
+            i += 1
+            continue
+        k = tok[2:].replace("-", "_")
+        if i + 1 < len(argv) and isinstance(argv[i + 1], str) and not argv[i + 1].startswith("-"):
+            flags[k] = argv[i + 1]
+            i += 2
+        else:
+            flags[k] = True
+            i += 1
+
+    # 优先从 argv/env 取实际挂载的模型路径（容器内视角），再从 mounts 还原宿主路径；
+    # info["model_path"] 是容器扫描提取的宿主路径，作为兜底
+    model_path = (
+        flags.get("model")
+        or env_dict.get("MODEL")
+        or info.get("model_path")
+        or ""
+    )
+    if model_path.startswith("/workspace/") and info.get("mounts"):
+        for mount in info.get("mounts") or []:
+            dest = (mount.get("Destination") or "").rstrip("/")
+            src = (mount.get("Source") or "").rstrip("/")
+            if not dest or not src:
+                continue
+            if dest == model_path or model_path.startswith(dest + "/"):
+                # 还原：把容器内前缀替换为宿主前缀
+                model_path = src + model_path[len(dest):]
+                break
+
+    port = source.port or 0
+    if not port:
+        raw_port = flags.get("port") or env_dict.get("PORT")
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            port = 0
+
+    try:
+        tp_size = int(flags.get("tensor_parallel_size") or env_dict.get("TENSOR_PARALLEL_SIZE") or 1)
+    except (TypeError, ValueError):
+        tp_size = 1
+
+    gpu_count = len((info.get("gpu_ids") or []) or []) or tp_size
+
+    # 只保留与 vLLM 启动相关的 flag，避免噪声
+    vllm_flags = {k: v for k, v in flags.items() if k in _VLLM_FLAG_KEYS}
+
+    # env 只保留非常见基础变量
+    base_env_skip = {
+        "PATH", "HOME", "HOSTNAME", "LANG", "LC_ALL", "PWD", "SHLVL",
+        "TERM", "NVARCH", "NVIDIA_REQUIRE_CUDA", "NVIDIA_DRIVER_CAPABILITIES",
+        "CUDA_VERSION", "LD_LIBRARY_PATH", "PYTHON_VERSION",
+        # NVIDIA CUDA 镜像基础变量（与部署逻辑无关，塞进新部署只会污染）
+        "NVIDIA_VISIBLE_DEVICES", "NVIDIA_PRODUCT_NAME",
+        "NCCL_VERSION",
+    }
+    def _is_cuda_noise(k: str) -> bool:
+        return k.startswith("NV_") or k.startswith("NVLIB") or "CUDA" in k
+    filtered_env = {
+        k: v for k, v in env_dict.items()
+        if k not in base_env_skip and not _is_cuda_noise(k)
+    }
+
+    return {
+        "image": info.get("image") or source.image or "",
+        "port": port,
+        "tp_size": tp_size,
+        "gpu_count": gpu_count,
+        "model_path": model_path,
+        "vllm_flags": vllm_flags,
+        "env": filtered_env,
+    }
+
+
+def _find_model_for_spec(db: Session, spec: dict[str, Any]) -> Optional[Model]:
+    """根据 spec.model_path 反查 Model（按 Model.path / ModelLocation.path 匹配）。"""
+    path = (spec.get("model_path") or "").rstrip("/")
+    if not path:
+        return None
+    # 1) Model.path 精确
+    m = db.query(Model).filter(Model.path == path).first()
+    if m:
+        return m
+    # 2) ModelLocation.path（任何服务器）
+    loc = db.query(ModelLocation).filter(ModelLocation.path == path).first()
+    if loc:
+        return db.query(Model).filter(Model.id == loc.model_id).first()
+    # 3) Model.path 尾段匹配（路径在多台机器上 prefix 不同但模型名相同的场景）
+    tail = path.split("/")[-1]
+    if tail:
+        m = db.query(Model).filter(Model.path.endswith(f"/{tail}")).first()
+        if m:
+            return m
+    return None
+
+
+def pick_free_gpus(server: Server, count: int, exclude_used_above_mi: int = 100) -> list[int]:
+    """在目标服务器挑 N 张空闲 GPU（显存占用低于阈值）。
+
+    Args:
+        server: 目标服务器
+        count: 需要 GPU 张数
+        exclude_used_above_mi: 已用显存超过该值视为被占用
+
+    Raises:
+        RuntimeError: SSH 失败 / 没有足够空闲 GPU
+    """
+    ssh = SSHService(
+        host=server.ip,
+        username=server.ssh_user,
+        key_content=server.ssh_key or None,
+        port=server.ssh_port or 22,
+    )
+    try:
+        ec, out, err = ssh.exec_command(
+            "nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits"
+        )
+        if ec != 0:
+            raise RuntimeError(f"无法获取 GPU 状态: {err}")
+        free: list[int] = []
+        for line in out.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                idx = int(parts[0])
+                # nvidia-smi 带 " MiB" 后缀（未加 nounits），剥掉
+                used_raw = parts[1].replace("MiB", "").replace("MiB", "").strip()
+                used_mi = int(used_raw)
+            except ValueError:
+                continue
+            if used_mi <= exclude_used_above_mi:
+                free.append(idx)
+        if len(free) < count:
+            raise RuntimeError(
+                f"目标服务器 {server.name} 空闲 GPU 不足: 需要 {count} 张, 仅 {len(free)} 张空闲 ({free})"
+            )
+        return free[:count]
+    finally:
+        ssh.close()
+
+
+def pick_free_port(server: Server, prefer: int) -> int:
+    """复用源端口；被占用则向 +1 探测空闲端口，最多尝试 50 次。"""
+    ssh = SSHService(
+        host=server.ip,
+        username=server.ssh_user,
+        key_content=server.ssh_key or None,
+        port=server.ssh_port or 22,
+    )
+    try:
+        for offset in range(50):
+            candidate = prefer + offset
+            ec, _, _ = ssh.exec_command(f"ss -tln | grep :{candidate} ")
+            # grep 命中 (exit 0) 表示端口被占
+            if ec != 0:
+                return candidate
+        raise RuntimeError(f"端口 {prefer}~{prefer+49} 都被占用")
+    finally:
+        ssh.close()
+
+
+def build_clone_payload(
+    db: Session,
+    source: Deployment,
+    target_server: Server,
+    *,
+    service_name: Optional[str] = None,
+    gpus: Optional[str] = None,
+    port: Optional[int] = None,
+    template_name: str = "",
+) -> dict[str, Any]:
+    """组装克隆所需的 DeployCreate 等价字段（不真正部署）。
+
+    Returns:
+        {
+          "service_name", "server_id", "model_id", "image", "port", "gpus",
+          "template_name", "service_type", "extra_env" (dict)
+        }
+    """
+    spec = parse_clone_spec(source)
+    model = _find_model_for_spec(db, spec)
+    if not model:
+        raise ValueError(
+            f"源部署引用的模型 {spec.get('model_path')} 在模型表中找不到，请先在模型页登记"
+        )
+
+    # GPU：用户显式给 → 直接用；否则自动挑
+    if gpus:
+        gpu_list = [g.strip() for g in gpus.split(",") if g.strip()]
+    else:
+        need = spec["gpu_count"]
+        gpu_list = pick_free_gpus(target_server, need)
+    gpus_str = ",".join(str(g) for g in gpu_list)
+
+    # 端口：用户显式给 → 用；否则复用源端口，占用则自动 +1
+    final_port = port if port else pick_free_port(target_server, spec["port"] or 34001)
+
+    # 服务名：默认源名 + "-clone"；与目标已有冲突时再 +序号
+    final_name = service_name or f"{source.service_name}-clone"
+    existing = db.query(Deployment).filter(
+        Deployment.service_name == final_name,
+        Deployment.server_id == target_server.id,
+    ).first()
+    if existing:
+        n = 1
+        while True:
+            candidate = f"{source.service_name}-clone{n}"
+            if not db.query(Deployment).filter(
+                Deployment.service_name == candidate,
+                Deployment.server_id == target_server.id,
+            ).first():
+                final_name = candidate
+                break
+            n += 1
+
+    # extra_env：vllm flags + 容器 env 合并，后端 _run_deployment_impl
+    # 渲染 yaml 时会把这些塞进模板环境变量
+    extra_env: dict[str, Any] = {}
+    for k, v in spec["env"].items():
+        extra_env[k] = v
+    for k, v in spec["vllm_flags"].items():
+        extra_env[k.upper()] = v  # 模板里环境变量都是大写
+    # tp_size 由 gpus 数量决定，不读源值
+    if len(gpu_list) > 1:
+        extra_env["TENSOR_PARALLEL_SIZE"] = str(len(gpu_list))
+
+    return {
+        "service_name": final_name,
+        "server_id": target_server.id,
+        "model_id": model.id,
+        "image": spec["image"],
+        "port": final_port,
+        "gpus": gpus_str,
+        "template_name": template_name or (source.template_name or "vllm-chat"),
+        "service_type": source.service_type or "chat",
+        "extra_env": extra_env,
+        # 给上层做后续提示，不入 Deployment 表
+        "_source_model_path": spec["model_path"],
+        "_target_model_missing": _model_missing_on_target(db, model.id, target_server.id),
+    }
+
+
+def _model_missing_on_target(db: Session, model_id: int, target_server_id: int) -> bool:
+    """检查目标服务器是否已有该模型；用于决定 rsync 是否需要跑。"""
+    loc = (
+        db.query(ModelLocation)
+        .filter(
+            ModelLocation.model_id == model_id,
+            ModelLocation.server_id == target_server_id,
+        )
+        .first()
+    )
+    return not loc
+
+
+def preview_clone(db: Session, deployment_id: int, target_server_id: int) -> dict[str, Any]:
+    """只组装克隆参数不真正部署，给前端弹窗/Agent 工具展示。"""
+    source = db.query(Deployment).filter(Deployment.id == deployment_id).first()
+    if not source:
+        raise ValueError(f"源部署 {deployment_id} 不存在")
+    target = db.query(Server).filter(Server.id == target_server_id).first()
+    if not target:
+        raise ValueError(f"目标服务器 {target_server_id} 不存在")
+    payload = build_clone_payload(db, source, target)
+    payload["source_service_name"] = source.service_name
+    payload["source_server_id"] = source.server_id
+    payload["target_server_name"] = target.name
+    return payload

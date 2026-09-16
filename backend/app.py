@@ -560,6 +560,89 @@ def get_deploy_yaml(deploy_id: int, db: Session = Depends(get_db)):
     return {"yaml": deploy.yaml_content}
 
 
+class DeployCloneRequest(BaseModel):
+    target_server_id: int
+    service_name: str = ""
+    gpus: str = ""        # 形如 "0,1"；空则自动挑空闲
+    port: _Optional[int] = None  # 空 = 复用源端口，占用则 +1
+    preview_only: bool = False  # True 只返回组装参数不真正部署
+
+
+@app.post("/api/deployments/{deploy_id}/clone")
+def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends(get_db)):
+    """克隆部署到目标服务器；preview_only=True 只返回组装结果给前端展示。"""
+    from services.deployment_clone_service import build_clone_payload
+    from database.models import Deployment as _Deploy, Server as _Server
+
+    source = db.query(_Deploy).filter(_Deploy.id == deploy_id).first()
+    if not source:
+        raise HTTPException(404, "Source deployment not found")
+    target = db.query(_Server).filter(_Server.id == data.target_server_id).first()
+    if not target:
+        raise HTTPException(404, "Target server not found")
+
+    try:
+        payload = build_clone_payload(
+            db,
+            source,
+            target,
+            service_name=data.service_name or None,
+            gpus=data.gpus or None,
+            port=data.port,
+        )
+        if data.preview_only:
+            payload["source_service_name"] = source.service_name
+            payload["source_server_id"] = source.server_id
+            payload["target_server_name"] = target.name
+            return payload
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    # 真正部署：复用现有 DeployCreate 流程
+    from api.deploy import DeployCreate, create_deployment
+    from services.deploy_service import run_deployment_async
+    from services.consul_service import get_consul_service
+
+    create_req = DeployCreate(
+        service_name=payload["service_name"],
+        server_id=payload["server_id"],
+        model_id=payload["model_id"],
+        image=payload["image"],
+        port=payload["port"],
+        gpus=payload["gpus"],
+        template_name=payload["template_name"],
+        service_type=payload["service_type"],
+        extra_env=payload["extra_env"],
+    )
+
+    consul_host = "consul.internal"
+    consul_token = "auto-generated-token"
+    try:
+        deployment = create_deployment(db, create_req)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=create_req.server_id,
+        model_id=create_req.model_id,
+        image=create_req.image,
+        port=create_req.port,
+        gpus=create_req.gpus,
+        consul_host=consul_host,
+        consul_token=consul_token,
+        service_name=create_req.service_name,
+        template_name=create_req.template_name,
+        service_type=create_req.service_type,
+        api_key=create_req.api_key,
+        protocol=create_req.protocol,
+        consul_port=create_req.consul_port,
+        allow_consul=create_req.allow_consul,
+        extra_env=create_req.extra_env,
+    )
+    return deployment
+
+
 @app.post("/api/deployments/scan")
 def scan_deployments(db: Session = Depends(get_db)):
     """手动触发全量容器扫描"""

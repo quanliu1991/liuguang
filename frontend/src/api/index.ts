@@ -1,4 +1,5 @@
 import axios from 'axios';
+import type { Deployment } from '../types';
 
 const API = axios.create({ baseURL: '/api' });
 
@@ -101,6 +102,35 @@ export const createDeployment = (data: any) => API.post('/deployments', data);
 export const deleteDeployment = (id: number) => API.delete(`/deployments/${id}`);
 export const getDeployYaml = (id: number) => API.get(`/deployments/${id}/yaml`);
 export const getDeployProgress = (id: number) => API.get(`/deployments/${id}/progress`);
+
+// 克隆部署
+export interface CloneDeployRequest {
+  target_server_id: number;
+  service_name?: string;
+  gpus?: string;            // 形如 "0,1"；空则自动选空闲 GPU
+  port?: number | null;     // 空 = 复用源端口，占用则 +1 探测
+  preview_only?: boolean;
+}
+export interface CloneDeployPreview {
+  service_name: string;
+  server_id: number;
+  model_id: number;
+  image: string;
+  port: number;
+  gpus: string;
+  template_name: string;
+  service_type: string;
+  extra_env: Record<string, string | number | boolean>;
+  source_service_name: string;
+  source_server_id: number;
+  target_server_name: string;
+  _target_model_missing?: boolean;
+  _source_model_path?: string;
+}
+export const cloneDeployment = (id: number, req: CloneDeployRequest) =>
+  API.post<Deployment>(`/deployments/${id}/clone`, req);
+export const previewCloneDeployment = (id: number, req: CloneDeployRequest) =>
+  API.post<CloneDeployPreview>(`/deployments/${id}/clone`, { ...req, preview_only: true });
 
 // v0.0.3 new deployment APIs
 export const getDeploymentCurl = (id: number) => API.get(`/deployments/${id}/curl`);

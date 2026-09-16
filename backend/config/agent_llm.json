@@ -1,0 +1,8 @@
+{
+  "provider": "openai_compatible",
+  "base_url": "http://10.20.152.50:34005/v1",
+  "model": "dsv4f",
+  "api_key": "",
+  "timeout_seconds": 120,
+  "max_tool_rounds": 8
+}

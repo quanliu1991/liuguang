@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, Switch, message, Space, Popconfirm, Modal } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Package } from 'lucide-react';
 import { getImageVersions, createImageVersion, updateImageVersion, deleteImageVersion } from '../../api';
+import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
 interface ImageVersion {
   id: number;
@@ -178,7 +179,16 @@ const ImagePage: React.FC = () => {
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
-        <Table columns={columns} dataSource={images} rowKey="id" loading={loading} pagination={false} />
+        <Table
+          columns={columns}
+          dataSource={images}
+          rowKey="id"
+          loading={loading}
+          pagination={false}
+          onRow={(record) => ({
+            onClick: () => setAgentSelection({ image_id: record.id }, { name: record.name }),
+          })}
+        />
       </div>
 
       {/* Modal */}

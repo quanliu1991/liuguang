@@ -117,7 +117,9 @@ class AgentToolsTest(unittest.TestCase):
 
         result = invoke_tool(self.db, "estimate_model_cards", {"model_id": self.model.id})
         by_name = {e["gpu_name"]: e for e in result["estimates"]}
-        self.assertEqual(by_name["NVIDIA A800-SXM4-80GB"]["cards"], 2)
+        # gpu_name 已归并为短名（NVIDIA A800-SXM4-80GB → A800），原值在 gpu_name_raw
+        self.assertEqual(by_name["A800"]["cards"], 2)
+        self.assertEqual(by_name["A800"]["gpu_name_raw"], "NVIDIA A800-SXM4-80GB")
         self.assertEqual(by_name["H20"]["cards"], 1)
         # gpu_name 缺失的机器 → 归并为 "unknown"，cards 为 None
         self.assertIsNone(by_name["unknown"]["cards"])

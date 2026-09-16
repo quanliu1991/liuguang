@@ -357,6 +357,75 @@ def prepare_undeploy(db: Session, deployment_id: int, **_kwargs) -> dict[str, An
     )
 
 
+def prepare_clone_deployment(
+    db: Session,
+    deployment_id: int,
+    target_server_id: int,
+    service_name: str = "",
+    gpus: str = "",
+    port: int | None = None,
+    **_kwargs,
+) -> dict[str, Any]:
+    """克隆已有部署到目标服务器 / 其他显卡。
+
+    流程：
+    1. 解析源部署 yaml_content 提取 image / 模型路径 / tp_size / vLLM 参数
+    2. 目标服务器挑 GPU（gpus 为空则自动选空闲 N 张，N = 源 GPU 数）
+    3. 端口：port 为空则复用源端口，占用则 +1 探测
+    4. 服务名默认 "<源名>-clone"，冲突自动加序号
+    """
+    from services.deployment_clone_service import build_clone_payload
+    from database.models import Server as ServerModel, Deployment as DeployModel
+
+    deploy = db.query(DeployModel).filter(DeployModel.id == int(deployment_id)).first()
+    if not deploy:
+        raise ToolError(f"deployment {deployment_id} not found")
+    target = db.query(ServerModel).filter(ServerModel.id == int(target_server_id)).first()
+    if not target:
+        raise ToolError(f"target server {target_server_id} not found")
+    if int(target_server_id) == deploy.server_id:
+        # 同机克隆允许（用于换显卡），但要校验服务名不冲突——build_clone_payload 已处理
+        pass
+
+    try:
+        payload = build_clone_payload(
+            db,
+            deploy,
+            target,
+            service_name=service_name or None,
+            gpus=gpus or None,
+            port=port,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+
+    # 提示用户模型是否需要在目标服务器上同步
+    warnings: list[str] = []
+    if payload.get("_target_model_missing"):
+        warnings.append(
+            f"目标服务器 {target.name} 上尚未登记该模型；部署时若远端路径不存在，"
+            f"会尝试从 Model.path={payload.get('_source_model_path')} rsync 同步到 /opt/models/<name>"
+        )
+
+    return _proposal(
+        "clone_deployment",
+        {
+            "deployment_id": int(deployment_id),
+            "source_service_name": deploy.service_name,
+            "target_server_id": int(target_server_id),
+            "service_name": payload["service_name"],
+            "model_id": payload["model_id"],
+            "image": payload["image"],
+            "port": payload["port"],
+            "gpus": payload["gpus"],
+            "template_name": payload["template_name"],
+            "service_type": payload["service_type"],
+            "extra_env": payload["extra_env"],
+        },
+        warnings,
+    )
+
+
 def prepare_create_server(db: Session, **kwargs) -> dict[str, Any]:
     _reject_unknown(kwargs, _SERVER_CREATE_KEYS, "server")
     _require_fields(kwargs, ["name", "ip", "ssh_user"])
@@ -614,6 +683,7 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "get_health": get_health_tool,
     "prepare_deployment": prepare_deployment,
     "prepare_undeploy": prepare_undeploy,
+    "prepare_clone_deployment": prepare_clone_deployment,
     "prepare_create_server": prepare_create_server,
     "prepare_update_server": prepare_update_server,
     "prepare_delete_server": prepare_delete_server,
@@ -647,6 +717,7 @@ READ_ONLY_TOOLS = {
 PROPOSAL_TOOLS = {
     "prepare_deployment",
     "prepare_undeploy",
+    "prepare_clone_deployment",
     "prepare_create_server",
     "prepare_update_server",
     "prepare_delete_server",
@@ -781,6 +852,18 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "required": ["deployment_id"],
         "additionalProperties": False,
     },
+    "prepare_clone_deployment": {
+        "type": "object",
+        "properties": {
+            "deployment_id": {"type": "integer", "description": "源部署 ID"},
+            "target_server_id": {"type": "integer", "description": "目标服务器 ID"},
+            "service_name": {"type": "string", "description": "新服务名，默认 <源名>-clone"},
+            "gpus": {"type": "string", "description": "形如 '0,1'；空则自动选空闲 GPU"},
+            "port": {"type": "integer", "description": "空则复用源端口，占用则自动 +1"},
+        },
+        "required": ["deployment_id", "target_server_id"],
+        "additionalProperties": False,
+    },
     "prepare_create_server": {
         "type": "object",
         "properties": {
@@ -912,6 +995,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_health": "读取部署健康字段",
     "prepare_deployment": "生成待用户确认的部署提案，不会真正部署",
     "prepare_undeploy": "生成待用户确认的下线提案，不会真正删除",
+    "prepare_clone_deployment": "克隆部署到另一台服务器或其他显卡（自动挑 GPU/端口，模型缺失时 rsync 同步），生成待用户确认的提案",
     "prepare_create_server": "生成待用户确认的新增服务器提案",
     "prepare_update_server": "生成待用户确认的更新服务器提案",
     "prepare_delete_server": "生成待用户确认的删除服务器提案",

@@ -1,6 +1,7 @@
 import React from 'react';
 import { motion } from 'framer-motion';
 import { Bell, ChevronDown } from 'lucide-react';
+import { AgentToggleButton } from './agent/AgentPanel';
 
 const Header: React.FC = () => {
   return (
@@ -10,12 +11,10 @@ const Header: React.FC = () => {
       transition={{ duration: 0.35, ease: 'easeOut' }}
       className="fixed top-0 left-sidebar right-0 h-header bg-white/[0.8] backdrop-blur-xl border-b border-border z-40 flex items-center justify-between px-8"
     >
-      {/* Left: Breadcrumb-like area (reserved for page title in children) */}
       <div className="flex-1" />
 
-      {/* Right: Actions */}
       <div className="flex items-center gap-4">
-        {/* Notification */}
+        <AgentToggleButton />
         <motion.button
           whileHover={{ scale: 1.05 }}
           whileTap={{ scale: 0.95 }}
@@ -25,7 +24,6 @@ const Header: React.FC = () => {
           <span className="absolute top-2 right-2 w-2 h-2 bg-primary rounded-full" />
         </motion.button>
 
-        {/* User Avatar */}
         <motion.div
           whileHover={{ scale: 1.02 }}
           className="flex items-center gap-3 pl-4 pr-2 py-1.5 rounded-full cursor-pointer hover:bg-primary/[0.04] transition-colors"

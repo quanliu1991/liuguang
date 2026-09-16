@@ -10,6 +10,7 @@ LiuGuang (流光) is an internal web platform for one-click deployment of AI mod
 - **GPU Status Monitoring**: Real-time GPU memory usage visualization via `nvidia-smi`
 - **Model Registry**: Register models with path, GPU requirements, and size metadata
 - **One-Click Deployment**: Form-based deployment with GPU selection and automatic validation
+- **Agent Copilot**: Collapsible right-hand panel that can query resources and confirm deploy/undeploy actions
 - **Automatic YAML Generation**: Jinja2 template renders `deploy_chat.yaml` automatically
 - **Model Syncing**: Automatic `rsync` model transfer to target servers
 - **Image Version Management**: Track and select deployment image versions
@@ -70,7 +71,7 @@ npm install
 npm run dev
 ```
 
-Frontend runs on `http://localhost:5173`.
+See `docs/AGENT.md` for Codex API key configuration, the tool allowlist, and undeploy risk notes.
 
 ## Usage
 

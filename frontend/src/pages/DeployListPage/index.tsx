@@ -1,9 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert } from 'antd';
-import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye } from 'lucide-react';
-import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck } from '../../api';
+import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert, Select, Input, InputNumber, Form } from 'antd';
+import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy } from 'lucide-react';
+import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment } from '../../api';
 import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
+import type { CloneDeployPreview } from '../../api';
+import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
 const statusColorMap: Record<string, { bg: string; text: string }> = {
   running: { bg: 'rgba(16,185,129,0.1)', text: '#059669' },
@@ -211,6 +213,76 @@ const DeployListPage: React.FC = () => {
     }
   };
 
+  // ====== 克隆部署 ======
+  const [cloneOpen, setCloneOpen] = useState(false);
+  const [cloneSource, setCloneSource] = useState<Deployment | null>(null);
+  const [cloneLoading, setCloneLoading] = useState(false);
+  const [cloneSubmitting, setCloneSubmitting] = useState(false);
+  const [clonePreview, setClonePreview] = useState<CloneDeployPreview | null>(null);
+  const [cloneForm] = Form.useForm();
+
+  const handleOpenClone = (record: Deployment) => {
+    setCloneSource(record);
+    setClonePreview(null);
+    cloneForm.resetFields();
+    // 默认选第一台与源不同的服务器
+    const other = servers.find((s) => s.id !== record.server_id) || servers[0];
+    if (other) {
+      cloneForm.setFieldsValue({ target_server_id: other.id, service_name: '', gpus: '', port: undefined });
+      handlePreviewClone(record.id, other.id);
+    }
+    setCloneOpen(true);
+  };
+
+  const handlePreviewClone = async (deploymentId: number, targetServerId: number) => {
+    setCloneLoading(true);
+    try {
+      const values = cloneForm.getFieldsValue();
+      const res = await previewCloneDeployment(deploymentId, {
+        target_server_id: targetServerId,
+        service_name: values.service_name || undefined,
+        gpus: values.gpus || undefined,
+        port: values.port ?? undefined,
+      });
+      setClonePreview(res.data);
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || '克隆参数组装失败';
+      message.error(String(detail));
+      setClonePreview(null);
+    } finally {
+      setCloneLoading(false);
+    }
+  };
+
+  const handleSubmitClone = async () => {
+    if (!cloneSource || !clonePreview) return;
+    setCloneSubmitting(true);
+    try {
+      const values = cloneForm.getFieldsValue();
+      await cloneDeployment(cloneSource.id, {
+        target_server_id: values.target_server_id,
+        service_name: clonePreview.service_name,
+        gpus: clonePreview.gpus,
+        port: clonePreview.port,
+      });
+      message.success(`克隆部署已启动: ${clonePreview.service_name}`);
+      setCloneOpen(false);
+      fetchData();
+    } catch (e: any) {
+      const detail = e?.response?.data?.detail || '克隆部署失败';
+      message.error(String(detail));
+    } finally {
+      setCloneSubmitting(false);
+    }
+  };
+
+  const handleCloneFormChange = () => {
+    const values = cloneForm.getFieldsValue();
+    if (values.target_server_id && cloneSource) {
+      handlePreviewClone(cloneSource.id, values.target_server_id);
+    }
+  };
+
   const handleViewYaml = async (id: number) => {
     try {
       const res = await getDeployYaml(id);
@@ -414,6 +486,9 @@ const DeployListPage: React.FC = () => {
           </Tooltip>
           <Tooltip title="CURL">
             <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
+          </Tooltip>
+          <Tooltip title="克隆部署到其他服务器/显卡">
+            <Button type="text" size="small" icon={<Copy size={14} />} onClick={() => handleOpenClone(record)} />
           </Tooltip>
           <Tooltip title="删除">
             <Button type="text" size="small" danger icon={<Trash2 size={14} />} onClick={() => handleDelete(record.id)} />
@@ -643,6 +718,12 @@ const DeployListPage: React.FC = () => {
           loading={loading}
           pagination={false}
           className="!border-0"
+          onRow={(record) => ({
+            onClick: () => setAgentSelection(
+              { deployment_id: record.id, server_id: record.server_id, model_id: record.model_id },
+              { status: record.status, service_name: record.service_name },
+            ),
+          })}
         />
       </div>
 
@@ -672,6 +753,89 @@ const DeployListPage: React.FC = () => {
         >
           {currentYaml}
         </pre>
+      </Modal>
+
+      {/* Clone Deployment Modal */}
+      <Modal
+        title={
+          <div className="flex items-center gap-2">
+            <Copy size={18} className="text-blue-500" />
+            <span>克隆部署{cloneSource ? `：${cloneSource.service_name}` : ''}</span>
+          </div>
+        }
+        open={cloneOpen}
+        onCancel={() => setCloneOpen(false)}
+        footer={[
+          <Button key="cancel" onClick={() => setCloneOpen(false)}>取消</Button>,
+          <Button
+            key="submit"
+            type="primary"
+            loading={cloneSubmitting}
+            disabled={!clonePreview}
+            onClick={handleSubmitClone}
+          >
+            开始克隆部署
+          </Button>,
+        ]}
+        width={560}
+      >
+        <Form
+          form={cloneForm}
+          layout="vertical"
+          onValuesChange={handleCloneFormChange}
+          className="mt-4"
+        >
+          <Form.Item
+            name="target_server_id"
+            label="目标服务器"
+            rules={[{ required: true, message: '请选择目标服务器' }]}
+          >
+            <Select
+              placeholder="选择目标服务器"
+              options={servers.map((s) => ({
+                value: s.id,
+                label: `${s.name} (${s.ip})`,
+              }))}
+            />
+          </Form.Item>
+          <div className="grid grid-cols-3 gap-3">
+            <Form.Item name="service_name" label="新服务名" tooltip="留空 = 自动 <源名>-clone">
+              <Input placeholder="留空自动生成" allowClear />
+            </Form.Item>
+            <Form.Item name="gpus" label="GPU" tooltip="留空 = 自动选 N 张空闲（N = 源 GPU 数）">
+              <Input placeholder="如 0,1" allowClear />
+            </Form.Item>
+            <Form.Item name="port" label="端口" tooltip="留空 = 复用源端口，占用则 +1">
+              <InputNumber placeholder="自动" style={{ width: '100%' }} min={1} max={65535} />
+            </Form.Item>
+          </div>
+        </Form>
+
+        {cloneLoading && (
+          <div className="mt-2 text-gray-500 text-sm flex items-center gap-2">
+            <Loader2 size={14} className="animate-spin" />
+            正在组装克隆参数（探测空闲 GPU / 端口）...
+          </div>
+        )}
+
+        {clonePreview && (
+          <div className="mt-4 p-3 rounded-xl bg-blue-50/60 text-sm space-y-1.5">
+            <div className="font-medium text-blue-700 mb-2">克隆参数预览</div>
+            <div><span className="text-gray-500">服务名：</span>{clonePreview.service_name}</div>
+            <div><span className="text-gray-500">镜像：</span><code className="text-xs">{clonePreview.image}</code></div>
+            <div><span className="text-gray-500">GPU：</span>{clonePreview.gpus}</div>
+            <div><span className="text-gray-500">端口：</span>{clonePreview.port}</div>
+            {clonePreview._target_model_missing && (
+              <Alert
+                className="mt-2"
+                type="warning"
+                showIcon
+                message="目标服务器未登记该模型"
+                description="部署时若远端路径不存在，会自动从模型库路径 rsync 同步到 /opt/models/<模型名>（首次部署可能耗时较长）。"
+              />
+            )}
+          </div>
+        )}
       </Modal>
 
       {/* Log Modal */}

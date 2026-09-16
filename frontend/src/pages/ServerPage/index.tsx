@@ -4,6 +4,7 @@ import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Mo
 import { Plus, Pencil, Trash2, RefreshCw, Settings, Activity, Cpu, Server, Shield } from 'lucide-react';
 import { getServers, createServer, updateServer, deleteServer, serverHealthCheck, serverDetectGpu, serverAutoSetup } from '../../api';
 import type { Server as ServerType } from '../../types';
+import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
 const ServerPage: React.FC = () => {
   const [servers, setServers] = useState<ServerType[]>([]);
@@ -219,7 +220,16 @@ const ServerPage: React.FC = () => {
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
-        <Table columns={columns} dataSource={servers} rowKey="id" loading={loading} pagination={false} />
+        <Table
+          columns={columns}
+          dataSource={servers}
+          rowKey="id"
+          loading={loading}
+          pagination={false}
+          onRow={(record) => ({
+            onClick: () => setAgentSelection({ server_id: record.id }, { status: record.status }),
+          })}
+        />
       </div>
 
       {/* Add/Edit Modal */}

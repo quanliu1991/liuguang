@@ -8,7 +8,7 @@
 - 必须确认后执行：
   - 部署 / 下线
   - 服务器增删改（不含 SSH 密钥/密码，密钥请在页面配置）
-  - 模型增删改
+  - 模型增删改（只有 `name` 必填；`path` 与 `gpu_required` 可选，多机路径用模型分布（ModelLocation）表达，卡数可由 `weight_bytes + vram_overhead_gb` 自动估算）
   - 镜像版本增删改
 - 部署模板来自 `template_registry` 文件，智能体只能查询与校验，不能修改模板文件本身。
 - 智能体没有通用 Shell、SSH、数据库或任意 HTTP 权限。
