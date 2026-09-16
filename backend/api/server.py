@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database.models import Server
 from pydantic import BaseModel
@@ -67,7 +68,11 @@ def create_server(db: Session, data: ServerCreate):
         payload["ssh_user"] = payload["ssh_user"].strip()
     server = Server(**payload)
     db.add(server)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError(f"IP '{data.ip}' 已被其他服务器使用") from exc
     db.refresh(server)
     return server
 
@@ -80,18 +85,20 @@ def update_server(db: Session, server_id: int, data: ServerUpdate):
         if isinstance(value, str) and key in ("ip", "name", "ssh_user"):
             value = value.strip()
         setattr(server, key, value)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError(f"IP '{data.ip}' 已被其他服务器使用") from exc
     db.refresh(server)
     return server
 
 
 def delete_server(db: Session, server_id: int):
-    server = db.query(Server).filter(Server.id == server_id).first()
-    if not server:
-        return False
-    db.delete(server)
-    db.commit()
-    return True
+    """级联删除：Server + 其 ModelLocation + 引用 Deployment 置 failed。"""
+    from services.model_location_service import cascade_delete_server
+
+    return cascade_delete_server(db, server_id)
 
 
 def auto_setup_server(db: Session, server_id: int, password: str, port: int = 22):

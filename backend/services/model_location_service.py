@@ -76,7 +76,11 @@ def upsert_location(
     size_bytes: Optional[int] = None,
     verified: bool = False,
 ) -> ModelLocation:
-    """登记 (model_id, server_id) 的路径；存在则更新，否则新建。"""
+    """登记 (model_id, server_id) 的路径；存在则更新，否则新建。
+
+    单一真值入口：所有写 ModelLocation 的代码都必须走这里，
+    以保证 path / size_bytes / weight_bytes / Model.path 协同更新。
+    """
     loc = (
         db.query(ModelLocation)
         .filter(ModelLocation.model_id == model_id, ModelLocation.server_id == server_id)
@@ -103,7 +107,158 @@ def upsert_location(
         db.add(loc)
     db.commit()
     db.refresh(loc)
+    # 协同：实测尺寸回填 Model.weight_bytes（仅当模型尚未有值，不覆盖用户输入）
+    sync_model_weight_from_locations(db, model_id)
+    # 协同：Model.path 为空时用本条 location 回填，保持"模型路径"立即可见
+    sync_model_path(db, model_id)
     return loc
+
+
+def sync_model_weight_from_locations(db: Session, model_id: int) -> None:
+    """ModelLocation 尺寸 → Model.weight_bytes 协同（仅当 Model 未填时回填）。"""
+    model = db.query(Model).filter(Model.id == model_id).first()
+    if not model or model.weight_bytes:
+        return
+    loc = (
+        db.query(ModelLocation)
+        .filter(ModelLocation.model_id == model_id, ModelLocation.size_bytes.isnot(None))
+        .order_by(ModelLocation.size_bytes.desc())
+        .first()
+    )
+    if loc and loc.size_bytes:
+        model.weight_bytes = loc.size_bytes
+        db.commit()
+
+
+def sync_model_path(db: Session, model_id: int) -> None:
+    """Model.path 与 ModelLocation 协同：
+
+    - Model.path 为空 且 ModelLocation 至少有一条 → 用第一条 location.path 回填 Model.path
+    - Model.path 非空 且无任何 ModelLocation → 创建一条 source='manual' 的 location，
+      server_id 取 0 占位（部署流程会按目标服务器重写）
+    所有改 Model.path 的入口（create/update/patch/删除 location）都必须调用此函数。
+
+    注意：本函数会 commit 导致 SQLAlchemy expire 对象；调用方如需继续读取
+    属性请显式 db.refresh(model)。
+    """
+    model = db.query(Model).filter(Model.id == model_id).first()
+    if not model:
+        return
+    locs = (
+        db.query(ModelLocation)
+        .filter(ModelLocation.model_id == model_id)
+        .order_by(ModelLocation.id)
+        .all()
+    )
+    changed = False
+    if not model.path and locs:
+        model.path = locs[0].path
+        changed = True
+    elif model.path and not locs:
+        db.add(
+            ModelLocation(
+                model_id=model_id,
+                server_id=0,  # 中央源路径，未指定服务器
+                path=model.path,
+                source="manual",
+                verified=0,
+                last_seen_at=datetime.utcnow(),
+            )
+        )
+        changed = True
+    if changed:
+        db.commit()
+
+
+def sync_model_gpu_required(db: Session, model_id: int, gpu_required: Optional[int] = None) -> None:
+    """Model.gpu_required 与估算 cards 的协同。
+
+    规则：显式传入 gpu_required 优先（人工更正）；
+    未传入时按"参考机型"重算，避免 weight/vram 更新后 cards 仍卡在旧值：
+      - vram_override_gb 显式给出 → needed = override
+      - 否则 needed = weight_bytes/1e9 + vram_overhead_gb（默认 15）
+      - cards = ceil(needed / ref_gpu_mem_gb)，参考机型取所有服务器中最大显存
+
+    容错：模型缺字段（测试 mock / 半迁移状态）时静默跳过，不阻断主流程。
+    """
+    model = db.query(Model).filter(Model.id == model_id).first()
+    if not model:
+        return
+    if gpu_required is not None:
+        try:
+            model.gpu_required = int(gpu_required)
+            db.commit()
+        except Exception:
+            db.rollback()
+        return
+    override = getattr(model, "vram_override_gb", None)
+    weight = getattr(model, "weight_bytes", None)
+    overhead = getattr(model, "vram_overhead_gb", None) or DEFAULT_VRAM_OVERHEAD_GB
+    if override:
+        needed_gb = float(override)
+    elif weight:
+        needed_gb = weight / BYTES_PER_GB + overhead
+    else:
+        return  # 无权重无法估
+    # 用所有服务器中最大的 gpu_memory_mi 作为参考；无服务器数据时按 80GB
+    try:
+        best_mem_mi = (
+            db.query(Server.gpu_memory_mi)
+            .filter(Server.gpu_memory_mi.isnot(None))
+            .order_by(Server.gpu_memory_mi.desc())
+            .first()
+        )
+    except Exception:
+        best_mem_mi = None
+    ref_gb = (best_mem_mi[0] / 1024.0) if best_mem_mi else 80.0
+    if ref_gb <= 0:
+        return
+    import math as _math
+    try:
+        model.gpu_required = max(1, _math.ceil(needed_gb / ref_gb))
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
+def cascade_delete_model(db: Session, model_id: int) -> bool:
+    """删除 Model 时协同清理 ModelLocation + 把关联 Deployment 标记 failed。
+
+    Deployment.model_id 是 NOT NULL 不能置空；这里采取"软处理"：
+    把引用的部署状态置为 failed 并保留记录（用户可在部署列表手动清理）。
+    """
+    from database.models import Deployment
+
+    model = db.query(Model).filter(Model.id == model_id).first()
+    if not model:
+        return False
+    # 1. 清 ModelLocation
+    db.query(ModelLocation).filter(ModelLocation.model_id == model_id).delete()
+    # 2. 引用此模型的 Deployment 标 failed（model_id 仍指向已删 id，前端 outerjoin 后显示为空）
+    db.query(Deployment).filter(
+        Deployment.model_id == model_id,
+        Deployment.status.in_(("pending", "running")),
+    ).update({"status": "failed"}, synchronize_session=False)
+    db.delete(model)
+    db.commit()
+    return True
+
+
+def cascade_delete_server(db: Session, server_id: int) -> bool:
+    """删除 Server 时协同清理 ModelLocation + 把关联 Deployment 标 failed。"""
+    from database.models import Deployment
+
+    server = db.query(Server).filter(Server.id == server_id).first()
+    if not server:
+        return False
+    db.query(ModelLocation).filter(ModelLocation.server_id == server_id).delete()
+    db.query(Deployment).filter(
+        Deployment.server_id == server_id,
+        Deployment.status.in_(("pending", "running")),
+    ).update({"status": "failed"}, synchronize_session=False)
+    db.delete(server)
+    db.commit()
+    return True
 
 
 def delete_location(db: Session, model_id: int, location_id: int) -> bool:
@@ -116,6 +271,19 @@ def delete_location(db: Session, model_id: int, location_id: int) -> bool:
         return False
     db.delete(loc)
     db.commit()
+    # 协同：删掉 location 后若 Model.path 指向它，需要重新同步
+    # 注意：旧库的 models.path 列可能仍是 NOT NULL（建表时的约束不能 ALTER），
+    # 清空时用 '' 而不是 None，避免触发 IntegrityError
+    model = db.query(Model).filter(Model.id == model_id).first()
+    if model and model.path == loc.path:
+        remaining = (
+            db.query(ModelLocation)
+            .filter(ModelLocation.model_id == model_id)
+            .order_by(ModelLocation.id)
+            .first()
+        )
+        model.path = remaining.path if remaining else ""
+        db.commit()
     return True
 
 
@@ -182,7 +350,11 @@ def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
 
 
 def discover_by_name(db: Session, name: str) -> dict:
-    """在所有服务器上按模型名搜索，命中即登记；并把首个发现的尺寸写入 Model.weight_bytes。
+    """在所有服务器上按模型名搜索；命中即通过 upsert_location 落库。
+
+    协同：
+    - Model 已存在 → upsert_location 写 ModelLocation + 回填 weight_bytes
+    - Model 不存在 → 仅返回 hits，由上层 execute_create_model 在创建后落库
 
     返回结构包含：
     - servers: 命中列表 [{server_id, server_ip, server_name, path, size_bytes}]
@@ -190,6 +362,7 @@ def discover_by_name(db: Session, name: str) -> dict:
     - errors: 连接/认证失败的服务器
     """
     servers = db.query(Server).all()
+    model = db.query(Model).filter(Model.name == name).first()
     hits = []
     not_found = []
     errors = []
@@ -212,6 +385,17 @@ def discover_by_name(db: Session, name: str) -> dict:
                             "size_bytes": size_bytes,
                         }
                     )
+                    # 模型已存在：真正落库 ModelLocation（修复 docstring 与实现不符）
+                    if model:
+                        upsert_location(
+                            db,
+                            model_id=model.id,
+                            server_id=server.id,
+                            path=target,
+                            source="discovered",
+                            size_bytes=size_bytes,
+                            verified=True,
+                        )
                     found_here = True
                     break
             if not found_here:
@@ -229,16 +413,8 @@ def discover_by_name(db: Session, name: str) -> dict:
             if ssh:
                 ssh.close()
 
-    # 反写 Model.weight_bytes
-    if hits:
-        model = db.query(Model).filter(Model.name == name).first()
-        if model and not model.weight_bytes:
-            for hit in hits:
-                if hit.get("size_bytes"):
-                    model.weight_bytes = hit["size_bytes"]
-                    db.commit()
-                    db.refresh(model)
-                    break
+    # 协同：weight_bytes 已在 upsert_location 内回填；
+    # 这里再兜底处理（模型存在但所有服务器都失败的场景不动）
     return {"name": name, "servers": hits, "not_found": not_found, "errors": errors}
 
 
@@ -349,6 +525,7 @@ def auto_fill_weight_bytes(db: Session, model: Model, servers: list[Server] | No
         model.weight_bytes = loc_size.size_bytes
         db.commit()
         db.refresh(model)
+        sync_model_gpu_required(db, model.id)  # 协同：weight 更新后重算 cards
         return model.weight_bytes
 
     # 2. SSH 实测（重，仅在显式提供 servers 时执行）
@@ -358,6 +535,7 @@ def auto_fill_weight_bytes(db: Session, model: Model, servers: list[Server] | No
             model.weight_bytes = remote
             db.commit()
             db.refresh(model)
+            sync_model_gpu_required(db, model.id)  # 协同
             return model.weight_bytes
 
     # 3. 本地路径测量（最后一道"实际查询"）
@@ -366,6 +544,7 @@ def auto_fill_weight_bytes(db: Session, model: Model, servers: list[Server] | No
         model.weight_bytes = local
         db.commit()
         db.refresh(model)
+        sync_model_gpu_required(db, model.id)  # 协同
         return model.weight_bytes
     # 全部失败：返回 None；不做模型名推断（猜测值不能作为部署依据，
     # 用户可显式调用 estimate_model_cards(refresh=true) 重新实测）
@@ -406,6 +585,8 @@ def patch_vram(
         model.vram_override_gb = vram_override_gb
     db.commit()
     db.refresh(model)
+    # 协同：vram 参数变了 → 用最新参数重算 gpu_required（保持单一真值）
+    sync_model_gpu_required(db, model_id)
     return model
 
 

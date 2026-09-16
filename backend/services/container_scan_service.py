@@ -158,14 +158,18 @@ def scan_server_containers(db: Session, server) -> dict:
                 result["errors"].append(f"处理容器 {container_name} 时出错: {str(e)}")
                 logger.error(f"处理容器 {container_name} 时出错: {str(e)}")
 
-        # Step 5: Remove stale deployments that no longer have a running container
-        # Clean up ALL deployments (scanned + manual) where container no longer exists
+        # Step 5: Remove stale deployments that no longer have a running container.
+        # 只清理扫描器自己补录的记录（from_source='scan'）。
+        # 用户手部部署（'manual'/'agent'）和正在 pending 的记录不能被扫描器删除——
+        # 容器可能还没起来（pending）或扫描暂时失败（manual），删除会丢失用户部署状态。
         all_deploys = db.query(Deployment).filter(
             Deployment.server_id == server.id,
+            Deployment.from_source == "scan",
+            Deployment.status != "pending",  # pending 表示正在部署，容器未起是正常的
         ).all()
         for dep in all_deploys:
             if dep.service_name not in found_container_names:
-                logger.info(f"清理过期部署记录: {dep.service_name} (容器已不存在, from_source={dep.from_source})")
+                logger.info(f"清理过期扫描记录: {dep.service_name} (容器已不存在, from_source=scan)")
                 db.delete(dep)
                 result["removed"] += 1
         if result["removed"] > 0:

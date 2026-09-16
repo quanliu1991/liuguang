@@ -142,13 +142,19 @@ def get_server_detail(server_id: int, db: Session = Depends(get_db)):
 
 @app.post("/api/servers")
 def add_server(data: ServerCreate, db: Session = Depends(get_db)):
-    server = create_server(db, data)
+    try:
+        server = create_server(db, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return server
 
 
 @app.put("/api/servers/{server_id}")
 def edit_server(server_id: int, data: ServerUpdate, db: Session = Depends(get_db)):
-    server = update_server(db, server_id, data)
+    try:
+        server = update_server(db, server_id, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not server:
         raise HTTPException(404, "Server not found")
     return server
@@ -248,12 +254,18 @@ def list_models(db: Session = Depends(get_db)):
 
 @app.post("/api/models")
 def add_model(data: ModelCreate, db: Session = Depends(get_db)):
-    return create_model(db, data)
+    try:
+        return create_model(db, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.put("/api/models/{model_id}")
 def edit_model(model_id: int, data: ModelUpdate, db: Session = Depends(get_db)):
-    model = update_model(db, model_id, data)
+    try:
+        model = update_model(db, model_id, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not model:
         raise HTTPException(404, "Model not found")
     return model
@@ -567,12 +579,18 @@ def list_images(db: Session = Depends(get_db)):
 
 @app.post("/api/images")
 def add_image(data: ImageVersionCreate, db: Session = Depends(get_db)):
-    return create_image_version(db, data)
+    try:
+        return create_image_version(db, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.put("/api/images/{image_id}")
 def edit_image(image_id: int, data: ImageVersionUpdate, db: Session = Depends(get_db)):
-    image = update_image_version(db, image_id, data)
+    try:
+        image = update_image_version(db, image_id, data)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if not image:
         raise HTTPException(404, "Image version not found")
     return image

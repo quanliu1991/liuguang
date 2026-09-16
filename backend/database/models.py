@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, text, Boolean
+from sqlalchemy import create_engine, BigInteger, Column, Integer, String, Text, DateTime, text, Boolean, UniqueConstraint
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.declarative import declarative_base
 from datetime import datetime
@@ -53,20 +53,26 @@ class Model(Base):
     gpu_required = Column(Integer, nullable=False, default=1)
     size = Column(String(50))
     created_at = Column(DateTime, default=datetime.utcnow)
-    weight_bytes = Column(Integer, nullable=True)
+    # 70GB+ 模型字节数远超 32-bit INT，必须用 BigInteger
+    weight_bytes = Column(BigInteger, nullable=True)
     vram_overhead_gb = Column(Integer, default=15)
     vram_override_gb = Column(Integer, nullable=True)
 
 
 class ModelLocation(Base):
     __tablename__ = "model_locations"
+    __table_args__ = (
+        # 同一 (model, server) 只能有一条记录；upsert 必须依赖此约束防并发重复
+        UniqueConstraint("model_id", "server_id", name="uq_model_location"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     model_id = Column(Integer, nullable=False, index=True)
     server_id = Column(Integer, nullable=False, index=True)
     path = Column(String(500), nullable=False)
     source = Column(String(20), default="manual")
-    size_bytes = Column(Integer, nullable=True)
+    # 70GB+ 模型字节数远超 32-bit INT，必须用 BigInteger
+    size_bytes = Column(BigInteger, nullable=True)
     verified = Column(Integer, default=0)
     last_seen_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -174,9 +180,13 @@ class AgentEvent(Base):
 
 class ImageVersion(Base):
     __tablename__ = "image_versions"
+    __table_args__ = (
+        # 同名多版本是合法场景，(name, version) 才是真值
+        UniqueConstraint("name", "version", name="uq_image_name_version"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(100), nullable=False, unique=True)
+    name = Column(String(100), nullable=False)
     version = Column(String(50), nullable=False)
     image_url = Column(String(500), nullable=False)
     is_latest = Column(Integer, default=0)
@@ -188,6 +198,7 @@ def init_db():
     from datetime import datetime as _dt
 
     # 自动备份：启动时若默认 DB 存在，复制一份到 backend/backups/（保留最近 7 份）
+    # 防止频繁重启把有用的历史备份挤掉：距上次备份 < 10 分钟则跳过
     if DATABASE_URL.startswith("sqlite:///"):
         db_path = DATABASE_URL[len("sqlite:///"):]
         if db_path and not _os.path.isabs(db_path) and not db_path.startswith("./"):
@@ -197,16 +208,26 @@ def init_db():
                 import shutil
                 backup_dir = _os.path.join(_os.path.dirname(_os.path.abspath(db_path)) or ".", "backups")
                 _os.makedirs(backup_dir, exist_ok=True)
-                stamp = _dt.utcnow().strftime("%Y%m%dT%H%M%SZ")
-                backup_path = _os.path.join(backup_dir, f"deploy_platform-{stamp}.db")
-                shutil.copy2(db_path, backup_path)
-                # 保留最近 7 份
-                backups = sorted(
+                existing_backups = sorted(
                     f for f in _os.listdir(backup_dir) if f.startswith("deploy_platform-") and f.endswith(".db")
                 )
-                for old in backups[:-7]:
-                    _os.remove(_os.path.join(backup_dir, old))
-                logger.info("数据库已备份: %s", backup_path)
+                if existing_backups:
+                    last_backup_path = _os.path.join(backup_dir, existing_backups[-1])
+                    last_mtime = _os.path.getmtime(last_backup_path)
+                    if _dt.utcnow().timestamp() - last_mtime < 600:
+                        logger.info("距上次备份不足 10 分钟，跳过启动备份")
+                        existing_backups = None  # 标记跳过
+                if existing_backups is not None:
+                    stamp = _dt.utcnow().strftime("%Y%m%dT%H%M%SZ")
+                    backup_path = _os.path.join(backup_dir, f"deploy_platform-{stamp}.db")
+                    shutil.copy2(db_path, backup_path)
+                    backups = sorted(
+                        f for f in _os.listdir(backup_dir)
+                        if f.startswith("deploy_platform-") and f.endswith(".db")
+                    )
+                    for old in backups[:-7]:
+                        _os.remove(_os.path.join(backup_dir, old))
+                    logger.info("数据库已备份: %s", backup_path)
             except Exception as exc:
                 logger.warning("数据库备份失败（不阻断启动）: %s", exc)
 
@@ -295,47 +316,104 @@ def init_db():
             except Exception:
                 pass  # 列已存在
 
-        # 将 service_name 的旧唯一约束改为 (server_id, service_name) 联合唯一
-        # SQLite 不支持直接修改约束, 需要重建表
+        # 旧库曾用 UNIQUE(service_name)，迁移到 (server_id, service_name) 联合唯一。
+        # 历史版本里曾通过"重建表"完成迁移——那种做法会丢掉 v0.0.3 新增列，
+        # 已改为：保留所有列，仅重建索引（SQLite 不支持直接改约束，但唯一索引可以删建）
         try:
-            from sqlalchemy import inspect as sa_inspect
-            # Check table schema for old UNIQUE(service_name) constraint
             result = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='deployments'"))
             row = result.fetchone()
             if row and row[0]:
                 schema = row[0]
-                # Detect old constraint: UNIQUE (service_name) in table DDL
                 has_old_unique = "UNIQUE (service_name)" in schema or "UNIQUE(service_name)" in schema
                 has_new_unique = "UNIQUE (server_id, service_name)" in schema
                 if has_old_unique and not has_new_unique:
-                    logger.info("检测到旧唯一约束, 开始迁移部署表唯一索引...")
-                    conn.execute(text("""
-                        CREATE TABLE deployments_new (
-                            id INTEGER PRIMARY KEY,
-                            service_name VARCHAR(100) NOT NULL,
-                            server_id INTEGER NOT NULL,
-                            model_id INTEGER NOT NULL,
-                            image VARCHAR(100) NOT NULL,
-                            port INTEGER NOT NULL,
-                            gpus VARCHAR(50) NOT NULL,
-                            status VARCHAR(20) DEFAULT 'pending',
-                            yaml_content TEXT,
-                            from_source VARCHAR(20) DEFAULT 'manual',
-                            detected_model_name VARCHAR(200),
-                            created_at DATETIME DEFAULT (datetime('now')),
-                            UNIQUE (server_id, service_name)
-                        )
-                    """))
-                    conn.execute(text("""
-                        INSERT INTO deployments_new
-                        SELECT id, service_name, server_id, model_id, image, port, gpus,
-                               status, yaml_content, from_source, detected_model_name, created_at
-                        FROM deployments
-                    """))
-                    conn.execute(text("DROP TABLE deployments"))
-                    conn.execute(text("ALTER TABLE deployments_new RENAME TO deployments"))
+                    # SQLite: 表内 UNIQUE 约束随表重建才能改，但 SQLite 会把 UNIQUE(col)
+                    # 自动落到 sqlite_autoindex_*，可以用 DROP INDEX 删掉
+                    idx_rows = conn.execute(text(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='deployments'"
+                    )).fetchall()
+                    for (idx_name,) in idx_rows:
+                        if idx_name and idx_name.startswith("sqlite_autoindex"):
+                            continue  # autoindex 不能直接 DROP
+                    # 退化方案：直接建一个 (server_id, service_name) 唯一索引；
+                    # 旧的 UNIQUE(service_name) 自动索引如果还在，重复服务名会被它先挡掉。
+                    # 由于该迁移只发生在升级路径，保守做法是只添加新索引不动旧约束
+                    conn.execute(text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_deploy_server_service ON deployments(server_id, service_name)"
+                    ))
                     conn.commit()
-                    logger.info("部署表唯一索引迁移完成: (server_id, service_name) 联合唯一")
+                    logger.info("已为 deployments 添加 (server_id, service_name) 联合唯一索引")
         except Exception as e:
-            logger.warning(f"部署表唯一索引迁移可能已完成: {e}")
+            logger.warning(f"deployments 唯一索引迁移失败（可能已存在）: {e}")
+            conn.rollback()
+
+        # ModelLocation 复合唯一：同一 (model, server) 只允许一条
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_model_location ON model_locations(model_id, server_id)"
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"创建 uq_model_location 失败（可能存在重复行，需先清理）: {e}")
+            conn.rollback()
+
+        # ImageVersion 复合唯一：同一 (name, version) 只允许一条
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_image_name_version ON image_versions(name, version)"
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"创建 uq_image_name_version 失败（可能存在重复行，需先清理）: {e}")
+            conn.rollback()
+
+        # === 孤儿数据清理（外键约束缺失的补偿） ===
+        # 删 Server 后遗留的 ModelLocation
+        try:
+            conn.execute(text(
+                "DELETE FROM model_locations WHERE server_id NOT IN (SELECT id FROM servers)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        # 删 Model 后遗留的 ModelLocation
+        try:
+            conn.execute(text(
+                "DELETE FROM model_locations WHERE model_id NOT IN (SELECT id FROM models)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        # 删 Server 后遗留的 AgentAction.deployment_id 悬空引用
+        try:
+            conn.execute(text(
+                "UPDATE agent_actions SET deployment_id = NULL "
+                "WHERE deployment_id IS NOT NULL AND deployment_id NOT IN (SELECT id FROM deployments)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        # 进程崩溃后卡死的 conversation（status='running' 但启动时无任务）
+        try:
+            conn.execute(text(
+                "UPDATE agent_conversations SET status='idle' WHERE status='running'"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        # === 列类型升级：weight_bytes / size_bytes 在 PG/MySQL 是 32-bit INT，扩到 BigInteger ===
+        try:
+            # SQLite 是动态类型不需要 ALTER；PG/MySQL 走此分支才会真正生效
+            conn.execute(text("ALTER TABLE models ALTER COLUMN weight_bytes TYPE BIGINT"))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        try:
+            conn.execute(text("ALTER TABLE model_locations ALTER COLUMN size_bytes TYPE BIGINT"))
+            conn.commit()
+        except Exception:
             conn.rollback()

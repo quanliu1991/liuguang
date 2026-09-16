@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database.models import Deployment, Model
 from services.curl_generate_service import effective_service_type_for_deploy
@@ -97,7 +98,14 @@ def create_deployment(db: Session, data: DeployCreate):
 
     deployment = Deployment(**payload, status="pending")
     db.add(deployment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        # 并发下两个请求同时通过 existing-is-None 检查，靠唯一索引兜底
+        db.rollback()
+        raise ValueError(
+            f"服务器 {data.server_id} 上的服务名 '{data.service_name}' 已存在（并发冲突）"
+        ) from exc
     db.refresh(deployment)
     return deployment
 

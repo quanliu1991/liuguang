@@ -30,6 +30,7 @@ REMOTE_MODEL_SEARCH_DIRS = [
 ]
 
 # In-memory progress store: {deploy_id: {"step": str, "message": str, "percent": int, "status": str}}
+# 注意：进程内 dict，多 worker / 重启会丢失；前端发现拿不到时会回退到查询 Deployment.status
 _deploy_progress: dict[int, dict] = {}
 _progress_lock = threading.Lock()
 
@@ -156,32 +157,16 @@ def _run_deployment_impl(
         if not remote_model_path:
             remote_model_path = _search_model_on_server(ssh, model.name)
             if remote_model_path:
-                # 命中即登记（避免下次再扫）
-                loc = (
-                    db.query(ModelLocation)
-                    .filter(
-                        ModelLocation.model_id == model.id,
-                        ModelLocation.server_id == server.id,
-                    )
-                    .first()
+                # 命中即登记（统一走 upsert_location，避免与手动登记产生重复行）
+                from services.model_location_service import upsert_location
+                upsert_location(
+                    db,
+                    model_id=model.id,
+                    server_id=server.id,
+                    path=remote_model_path,
+                    source="discovered",
+                    verified=True,
                 )
-                if loc:
-                    loc.path = remote_model_path
-                    loc.source = "discovered"
-                    loc.last_seen_at = datetime.utcnow()
-                    loc.verified = 1
-                else:
-                    db.add(
-                        ModelLocation(
-                            model_id=model.id,
-                            server_id=server.id,
-                            path=remote_model_path,
-                            source="discovered",
-                            verified=1,
-                            last_seen_at=datetime.utcnow(),
-                        )
-                    )
-                db.commit()
 
         remote_key_dir = f"{REMOTE_KEY_DIR}/{model.name}"
 
@@ -312,14 +297,6 @@ def _run_deployment_impl(
 
         # 7. 更新数据库状态
         health_url = generate_health_check_url(server.ip, port, service_type, protocol)
-        try:
-            db.query(db.query.__class__.__bases__[0]).filter(
-                type(db.query.__class__.__bases__[0])().id == deploy_id
-            )
-        except Exception:
-            pass
-
-        from database.models import Deployment
         deploy_record = db.query(Deployment).filter(Deployment.id == deploy_id).first()
         if deploy_record:
             deploy_record.template_name = template_name or None
@@ -336,6 +313,13 @@ def _run_deployment_impl(
         set_deploy_progress(deploy_id, "done", "部署成功!", 100, "done")
         update_deployment_status(db, deploy_id, "running", yaml_content)
         db.commit()
+        # 协同：部署成功使用过登记路径 → Model.path 若为空，从 ModelLocation 回填
+        # （保证"模型路径"在 UI / 后续部署里立即可见）
+        try:
+            from services.model_location_service import sync_model_path
+            sync_model_path(db, model.id)
+        except Exception as exc:
+            logger.warning("部署后同步 Model.path 失败 model=%s: %s", model.id, exc)
         logger.info(f"[部署 {deploy_id}] 部署成功")
 
     except Exception as e:

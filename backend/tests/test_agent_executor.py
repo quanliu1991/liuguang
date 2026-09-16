@@ -170,7 +170,8 @@ class AgentExecutorTest(unittest.TestCase):
         self.assertEqual(loc.verified, 1)
 
     def test_execute_create_model_keeps_user_path_when_present(self):
-        # 用户/智能体显式给了 path 时不被 discovered_locations 覆盖
+        # 用户/智能体显式给了 path 时不被 discovered_locations 覆盖；
+        # 此时数据应同时保留：path 占位 location（server_id=0）+ discovered location
         action, token = propose_action(
             self.db,
             conversation_id=self.conversation.id,
@@ -190,10 +191,10 @@ class AgentExecutorTest(unittest.TestCase):
         self.assertEqual(model.path, "/custom/path")
         from database.models import ModelLocation
 
-        self.assertEqual(
-            self.db.query(ModelLocation).filter(ModelLocation.model_id == model.id).count(),
-            1,
-        )
+        locs = self.db.query(ModelLocation).filter(ModelLocation.model_id == model.id).all()
+        paths = {loc.path for loc in locs}
+        self.assertIn("/data/models/With-Path", paths)
+        self.assertEqual(len(locs), 2)  # 占位 + discovered
 
     def test_hash_mismatch_is_rejected(self):
         action, token = propose_action(

@@ -1,3 +1,4 @@
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database.models import ImageVersion
 from pydantic import BaseModel
@@ -43,7 +44,11 @@ def create_image_version(db: Session, data: ImageVersionCreate):
         db.query(ImageVersion).update({ImageVersion.is_latest: 0})
     version = ImageVersion(**data.model_dump())
     db.add(version)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError(f"镜像 '{data.name}:{data.version}' 已存在") from exc
     db.refresh(version)
     return version
 
@@ -56,7 +61,11 @@ def update_image_version(db: Session, version_id: int, data: ImageVersionUpdate)
         db.query(ImageVersion).filter(ImageVersion.id != version_id).update({ImageVersion.is_latest: 0})
     for key, value in data.model_dump(exclude_unset=True).items():
         setattr(version, key, value)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise ValueError(f"镜像 '{data.name}:{data.version}' 已存在") from exc
     db.refresh(version)
     return version
 

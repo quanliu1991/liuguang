@@ -92,6 +92,19 @@ def create_agent_router() -> APIRouter:
             raise HTTPException(404, "conversation not found")
         return [to_event_response(item) for item in list_events(db, conversation_id, after_id=after_id)]
 
+    @router.get("/conversations/{conversation_id}/actions")
+    def api_list_actions(conversation_id: int, db: Session = Depends(get_db)):
+        """列出会话下的全部动作（含 proposed/confirmed/succeeded/failed/expired/cancelled）。
+
+        前端刷新页面后从此处恢复提案卡片；confirm_token 已在 confirm/cancel 时清空，
+        过期未确认的动作 token 不可恢复（需重新发起）。
+        """
+        from api.agent import list_actions, to_action_response
+
+        if not get_conversation(db, conversation_id):
+            raise HTTPException(404, "conversation not found")
+        return [to_action_response(a) for a in list_actions(db, conversation_id)]
+
     @router.post("/conversations/{conversation_id}/messages")
     async def api_send_message(
         conversation_id: int,
