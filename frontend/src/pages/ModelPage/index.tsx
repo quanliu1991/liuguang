@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
-import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Modal } from 'antd';
-import { Plus, Pencil, Trash2, RefreshCw, Brain } from 'lucide-react';
-import { getModels, createModel, updateModel, deleteModel } from '../../api';
-import type { Model as ModelType } from '../../types';
+import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
+import { Plus, Pencil, Trash2, RefreshCw, Brain, MapPin, Search } from 'lucide-react';
+import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimate, type ModelLocationPayload, type GpuEstimatePayload } from '../../api';
+import type { Model as ModelType, Server as ServerType } from '../../types';
+import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 
 const ModelPage: React.FC = () => {
   const [models, setModels] = useState<ModelType[]>([]);
@@ -11,6 +12,14 @@ const ModelPage: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingModel, setEditingModel] = useState<ModelType | null>(null);
   const [form] = Form.useForm();
+  const [locationDrawerOpen, setLocationDrawerOpen] = useState(false);
+  const [locationModel, setLocationModel] = useState<ModelType | null>(null);
+  const [locations, setLocations] = useState<ModelLocationPayload[]>([]);
+  const [servers, setServers] = useState<ServerType[]>([]);
+  const [locationLoading, setLocationLoading] = useState(false);
+  const [locForm] = Form.useForm();
+  const [estimates, setEstimates] = useState<Record<number, GpuEstimatePayload>>({});
+  const [vramForm] = Form.useForm();
 
   const fetchModels = async () => {
     setLoading(true);
@@ -62,6 +71,93 @@ const ModelPage: React.FC = () => {
     }
   };
 
+  const openLocationDrawer = async (record: ModelType) => {
+    setLocationModel(record);
+    setLocationDrawerOpen(true);
+    setLocationLoading(true);
+    try {
+      const [locRes, srvRes] = await Promise.all([getModelLocations(record.id), getServers()]);
+      setLocations(locRes.data);
+      setServers(srvRes.data);
+      // 并发取每台服务器上的卡数估算
+      const estimateMap: Record<number, GpuEstimatePayload> = {};
+      await Promise.all(
+        locRes.data.map(async (loc: ModelLocationPayload) => {
+          try {
+            const est = await getModelGpuEstimate(record.id, loc.server_id);
+            estimateMap[loc.server_id] = est.data;
+          } catch (e) {
+            // 单台失败忽略
+          }
+        })
+      );
+      setEstimates(estimateMap);
+    } catch (e) {
+      message.error('加载模型分布失败');
+    }
+    setLocationLoading(false);
+  };
+
+  const handleAddLocation = async () => {
+    if (!locationModel) return;
+    const values = await locForm.validateFields();
+    try {
+      await createModelLocation(locationModel.id, values);
+      message.success('已登记');
+      locForm.resetFields();
+      openLocationDrawer(locationModel);
+    } catch (e) {
+      message.error('登记失败');
+    }
+  };
+
+  const handleRemoveLocation = async (locationId: number) => {
+    if (!locationModel) return;
+    try {
+      await deleteModelLocation(locationModel.id, locationId);
+      message.success('已删除');
+      openLocationDrawer(locationModel);
+    } catch (e) {
+      message.error('删除失败');
+    }
+  };
+
+  const handleDiscover = async (serverId: number) => {
+    if (!locationModel) return;
+    try {
+      const res = await discoverModelOnServer(locationModel.id, serverId);
+      if (res.data?.found) {
+        message.success(`发现模型: ${res.data.path}`);
+        openLocationDrawer(locationModel);
+      } else {
+        message.info('未在常见目录中发现该模型');
+      }
+    } catch (e) {
+      message.error('探测失败');
+    }
+  };
+
+  const handlePatchVram = async () => {
+    if (!locationModel) return;
+    const values = await vramForm.validateFields().catch(() => null);
+    if (!values) return;
+    const payload: any = {};
+    if (values.weight_bytes !== undefined && values.weight_bytes !== null) payload.weight_bytes = values.weight_bytes;
+    if (values.vram_overhead_gb !== undefined && values.vram_overhead_gb !== null) payload.vram_overhead_gb = values.vram_overhead_gb;
+    if (values.vram_override_gb !== undefined && values.vram_override_gb !== null) payload.vram_override_gb = values.vram_override_gb;
+    if (Object.keys(payload).length === 0) {
+      message.info('未修改任何字段');
+      return;
+    }
+    try {
+      await patchModelVram(locationModel.id, payload);
+      message.success('已更新');
+      openLocationDrawer(locationModel);
+    } catch (e) {
+      message.error('更新失败');
+    }
+  };
+
   const columns = [
     {
       title: '模型名',
@@ -93,6 +189,9 @@ const ModelPage: React.FC = () => {
       key: 'action',
       render: (_: any, record: ModelType) => (
         <Space size={4}>
+          <Button type="text" size="small" icon={<MapPin size={14} />} onClick={() => openLocationDrawer(record)}>
+            分布
+          </Button>
           <Button type="text" size="small" icon={<Pencil size={14} />} onClick={() => handleEdit(record)}>
             编辑
           </Button>
@@ -155,7 +254,16 @@ const ModelPage: React.FC = () => {
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
-        <Table columns={columns} dataSource={models} rowKey="id" loading={loading} pagination={false} />
+        <Table
+          columns={columns}
+          dataSource={models}
+          rowKey="id"
+          loading={loading}
+          pagination={false}
+          onRow={(record) => ({
+            onClick: () => setAgentSelection({ model_id: record.id }, { name: record.name }),
+          })}
+        />
       </div>
 
       {/* Modal */}
@@ -188,6 +296,106 @@ const ModelPage: React.FC = () => {
           </Form.Item>
         </Form>
       </Modal>
+
+      {/* Location Drawer */}
+      <Drawer
+        title={
+          <div className="flex items-center gap-2">
+            <MapPin size={18} className="text-primary" />
+            <span>模型分布 · {locationModel?.name}</span>
+          </div>
+        }
+        width={720}
+        open={locationDrawerOpen}
+        onClose={() => setLocationDrawerOpen(false)}
+      >
+        <div className="space-y-6">
+          <div>
+            <div className="text-sm font-medium mb-2">已登记位置</div>
+            <Table
+              size="small"
+              loading={locationLoading}
+              dataSource={locations}
+              rowKey="id"
+              pagination={false}
+              columns={[
+                {
+                  title: '服务器',
+                  dataIndex: 'server_id',
+                  render: (v: number) => {
+                    const s = servers.find((s) => s.id === v);
+                    return s ? `${s.name} (${s.ip})` : `#${v}`;
+                  },
+                },
+                { title: '路径', dataIndex: 'path', render: (v: string) => <span className="font-mono text-xs">{v}</span> },
+                {
+                  title: '来源',
+                  dataIndex: 'source',
+                  render: (v: string) => <Tag color={v === 'discovered' ? 'blue' : 'green'}>{v}</Tag>,
+                },
+                {
+                  title: '卡数估算',
+                  key: 'estimate',
+                  render: (_: any, record: ModelLocationPayload) => {
+                    const est = estimates[record.server_id];
+                    if (!est) return <span className="text-xs text-text-muted">-</span>;
+                    if (est.cards === null) {
+                      return <span className="text-xs text-amber-600">未知（请先 detect-gpu）</span>;
+                    }
+                    return <span className="text-xs">{est.cards} 卡 · 需 {est.needed_vram_gb}GB</span>;
+                  },
+                },
+                {
+                  title: '操作',
+                  key: 'op',
+                  render: (_: any, record: ModelLocationPayload) => (
+                    <Space size={4}>
+                      <Button type="text" size="small" icon={<Search size={12} />} onClick={() => handleDiscover(record.server_id)}>
+                        重探测
+                      </Button>
+                      <Popconfirm title="删除该位置?" onConfirm={() => handleRemoveLocation(record.id)}>
+                        <Button type="text" size="small" danger icon={<Trash2 size={12} />} />
+                      </Popconfirm>
+                    </Space>
+                  ),
+                },
+              ]}
+            />
+          </div>
+
+          <div>
+            <div className="text-sm font-medium mb-2">登记新位置</div>
+            <Form form={locForm} layout="inline" className="mb-2">
+              <Form.Item name="server_id" rules={[{ required: true, message: '选服务器' }]} style={{ minWidth: 200 }}>
+                <Select placeholder="服务器" options={servers.map((s) => ({ value: s.id, label: `${s.name} (${s.ip})` }))} />
+              </Form.Item>
+              <Form.Item name="path" rules={[{ required: true, message: '输入路径' }]} style={{ minWidth: 260 }}>
+                <Input placeholder="/data/models/xxx" />
+              </Form.Item>
+              <Button type="primary" onClick={handleAddLocation}>登记</Button>
+            </Form>
+          </div>
+
+          <div>
+            <div className="text-sm font-medium mb-2">显存参数（用于卡数估算）</div>
+            <div className="text-xs text-text-muted mb-2">
+              当前: weight_bytes={locationModel?.weight_bytes ?? '未填'} / overhead={locationModel?.vram_overhead_gb ?? 15}GB / override={locationModel?.vram_override_gb ?? '未填'}
+            </div>
+            <Form form={vramForm} layout="inline">
+              <Form.Item name="weight_bytes" label="权重字节">
+                <InputNumber placeholder="例如 80000000000" style={{ width: 180 }} />
+              </Form.Item>
+              <Form.Item name="vram_overhead_gb" label="Overhead (GB)">
+                <InputNumber placeholder="默认 15" style={{ width: 120 }} />
+              </Form.Item>
+              <Form.Item name="vram_override_gb" label="Override (GB)">
+                <InputNumber placeholder="人工更正" style={{ width: 140 }} />
+              </Form.Item>
+              <Button onClick={handlePatchVram}>更新</Button>
+            </Form>
+          </div>
+        </div>
+      </Drawer>
     </motion.div>
   );
 };

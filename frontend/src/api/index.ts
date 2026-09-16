@@ -20,9 +20,8 @@ export const updateModel = (id: number, data: any) => API.put(`/models/${id}`, d
 export const deleteModel = (id: number) => API.delete(`/models/${id}`);
 
 // Model locations / VRAM / GPU estimate
-export interface ModelLocation {
+export interface ModelLocationPayload {
   id: number;
-  model_id: number;
   server_id: number;
   path: string;
   source: string;
@@ -34,9 +33,9 @@ export interface ModelLocation {
 export interface ModelLookupResult {
   name: string;
   model: { id: number; name: string; path: string } | null;
-  locations: Array<Omit<ModelLocation, 'model_id'>>;
+  locations: Array<Omit<ModelLocationPayload, 'last_seen_at' | 'updated_at'>>;
 }
-export interface GpuEstimate {
+export interface GpuEstimatePayload {
   model_id: number;
   server_id: number;
   needed_vram_gb: number;
@@ -50,7 +49,7 @@ export interface GpuEstimate {
 export const lookupModelByName = (name: string) =>
   API.get<ModelLookupResult>('/models/lookup', { params: { name } });
 export const getModelLocations = (modelId: number) =>
-  API.get<ModelLocation[]>(`/models/${modelId}/locations`);
+  API.get<ModelLocationPayload[]>(`/models/${modelId}/locations`);
 export const createModelLocation = (
   modelId: number,
   data: { server_id: number; path: string; source?: string; size_bytes?: number | null },
@@ -71,7 +70,7 @@ export const patchModelVram = (
   data: { weight_bytes?: number | null; vram_overhead_gb?: number | null; vram_override_gb?: number | null },
 ) => API.patch(`/models/${modelId}/vram`, data);
 export const getModelGpuEstimate = (modelId: number, serverId: number) =>
-  API.get<GpuEstimate>(`/models/${modelId}/gpu-estimate`, { params: { server_id: serverId } });
+  API.get<GpuEstimatePayload>(`/models/${modelId}/gpu-estimate`, { params: { server_id: serverId } });
 
 // Deployments
 export const getDeployments = () => API.get('/deployments');
