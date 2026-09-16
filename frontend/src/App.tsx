@@ -8,6 +8,7 @@ import ServerPage from './pages/ServerPage';
 import ModelPage from './pages/ModelPage';
 import ImagePage from './pages/ImagePage';
 import DigitalTwinPage from './pages/DigitalTwinPage';
+import CodeAuditMonitorPage from './pages/CodeAuditMonitorPage';
 
 const antTheme = {
   token: {
@@ -77,6 +78,7 @@ function App() {
             <Route path="models" element={<ModelPage />} />
             <Route path="images" element={<ImagePage />} />
             <Route path="twin" element={<DigitalTwinPage />} />
+            <Route path="code-audit" element={<CodeAuditMonitorPage />} />
           </Route>
         </Routes>
       </BrowserRouter>

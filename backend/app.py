@@ -55,6 +55,7 @@ from services.digital_twin_service import (
     get_fragment_alerts,
     get_schedule_suggestions,
 )
+from services.code_audit_monitor_service import get_monitor_snapshot
 from services.template_service import get_template_service
 from services.consul_service import get_consul_service
 from services.curl_generate_service import (
@@ -727,3 +728,9 @@ def digital_twin(db: Session = Depends(get_db)):
         "fragment_alerts": fragment_alerts,
         "schedule_suggestions": schedule_suggestions,
     }
+
+
+# ====== Code Audit Monitor API ======
+@app.get("/api/code-audit/monitor")
+def code_audit_monitor():
+    return get_monitor_snapshot()

@@ -10,6 +10,7 @@ import {
   Network,
   LayoutDashboard,
   Cpu,
+  ShieldCheck,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -19,6 +20,7 @@ interface SidebarProps {
 const menuItems = [
   { key: '/dashboard', icon: LayoutDashboard, label: '总览' },
   { key: '/twin', icon: Cpu, label: '算力数字孪生' },
+  { key: '/code-audit', icon: ShieldCheck, label: '代码审计监控' },
   { key: '/deploy', icon: Rocket, label: '创建部署' },
   { key: '/status', icon: ListChecks, label: '部署列表' },
   { key: '/servers', icon: Server, label: '服务器管理' },

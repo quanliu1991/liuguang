@@ -57,4 +57,7 @@ export const validateConsulToken = (consulHost: string, token: string, consulPor
 // Digital Twin
 export const getDigitalTwin = () => API.get('/digital-twin');
 
+// Code Audit Monitor
+export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
+
 export default API;

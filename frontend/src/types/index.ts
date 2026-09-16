@@ -214,3 +214,22 @@ export type ScheduleSuggestion = {
   description: string;
   impact: 'high' | 'medium' | 'low';
 }
+
+export type CodeAuditServiceStatus = {
+  name: string;
+  model_name: string;
+  url: string;
+  host: string;
+  port: number;
+  running: number | null;
+  waiting: number | null;
+  request_total: number | null;
+  grafana_url: string;
+  status: 'ok' | 'no_metrics' | 'unreachable';
+  error: string | null;
+}
+
+export type CodeAuditMonitorResponse = {
+  updated_at: string;
+  services: CodeAuditServiceStatus[];
+}
