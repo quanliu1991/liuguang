@@ -169,7 +169,35 @@ def execute_create_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:
             vram_override_gb=params.get("vram_override_gb"),
         ),
     )
-    return {"id": model.id, "name": model.name, "status": "created"}
+    # 把发现阶段记录的位置登记为 ModelLocation；首个路径同时填到 Model.path，
+    # 让"模型路径"在 UI/部署流程里立刻可见，不再是空。
+    locations = params.get("discovered_locations") or []
+    from services.model_location_service import upsert_location
+
+    for idx, loc in enumerate(locations):
+        try:
+            upsert_location(
+                db,
+                model_id=model.id,
+                server_id=int(loc["server_id"]),
+                path=str(loc["path"]),
+                source="discovered",
+                size_bytes=loc.get("size_bytes"),
+                verified=True,
+            )
+            if idx == 0 and not model.path:
+                model.path = str(loc["path"])
+                db.commit()
+                db.refresh(model)
+        except Exception as exc:
+            logger.warning("登记 ModelLocation 失败 model=%s loc=%s: %s", model.id, loc, exc)
+    return {
+        "id": model.id,
+        "name": model.name,
+        "status": "created",
+        "path": model.path,
+        "locations_registered": len(locations),
+    }
 
 
 def execute_update_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:

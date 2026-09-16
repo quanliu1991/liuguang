@@ -191,6 +191,54 @@ class AgentToolsTest(unittest.TestCase):
         )
         self.assertEqual(result["params"]["weight_bytes"], 16_400_000_000)
 
+    def test_prepare_create_model_carries_discovered_locations(self):
+        # 发现阶段的命中结果必须能原样带进提案，确认执行后才能登记 ModelLocation
+        result = invoke_tool(
+            self.db,
+            "prepare_create_model",
+            {
+                "name": "Qwen3.6-35B-A3B",
+                "weight_bytes": 71_926_856_475,
+                "gpu_required": 2,
+                "discovered_locations": [
+                    {
+                        "server_id": 6,
+                        "path": "/data/models/Qwen3.6-35B-A3B",
+                        "size_bytes": 71_926_856_475,
+                    }
+                ],
+            },
+        )
+        locs = result["params"]["discovered_locations"]
+        self.assertEqual(len(locs), 1)
+        self.assertEqual(locs[0]["server_id"], 6)
+        self.assertEqual(locs[0]["path"], "/data/models/Qwen3.6-35B-A3B")
+        self.assertEqual(locs[0]["size_bytes"], 71_926_856_475)
+
+    def test_prepare_create_model_drops_invalid_locations(self):
+        # 缺 server_id 或 path 的项要被静默过滤，不应抛错
+        result = invoke_tool(
+            self.db,
+            "prepare_create_model",
+            {
+                "name": "Bad-Model",
+                "discovered_locations": [
+                    {"path": "/data/models/Bad-Model"},  # 缺 server_id
+                    {"server_id": 6},                    # 缺 path
+                    "not-a-dict",
+                    {"server_id": 6, "path": "/data/models/Good-Model"},
+                ],
+            },
+        )
+        self.assertIn("discovered_locations", result["params"])
+        self.assertEqual(len(result["params"]["discovered_locations"]), 1)
+        self.assertEqual(result["params"]["discovered_locations"][0]["server_id"], 6)
+
+    def test_prepare_create_model_no_locations_kept_clean(self):
+        # 未传 discovered_locations 时不应出现该字段
+        result = invoke_tool(self.db, "prepare_create_model", {"name": "Plain-Model"})
+        self.assertNotIn("discovered_locations", result["params"])
+
     def test_prepare_create_model_accepts_vram_fields(self):
         result = invoke_tool(
             self.db,

@@ -56,6 +56,7 @@ _MODEL_CREATE_KEYS = {
     "weight_bytes",
     "vram_overhead_gb",
     "vram_override_gb",
+    "discovered_locations",
 }
 _MODEL_UPDATE_KEYS = _MODEL_CREATE_KEYS | {"model_id"}
 _IMAGE_CREATE_KEYS = {"name", "version", "image_url", "is_latest"}
@@ -428,6 +429,27 @@ def prepare_create_model(db: Session, **kwargs) -> dict[str, Any]:
     for opt in ("weight_bytes", "vram_overhead_gb", "vram_override_gb"):
         if kwargs.get(opt) not in (None, ""):
             params[opt] = int(kwargs[opt])
+    # 把 discover_model_locations 的命中结果原样带回执行端，
+    # 用户确认后 execute_create_model 会用它们建 ModelLocation 记录。
+    raw_locs = kwargs.get("discovered_locations") or []
+    if raw_locs:
+        cleaned = []
+        for loc in raw_locs:
+            if not isinstance(loc, dict):
+                continue
+            server_id = loc.get("server_id")
+            path = loc.get("path")
+            if server_id in (None, "") or not path:
+                continue
+            cleaned.append(
+                {
+                    "server_id": int(server_id),
+                    "path": str(path).strip(),
+                    "size_bytes": int(loc["size_bytes"]) if loc.get("size_bytes") not in (None, "") else None,
+                }
+            )
+        if cleaned:
+            params["discovered_locations"] = cleaned
     return _proposal("create_model", params)
 
 
@@ -801,6 +823,19 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "weight_bytes": {"type": "integer", "description": "可选：权重字节数，用于卡数估算"},
             "vram_overhead_gb": {"type": "integer", "description": "可选：默认 15"},
             "vram_override_gb": {"type": "integer", "description": "可选：人工更正的显存总量（GB）"},
+            "discovered_locations": {
+                "type": "array",
+                "description": "可选：discover_model_locations 命中结果原样回传 [{server_id, path, size_bytes}]，确认后自动登记为 ModelLocation",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "server_id": {"type": "integer"},
+                        "path": {"type": "string"},
+                        "size_bytes": {"type": "integer", "nullable": True},
+                    },
+                    "required": ["server_id", "path"],
+                },
+            },
         },
         "required": ["name"],
         "additionalProperties": False,

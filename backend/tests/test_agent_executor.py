@@ -1,0 +1,221 @@
+import json
+import unittest
+
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from api.agent import confirm_action, create_conversation, propose_action
+from database.models import Base, Deployment, Model, Server
+from services.agent.action_executor import ActionExecutor, ActionExecutorError
+from services.agent.constants import UNDEPLOY_RISK_WARNING
+from services.agent.state_machine import InvalidActionTransition
+
+
+def _make_session():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    return sessionmaker(bind=engine)()
+
+
+class AgentExecutorTest(unittest.TestCase):
+    def setUp(self):
+        self.db = _make_session()
+        self.server = Server(name="gpu-a", ip="10.0.0.8", ssh_user="root", gpu_count=2)
+        self.model = Model(name="qwen", path="/m", gpu_required=1)
+        self.db.add_all([self.server, self.model])
+        self.db.commit()
+        self.db.refresh(self.server)
+        self.db.refresh(self.model)
+        self.conversation = create_conversation(self.db)
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_execute_deploy_requires_confirmed_status(self):
+        action, _token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        executor = ActionExecutor(deploy_fn=lambda db, params: {"id": 1}, undeploy_fn=lambda db, params: {"ok": True})
+        with self.assertRaises(ActionExecutorError):
+            executor.execute(self.db, action.id)
+
+    def test_execute_deploy_once_and_record_deployment_id(self):
+        calls = []
+
+        def deploy_fn(db, params):
+            calls.append(params)
+            return {"id": 77, "status": "pending"}
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="k1")
+        executor = ActionExecutor(deploy_fn=deploy_fn, undeploy_fn=lambda db, params: {})
+        result = executor.execute(self.db, action.id)
+        again = executor.execute(self.db, action.id)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result.status, "succeeded")
+        self.assertEqual(result.deployment_id, 77)
+        self.assertEqual(again.id, result.id)
+
+    def test_execute_undeploy_keeps_risk_warning(self):
+        deploy = Deployment(
+            service_name="svc",
+            server_id=self.server.id,
+            model_id=self.model.id,
+            image="vllm",
+            port=34001,
+            gpus="0",
+            status="running",
+        )
+        self.db.add(deploy)
+        self.db.commit()
+        self.db.refresh(deploy)
+
+        def undeploy_fn(db, params):
+            return {"status": "deleted", "warnings": [UNDEPLOY_RISK_WARNING], "remote_deleted": False}
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="undeploy",
+            params={"deployment_id": deploy.id, "service_name": "svc", "server_id": self.server.id},
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="u1")
+        executor = ActionExecutor(deploy_fn=lambda db, params: {}, undeploy_fn=undeploy_fn)
+        result = executor.execute(self.db, action.id)
+        payload = json.loads(result.result_json)
+        self.assertEqual(result.status, "succeeded")
+        self.assertIn(UNDEPLOY_RISK_WARNING, payload["warnings"])
+        self.assertIn("删除请求已执行", payload["message"])
+
+    def test_execute_create_server_after_confirm(self):
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="create_server",
+            params={"name": "gpu-b", "ip": "10.0.0.9", "ssh_user": "root", "ssh_port": 22, "gpu_count": 2},
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="s1")
+        executor = ActionExecutor()
+        result = executor.execute(self.db, action.id)
+        self.assertEqual(result.status, "succeeded")
+        payload = json.loads(result.result_json)
+        self.assertEqual(payload["status"], "created")
+
+    def test_execute_create_model_registers_discovered_locations(self):
+        # 用户确认后执行 create_model 时，发现阶段的位置必须落库为 ModelLocation，
+        # 且首个路径回填到 Model.path，否则"模型路径"会一直是空
+        from database.models import ModelLocation
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="create_model",
+            params={
+                "name": "Qwen3.6-35B-A3B",
+                "gpu_required": 2,
+                "weight_bytes": 71_926_856_475,
+                "discovered_locations": [
+                    {
+                        "server_id": self.server.id,
+                        "path": "/data/models/Qwen3.6-35B-A3B",
+                        "size_bytes": 71_926_856_475,
+                    }
+                ],
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="m1")
+        executor = ActionExecutor()
+        result = executor.execute(self.db, action.id)
+        self.assertEqual(result.status, "succeeded")
+        payload = json.loads(result.result_json)
+        self.assertEqual(payload["status"], "created")
+        self.assertEqual(payload["locations_registered"], 1)
+
+        model = self.db.query(Model).filter(Model.name == "Qwen3.6-35B-A3B").one()
+        self.assertEqual(model.path, "/data/models/Qwen3.6-35B-A3B")
+        self.assertEqual(model.weight_bytes, 71_926_856_475)
+        loc = self.db.query(ModelLocation).filter(ModelLocation.model_id == model.id).one()
+        self.assertEqual(loc.server_id, self.server.id)
+        self.assertEqual(loc.path, "/data/models/Qwen3.6-35B-A3B")
+        self.assertEqual(loc.size_bytes, 71_926_856_475)
+        self.assertEqual(loc.source, "discovered")
+        self.assertEqual(loc.verified, 1)
+
+    def test_execute_create_model_keeps_user_path_when_present(self):
+        # 用户/智能体显式给了 path 时不被 discovered_locations 覆盖
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="create_model",
+            params={
+                "name": "With-Path",
+                "path": "/custom/path",
+                "discovered_locations": [
+                    {"server_id": self.server.id, "path": "/data/models/With-Path"}
+                ],
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="m2")
+        executor = ActionExecutor()
+        executor.execute(self.db, action.id)
+        model = self.db.query(Model).filter(Model.name == "With-Path").one()
+        self.assertEqual(model.path, "/custom/path")
+        from database.models import ModelLocation
+
+        self.assertEqual(
+            self.db.query(ModelLocation).filter(ModelLocation.model_id == model.id).count(),
+            1,
+        )
+
+    def test_hash_mismatch_is_rejected(self):
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="k2")
+        action.params_json = '{"service_name":"tampered"}'
+        self.db.commit()
+        executor = ActionExecutor(deploy_fn=lambda db, params: {"id": 1}, undeploy_fn=lambda db, params: {})
+        with self.assertRaises(ActionExecutorError):
+            executor.execute(self.db, action.id)
+
+
+if __name__ == "__main__":
+    unittest.main()
