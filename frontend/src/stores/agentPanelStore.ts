@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import type { AgentConversation, AgentEvent, AgentMessage, AgentPageContext } from '../types';
 
 export const AGENT_PANEL_WIDTH_STORAGE_KEY = 'liuguang-agent-panel-width';
+export const AGENT_PANEL_OPEN_STORAGE_KEY = 'liuguang-agent-panel-open';
 export const AGENT_PANEL_DEFAULT_WIDTH = 520;
 export const AGENT_PANEL_MIN_WIDTH = 360;
 export const AGENT_PANEL_MAX_WIDTH_RATIO = 0.6;
@@ -17,6 +18,16 @@ function loadPanelWidth(): number {
   const parsed = raw ? Number(raw) : NaN;
   if (!Number.isFinite(parsed)) return AGENT_PANEL_DEFAULT_WIDTH;
   return clampAgentPanelWidth(parsed);
+}
+
+// 智能体是主功能：首次访问（无本地偏好）默认打开；
+// 用户主动收起/打开后记住选择，下次访问沿用
+function loadPanelOpen(): boolean {
+  if (typeof window === 'undefined') return true;
+  const raw = window.localStorage.getItem(AGENT_PANEL_OPEN_STORAGE_KEY);
+  if (raw === '0') return false;
+  if (raw === '1') return true;
+  return true; // 默认打开
 }
 
 type AgentPanelState = {
@@ -52,7 +63,7 @@ type AgentPanelState = {
 };
 
 export const useAgentPanelStore = create<AgentPanelState>((set) => ({
-  open: false,
+  open: loadPanelOpen(),
   viewportWidth: typeof window === 'undefined' ? 1440 : window.innerWidth,
   panelWidth: loadPanelWidth(),
   panelResizing: false,
@@ -66,8 +77,21 @@ export const useAgentPanelStore = create<AgentPanelState>((set) => ({
   pageContext: { route: '/' },
   formDraft: null,
   error: null,
-  setOpen: (open) => set({ open }),
-  toggle: () => set((state) => ({ open: !state.open })),
+  setOpen: (open) => {
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem(AGENT_PANEL_OPEN_STORAGE_KEY, open ? '1' : '0');
+    }
+    set({ open });
+  },
+  toggle: () => {
+    set((state) => {
+      const next = !state.open;
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(AGENT_PANEL_OPEN_STORAGE_KEY, next ? '1' : '0');
+      }
+      return { open: next };
+    });
+  },
   setViewportWidth: (viewportWidth) =>
     set((state) => ({
       viewportWidth,

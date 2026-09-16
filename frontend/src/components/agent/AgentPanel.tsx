@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Bot, ChevronRight, Plus, X } from 'lucide-react';
+import { Bot, Plus, X } from 'lucide-react';
 import { Button, Drawer, Select, Spin } from 'antd';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import {
@@ -221,11 +221,22 @@ export function AgentToggleButton() {
     <button
       type="button"
       onClick={toggle}
-      className="relative flex h-10 w-10 items-center justify-center rounded-full text-text-secondary transition-colors hover:bg-primary/[0.04] hover:text-primary"
+      className={`group relative flex h-10 items-center gap-2 rounded-full px-4 text-sm font-semibold transition-all duration-200 ${
+        open
+          ? 'bg-primary/[0.10] text-primary'
+          : 'bg-gradient-to-r from-primary to-primary-light text-white shadow-md hover:shadow-lg hover:scale-[1.02] active:scale-[0.98]'
+      }`}
       aria-label={open ? '收起智能体' : '打开智能体'}
+      title={open ? '收起智能体' : '打开智能体'}
     >
-      <Bot size={18} />
-      {!open && <ChevronRight size={10} className="absolute -right-0.5 -top-0.5" />}
+      <Bot size={18} className={open ? '' : 'animate-pulse'} />
+      <span>智能体</span>
+      {!open && (
+        <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary-light opacity-75" />
+          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-primary" />
+        </span>
+      )}
     </button>
   );
 }

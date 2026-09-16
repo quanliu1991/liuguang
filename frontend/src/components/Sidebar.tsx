@@ -24,7 +24,7 @@ const menuItems = [
   { key: '/code-audit', icon: ShieldCheck, label: '代码审计监控' },
   { key: '/deploy', icon: Rocket, label: '创建部署' },
   { key: '/status', icon: ListChecks, label: '部署列表' },
-  { key: '/plans', icon: BookMarked, label: '部署方案库' },
+  { key: '/plans', icon: BookMarked, label: '部署方案库', badge: 'NEW' },
   { key: '/servers', icon: Server, label: '服务器管理' },
   { key: '/models', icon: Brain, label: '模型管理' },
   { key: '/images', icon: Network, label: '镜像版本' },
@@ -91,7 +91,7 @@ const Sidebar: React.FC<SidebarProps> = ({ }) => {
               >
                 <button
                   onClick={() => navigate(item.key)}
-                  className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200 ${
+                  className={`relative w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200 ${
                     isActive
                       ? 'bg-primary/[0.10] text-primary'
                       : 'text-text-secondary hover:bg-primary/[0.04] hover:text-text-primary'
@@ -103,6 +103,18 @@ const Sidebar: React.FC<SidebarProps> = ({ }) => {
                     className="flex-shrink-0"
                   />
                   <span>{item.label}</span>
+                  {item.badge && (
+                    <span
+                      className="ml-auto flex-shrink-0 rounded-full px-2 py-[2px] text-[10px] font-bold tracking-wider text-white shadow-sm"
+                      style={{
+                        background: 'linear-gradient(135deg, #FF6B6B 0%, #FF4D8D 100%)',
+                        boxShadow: '0 2px 6px rgba(255, 77, 141, 0.4)',
+                        letterSpacing: '0.08em',
+                      }}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
                 </button>
               </motion.li>
             );
