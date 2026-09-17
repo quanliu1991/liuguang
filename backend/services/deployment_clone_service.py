@@ -185,13 +185,58 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
         # NVIDIA CUDA 镜像基础变量（与部署逻辑无关，塞进新部署只会污染）
         "NVIDIA_VISIBLE_DEVICES", "NVIDIA_PRODUCT_NAME",
         "NCCL_VERSION",
+        # 模板会显式渲染的项（PORT/MODEL/TENSOR_PARALLEL_SIZE/MAX_MODEL_LEN/GPU_MEMORY_UTILIZATION），
+        # 排除避免源里过期的值跟模板默认叠加产生冲突
+        "PORT", "MODEL", "TENSOR_PARALLEL_SIZE",
     }
     def _is_cuda_noise(k: str) -> bool:
-        return k.startswith("NV_") or k.startswith("NVLIB") or "CUDA" in k
+        return (
+            k.startswith("NV_")
+            or k.startswith("NVLIB")
+            or "CUDA" in k
+            # vLLM 官方镜像在 ENV 里写死的构建/版本元数据（VLLM_BUILD_COMMIT、VLLM_IMAGE_TAG 等），
+            # 跟部署逻辑无关——保留会让快照 extra_env 充满几十 KB 的 buildkite URL 噪声
+            or k.startswith("VLLM_BUILD_")
+            or k == "VLLM_IMAGE_TAG"
+            or k == "VLLM_USAGE_SOURCE"
+            # uv / pip / Debian 基础镜像变量
+            or k.startswith("UV_")
+            or k == "DEBIAN_FRONTEND"
+            or k.startswith("PIP_")
+            # Kubernetes 服务发现注入的 SERVICE/PORT 变量（HN_*_SERVICE_PORT_* 等几百个）
+            or "_SERVICE_PORT" in k
+            or "_PORT_" in k
+            or k.endswith("_SERVICE_HOST")
+            or "_TCP_ADDR" in k
+            or "_TCP_PORT" in k
+            or "_TCP_PROTO" in k
+            or k.startswith("KUBERNETES_")
+        )
     filtered_env = {
         k: v for k, v in env_dict.items()
         if k not in base_env_skip and not _is_cuda_noise(k)
     }
+
+    # 额外挂载（vLLM 源码 overlay、配置目录等）——排除模型挂载和系统挂载，
+    # 其余原样保留（含 :ro 修饰符），保证克隆/方案部署行为与源一致
+    extra_volumes: list[str] = []
+    seen_model_src = (model_path or "").rstrip("/")
+    for mount in info.get("mounts") or []:
+        src = (mount.get("Source") or "").rstrip("/")
+        dst = (mount.get("Destination") or "").rstrip("/")
+        if not src or not dst:
+            continue
+        if src == seen_model_src:
+            continue
+        if src == "/etc/localtime" or dst == "/etc/localtime":
+            continue
+        if dst == "/opt/runtime_data":  # key 目录，由模板 key_path 单独处理
+            continue
+        if dst.startswith("/workspace/") and dst == f"/workspace/{(src or '/').rstrip('/').split('/')[-1]}":
+            continue  # 模型挂载的容器内标准化形式
+        # 还原 :ro / :rw 等修饰符（mounts 里是分开字段）
+        mode = mount.get("Mode") or ""
+        extra_volumes.append(f"{src}:{dst}:{mode}" if mode else f"{src}:{dst}")
 
     return {
         "image": info.get("image") or source.image or "",
@@ -201,6 +246,7 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
         "model_path": model_path,
         "vllm_flags": vllm_flags,
         "env": filtered_env,
+        "extra_volumes": extra_volumes,
         # 真实 vLLM 启动参数（已剥离 entrypoint），用于渲染 yaml 的 command
         "vllm_command": argv,
         "is_vllm_serve_style": is_vllm_serve_style,
@@ -319,6 +365,10 @@ def _snapshot_spec(snap) -> dict[str, Any]:
         vllm_command = _json.loads(snap.vllm_command or "[]")
     except (json.JSONDecodeError, TypeError):
         vllm_command = []
+    try:
+        extra_volumes = _json.loads(snap.extra_volumes or "[]")
+    except (json.JSONDecodeError, TypeError):
+        extra_volumes = []
     return {
         "image": snap.image,
         "port": snap.port or 0,
@@ -327,6 +377,7 @@ def _snapshot_spec(snap) -> dict[str, Any]:
         "model_path": snap.source_model_path or "",
         "vllm_flags": vllm_flags,
         "env": extra_env,
+        "extra_volumes": extra_volumes,
         "vllm_command": vllm_command,
         "is_vllm_serve_style": bool(snap.is_vllm_serve_style),
         "_snapshot_model_id": snap.model_id,
@@ -431,6 +482,7 @@ def build_clone_payload(
         # 镜像 ENTRYPOINT 为 ["vllm","serve"] 的场景必须用此参数否则 vLLM 报 unrecognized arguments
         "vllm_command": spec.get("vllm_command") or [],
         "is_vllm_serve_style": bool(spec.get("is_vllm_serve_style")),
+        "extra_volumes": spec.get("extra_volumes") or [],
         # 给上层做后续提示，不入 Deployment 表
         "_source_model_path": spec["model_path"],
         "_target_model_missing": _model_missing_on_target(db, model.id, target_server.id),

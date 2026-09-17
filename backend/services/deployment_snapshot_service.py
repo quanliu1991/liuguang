@@ -37,6 +37,7 @@ def serialize_deployment(deploy: Deployment) -> dict[str, Any]:
         "vllm_flags": spec["vllm_flags"],
         "vllm_command": spec.get("vllm_command") or [],
         "is_vllm_serve_style": 1 if spec.get("is_vllm_serve_style") else 0,
+        "extra_volumes": spec.get("extra_volumes") or [],
         "source_deployment_id": deploy.id,
         "source_service_name": deploy.service_name,
         "source_server_id": deploy.server_id,
@@ -86,6 +87,7 @@ def save_snapshot(
         existing.vllm_flags = json.dumps(data["vllm_flags"], ensure_ascii=False)
         existing.vllm_command = json.dumps(data.get("vllm_command") or [], ensure_ascii=False)
         existing.is_vllm_serve_style = int(data.get("is_vllm_serve_style") or 0)
+        existing.extra_volumes = json.dumps(data.get("extra_volumes") or [], ensure_ascii=False)
         existing.source_deployment_id = data["source_deployment_id"]
         existing.source_server_id = data["source_server_id"]
         existing.yaml_content = data["yaml_content"]
@@ -109,6 +111,7 @@ def save_snapshot(
         vllm_flags=json.dumps(data["vllm_flags"], ensure_ascii=False),
         vllm_command=json.dumps(data.get("vllm_command") or [], ensure_ascii=False),
         is_vllm_serve_style=int(data.get("is_vllm_serve_style") or 0),
+        extra_volumes=json.dumps(data.get("extra_volumes") or [], ensure_ascii=False),
         source_deployment_id=data["source_deployment_id"],
         source_service_name=data["source_service_name"],
         source_server_id=data["source_server_id"],
@@ -198,6 +201,7 @@ def snapshot_to_dict(snap: DeploymentSnapshot, db: Optional[Session] = None) -> 
         "vllm_flags": _parse_json_field(snap.vllm_flags),
         "vllm_command": _parse_list_field(snap.vllm_command),
         "is_vllm_serve_style": bool(snap.is_vllm_serve_style),
+        "extra_volumes": _parse_list_field(snap.extra_volumes),
         "source_deployment_id": snap.source_deployment_id,
         "source_service_name": snap.source_service_name or "",
         "source_server_id": snap.source_server_id,

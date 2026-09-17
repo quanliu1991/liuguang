@@ -77,6 +77,57 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(result[0]["service_name"], "qwen-chat")
         self.assertEqual(result[0]["api_key"], "[REDACTED]")
 
+    def test_list_deployments_strips_yaml_content(self):
+        """yaml_content 不应进入智能体上下文（几百 KB 噪声）。"""
+        self.deploy.yaml_content = "name: qwen-chat\nimage: vllm:latest\n" * 100
+        self.db.commit()
+        result = invoke_tool(self.db, "list_deployments", {})
+        self.assertEqual(len(result), 1)
+        self.assertNotIn("yaml_content", result[0])
+        self.assertIn("service_name", result[0])
+        self.assertIn("status", result[0])
+
+    def test_list_deployments_filters_by_server_status_model(self):
+        """server_id / status / model_id 过滤返回子集，不命中时为空列表。"""
+        other_server = Server(name="gpu-b", ip="10.0.0.2", ssh_user="root", status="online", gpu_count=8)
+        self.db.add(other_server)
+        self.db.commit()
+        self.db.refresh(other_server)
+        self.db.add(Deployment(
+            service_name="qwen-chat-b", server_id=other_server.id,
+            model_id=self.model.id, image="vllm:latest", port=34002,
+            gpus="0", status="stopped",
+        ))
+        self.db.commit()
+
+        by_server = invoke_tool(self.db, "list_deployments", {"server_id": other_server.id})
+        self.assertEqual(len(by_server), 1)
+        self.assertEqual(by_server[0]["service_name"], "qwen-chat-b")
+
+        by_status = invoke_tool(self.db, "list_deployments", {"status": "running"})
+        self.assertEqual(len(by_status), 1)
+        self.assertEqual(by_status[0]["service_name"], "qwen-chat")
+
+        by_model = invoke_tool(self.db, "list_deployments", {"model_id": self.model.id})
+        self.assertEqual(len(by_model), 2)
+
+        none_hit = invoke_tool(self.db, "list_deployments", {"status": "unknown"})
+        self.assertEqual(none_hit, [])
+
+    def test_list_deployments_limit_truncates_with_flag(self):
+        """limit 截断时返回 _total/_truncated 提示。"""
+        for i in range(3):
+            self.db.add(Deployment(
+                service_name=f"x-{i}", server_id=self.server.id,
+                model_id=self.model.id, image="vllm:latest",
+                port=34010 + i, gpus="0", status="running",
+            ))
+        self.db.commit()
+        result = invoke_tool(self.db, "list_deployments", {"limit": 2})
+        self.assertEqual(len(result), 2)
+        self.assertEqual(result[0]["_total"], 4)
+        self.assertTrue(result[0]["_truncated"])
+
     def test_prepare_deployment_requires_ids(self):
         with self.assertRaises(ToolError):
             invoke_tool(self.db, "prepare_deployment", {"service_name": "x"})

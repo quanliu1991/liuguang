@@ -130,6 +130,7 @@ class DeploymentSnapshot(Base):
     vllm_flags = Column(Text, nullable=True)                  # JSON: tensor_parallel/max_model_len/...
     vllm_command = Column(Text, nullable=True)                # JSON: 真实 vLLM 启动参数（不含 entrypoint）
     is_vllm_serve_style = Column(Integer, default=0)          # 1 = 镜像 ENTRYPOINT 已是 ["vllm","serve"]
+    extra_volumes = Column(Text, nullable=True)               # JSON: 额外挂载（overlay/配置目录，含 :ro）
     source_deployment_id = Column(Integer, nullable=True)     # 源部署 ID（已删则保留作追溯）
     source_service_name = Column(String(200), nullable=True)
     source_server_id = Column(Integer, nullable=True)
@@ -353,6 +354,7 @@ def init_db():
         snapshot_meta_columns = [
             ("vllm_command", "TEXT"),
             ("is_vllm_serve_style", "INTEGER DEFAULT 0"),
+            ("extra_volumes", "TEXT"),
         ]
         for col_name, col_type in snapshot_meta_columns:
             try:

@@ -6,7 +6,13 @@ network: host
 volumes:
   - "/etc/localtime:/etc/localtime"
   - {{ model_path }}:/workspace/{{ model_name }}
-  - {{ key_path | default('') }}:/opt/runtime_data
+{% if key_path %}  - {{ key_path }}:/opt/runtime_data
+{% endif %}
+{% if extra_volumes %}
+{# 源部署的额外挂载（vLLM 源码 overlay、配置目录等），保持 :ro 等修饰符原样 #}
+{% for v in extra_volumes %}  - "{{ v }}"
+{% endfor %}
+{% endif %}
 environment:
   - MODEL=/workspace/{{ model_name }}
   - PORT={{ port }}
@@ -17,6 +23,12 @@ environment:
   - ENFORCE_EAGER={{ enforce_eager | default('false') }}
 {% if api_key %}
   - VLLM_API_KEY={{ api_key }}
+{% endif %}
+{% if extra_env_list %}
+{# 源部署的额外环境变量（VLLM_BATCH_INVARIANT / VLLM_NO_USAGE_STATS 等），
+   不覆盖上面已显式定义的项（模板项优先级高，避免源里过期 PORT/MODEL 干扰） #}
+{% for e in extra_env_list %}  - {{ e }}
+{% endfor %}
 {% endif %}
 restart: always
 shm_size: 10g

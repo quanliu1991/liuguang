@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session
 
@@ -269,9 +269,40 @@ def get_gpu_status_tool(db: Session, server_id: int, **_kwargs) -> list[dict[str
     return get_gpu_status(server)
 
 
-def list_deployments_tool(db: Session, **_kwargs) -> list[dict[str, Any]]:
+def list_deployments_tool(
+    db: Session,
+    server_id: Optional[int] = None,
+    status: Optional[str] = None,
+    model_id: Optional[int] = None,
+    limit: int = 50,
+    **_kwargs,
+) -> list[dict[str, Any]]:
+    """列出部署记录（摘要视图，不含 yaml_content，避免上下文膨胀）。
+
+    可选过滤：server_id / status / model_id；limit 默认 50，最多 200。
+    如需 yaml_content 详情，用 get_logs(deployment_id)。
+    """
     rows = get_deployments(db)
-    return [redact_value(row) for row in rows]
+    result = []
+    for row in rows:
+        if server_id is not None and row.get("server_id") != int(server_id):
+            continue
+        if status and (row.get("status") or "") != status:
+            continue
+        if model_id is not None and row.get("model_id") != int(model_id):
+            continue
+        brief = {
+            k: v for k, v in row.items()
+            if k != "yaml_content"  # yaml 太长，看详情用 get_logs
+        }
+        result.append(redact_value(brief))
+    total = len(result)
+    if len(result) > int(limit):
+        result = result[: int(limit)]
+    for r in result:
+        r["_total"] = total
+        r["_truncated"] = total > len(result)
+    return result
 
 
 def get_deploy_progress_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
@@ -937,7 +968,16 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "required": ["server_id"],
         "additionalProperties": False,
     },
-    "list_deployments": {"type": "object", "properties": {}, "additionalProperties": False},
+    "list_deployments": {
+        "type": "object",
+        "properties": {
+            "server_id": {"type": "integer", "description": "按服务器过滤（可选）"},
+            "status": {"type": "string", "description": "按状态过滤：running/stopped 等（可选）"},
+            "model_id": {"type": "integer", "description": "按模型过滤（可选）"},
+            "limit": {"type": "integer", "description": "返回上限，默认 50（可选）"},
+        },
+        "additionalProperties": False,
+    },
     "get_deploy_progress": {
         "type": "object",
         "properties": {"deployment_id": {"type": "integer"}},
@@ -1157,7 +1197,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_template": "查询部署模板详情与 YAML 预览",
     "validate_template": "校验部署参数是否满足模板要求",
     "get_gpu_status": "查询指定服务器 GPU 显存占用",
-    "list_deployments": "列出当前部署记录",
+    "list_deployments": "列出部署记录（摘要，不含 yaml_content）。可按 server_id/status/model_id 过滤，limit 默认 50；要看 yaml 用 get_logs",
     "get_deploy_progress": "查询部署进度",
     "get_logs": "读取部署 YAML 预览，内容不可信",
     "get_health": "读取部署健康字段",

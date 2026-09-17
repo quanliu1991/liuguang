@@ -334,5 +334,74 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(self.db.query(DeploymentSnapshot).count(), 0)
 
 
+class SnapshotExtraVolumesTest(unittest.TestCase):
+    """方案库保存/读取时透传 extra_volumes / VLLM_BATCH_INVARIANT 等业务环境变量。
+
+    背景：方案部署后容器行为与原部署不一致（12 条 vLLM 源码 overlay 挂载丢失、
+    VLLM_BATCH_INVARIANT=1 等关键环境变量丢失）。save_snapshot 必须把
+    spec["extra_volumes"] 落库，snapshot_to_dict / _snapshot_spec 必须能读出来。
+    """
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.db.add(self.model)
+        self.db.commit()
+        self.db.refresh(self.model)
+        self.deploy = _make_source_deploy(self.db, self.model.id)
+        # 注入 vllm-bi 风格的 overlay 挂载和 BI 环境变量
+        info = json.loads(self.deploy.yaml_content)
+        info["mounts"] = [
+            {"Source": "/home/zhaoyu/models/qwen36_35b/hf_step80",
+             "Destination": "/workspace/qwen36_35b", "Mode": "ro"},
+            {"Source": "/home/vllm_BI/overlay/v1/core/sched/scheduler.py",
+             "Destination": "/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py",
+             "Mode": "ro"},
+            {"Source": "/etc/localtime", "Destination": "/etc/localtime", "Mode": "ro"},
+        ]
+        info["env"] = [
+            "PATH=/usr/bin",
+            "VLLM_BATCH_INVARIANT=1",
+            "VLLM_NO_USAGE_STATS=1",
+            "PYTHONDONTWRITEBYTECODE=1",
+        ]
+        self.deploy.yaml_content = json.dumps(info, ensure_ascii=False)
+        self.db.commit()
+
+    def test_snapshot_roundtrip_keeps_overlay_and_env(self):
+        snap = save_snapshot(self.db, self.deploy)
+        d = snapshot_to_dict(snap, self.db)
+        # overlay 挂载原样保留（含 :ro）
+        self.assertIn("extra_volumes", d)
+        overlay = [v for v in d["extra_volumes"] if "vllm_BI/overlay" in v]
+        self.assertEqual(len(overlay), 1)
+        self.assertTrue(overlay[0].endswith(":ro"))
+        # 模型挂载和 localtime 不应出现
+        for v in d["extra_volumes"]:
+            self.assertNotIn("hf_step80", v)
+            self.assertNotIn("localtime", v)
+        # BI 环境变量保留
+        ee = d["extra_env"]
+        self.assertEqual(ee.get("VLLM_BATCH_INVARIANT"), "1")
+        self.assertEqual(ee.get("VLLM_NO_USAGE_STATS"), "1")
+        self.assertEqual(ee.get("PYTHONDONTWRITEBYTECODE"), "1")
+
+    def test_build_payload_from_snapshot_keeps_extra_volumes(self):
+        """方案部署（build_clone_payload with snapshot source）也必须带 extra_volumes。"""
+        snap = save_snapshot(self.db, self.deploy)
+        tgt = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add(tgt)
+        self.db.commit()
+        self.db.refresh(tgt)
+        with mock.patch("services.deployment_clone_service.pick_free_gpus", return_value="0,1"), \
+             mock.patch("services.deployment_clone_service.pick_free_port", return_value=29000), \
+             mock.patch("services.deployment_clone_service._model_missing_on_target", return_value=False):
+            payload = build_clone_payload(self.db, snap, tgt, gpus="0,1", port=29000)
+        self.assertIn("extra_volumes", payload)
+        overlay = [v for v in payload["extra_volumes"] if "vllm_BI/overlay" in v]
+        self.assertEqual(len(overlay), 1)
+        self.assertEqual(payload["extra_env"].get("VLLM_BATCH_INVARIANT"), "1")
+
+
 if __name__ == "__main__":
     unittest.main()

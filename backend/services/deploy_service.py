@@ -273,8 +273,12 @@ def _run_deployment_impl(
                         # 普通新建部署走模板默认（旧版 python3 -m 写法 / vllm serve 写法）
                         "vllm_command": [],
                         "is_vllm_serve_style": False,
+                        # 额外挂载 / 额外环境变量（来自源部署 yaml_content 解析；
+                        # 普通新建部署为空，模板 {% if %} 跳过）
+                        "extra_volumes": [],
+                        "extra_env_list": [],
                     }
-                    # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 时优先使用
+                    # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 等时优先使用
                     # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot 组装的 payload）
                     if extra_env and isinstance(extra_env, dict):
                         vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
@@ -282,6 +286,24 @@ def _run_deployment_impl(
                         # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
                         # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
                         src_model_path = extra_env.pop("source_model_path", None) or ""
+                        extra_vol = extra_env.pop("extra_volumes", None) or []
+                        if isinstance(extra_vol, list):
+                            params["extra_volumes"] = [str(v) for v in extra_vol if v]
+                        # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
+                        # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
+                        template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
+                                                  "GPU_MEMORY_UTILIZATION", "MAX_MODEL_LEN",
+                                                  "DTYPE", "ENFORCE_EAGER", "VLLM_API_KEY",
+                                                  # 内部透传字段（非真实容器 env）
+                                                  "vllm_command", "is_vllm_serve_style",
+                                                  "source_model_path", "extra_volumes",
+                                                  "VLLM_COMMAND"}
+                        kv_lines = [
+                            f"{k}={v}" for k, v in extra_env.items()
+                            if k not in template_rendered_keys and v is not None
+                        ]
+                        if kv_lines:
+                            params["extra_env_list"] = kv_lines
                         if isinstance(vc, list) and vc:
                             # 把源容器内的绝对路径重写为新容器内的等价路径。
                             # 涉及：vllm serve 第一个位置参数（模型路径）、--model 值、

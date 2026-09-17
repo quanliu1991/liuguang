@@ -272,5 +272,85 @@ class PickFreePortTest(unittest.TestCase):
         self.assertEqual(pick_free_port(server, prefer=8000), 8001)
 
 
+class ExtraVolumesAndEnvTest(unittest.TestCase):
+    """parse_clone_spec 透传源部署额外挂载/额外环境变量的回归测试。
+
+    背景：vllm-bi 这类带 vLLM 源码 overlay（十几个 :ro 单文件挂载）和
+    VLLM_BATCH_INVARIANT 等关键环境变量的部署，克隆/方案部署时这些项丢失
+    导致新容器行为与源不一致。spec 必须把非模型/非系统挂载原样保留，
+    并把非常规 env（排除模板自渲染的 PORT/MODEL/TP 等）一起透传。
+    """
+
+    def _run(self, info: dict) -> dict:
+        src = SimpleNamespace(
+            yaml_content=json.dumps(info), image=info.get("image") or "",
+            port=info.get("_port"), template_name="vllm-chat", service_type="chat",
+        )
+        return parse_clone_spec(src)
+
+    def test_extracts_overlay_mounts_and_biz_env(self):
+        """vllm-bi 场景：12 条 vLLM 源码 overlay :ro 挂载 + BI 专用环境变量。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.28.0",
+            "entrypoint": ["vllm", "serve"],
+            "argv": ["vllm", "serve", "/opt/models/qwen", "--port", "18000"],
+            "env": [
+                "PATH=/usr/bin",
+                "VLLM_BATCH_INVARIANT=1",
+                "VLLM_NO_USAGE_STATS=1",
+                "PYTHONDONTWRITEBYTECODE=1",
+                # 模板自渲染项：不应透传（否则可能跟模板默认值冲突）
+                "MODEL=/opt/models/qwen",
+                "PORT=18000",
+                "TENSOR_PARALLEL_SIZE=2",
+            ],
+            "mounts": [
+                # 模型挂载：应被剔除（模板用 model_path 单独渲染）
+                {"Source": "/opt/models/qwen", "Destination": "/opt/models/qwen", "Mode": "ro"},
+                # vLLM 源码 overlay：必须原样保留（含 :ro）
+                {"Source": "/home/vllm_BI/overlay/v1/core/sched/scheduler.py",
+                 "Destination": "/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py",
+                 "Mode": "ro"},
+                {"Source": "/home/vllm_BI/overlay/model_executor/layers/linear.py",
+                 "Destination": "/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/linear.py",
+                 "Mode": "ro"},
+                # 系统挂载：剔除
+                {"Source": "/etc/localtime", "Destination": "/etc/localtime", "Mode": "ro"},
+                # key 目录：模板 key_path 单独处理，剔除
+                {"Source": "/tmp/", "Destination": "/opt/runtime_data", "Mode": ""},
+            ],
+            "gpu_ids": [0, 1], "_port": 18000,
+        }
+        spec = self._run(info)
+
+        # 额外挂载：只剩 2 条 overlay，含 :ro
+        self.assertEqual(len(spec["extra_volumes"]), 2)
+        for v in spec["extra_volumes"]:
+            self.assertTrue(v.startswith("/home/vllm_BI/overlay/"))
+            self.assertTrue(v.endswith(":ro"))
+
+        # 关键 BI 环境变量被透传
+        self.assertEqual(spec["env"].get("VLLM_BATCH_INVARIANT"), "1")
+        self.assertEqual(spec["env"].get("VLLM_NO_USAGE_STATS"), "1")
+        self.assertEqual(spec["env"].get("PYTHONDONTWRITEBYTECODE"), "1")
+        # 模板自渲染项不透传（避免源里过期值跟模板默认叠加）
+        self.assertNotIn("MODEL", spec["env"])
+        self.assertNotIn("PORT", spec["env"])
+        self.assertNotIn("TENSOR_PARALLEL_SIZE", spec["env"])
+        # CUDA 噪声剔除
+        self.assertNotIn("PATH", spec["env"])
+
+    def test_no_extra_mounts_returns_empty(self):
+        """纯模型部署（普通新建场景）：无额外挂载应返回空列表。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.28.0",
+            "argv": ["vllm", "serve", "/m/qwen", "--port", "8000"],
+            "env": [], "mounts": [], "gpu_ids": [0], "_port": 8000,
+        }
+        spec = self._run(info)
+        self.assertEqual(spec["extra_volumes"], [])
+        self.assertEqual(spec["env"], {})
+
+
 if __name__ == "__main__":
     unittest.main()
