@@ -23,6 +23,7 @@ from unittest import mock
 
 from services.container_scan_service import (
     _extract_from_startup,
+    _is_non_service_container,
     _map_to_host_path,
 )
 
@@ -136,6 +137,85 @@ class ExtractScriptStyleTest(unittest.TestCase):
         info = _extract_from_startup(ssh, container_info)
         self.assertEqual(info["port"], 34001)
         self.assertEqual(info["model_path"], "/workspace/HengNao-3_0-32b-chat")
+
+
+class NonServiceContainerFilterTest(unittest.TestCase):
+    """非服务容器（测试/基准脚本）的过滤回归测试。
+
+    背景：63-L20-6卡 出现部署 'upbeat_lamport'，但服务器上根本没有这个服务。
+    实际是同事跑 vLLM BI 一致性测试的容器（Docker 自动命名 adjective_surname 格式），
+    CMD=['/tests/test_qwen35_bi_pc_real_traffic.py', '--model', ...]，占用 GPU 0/1
+    但没有对外端口。旧扫描器只看"有 GPU 进程"就登记为部署，导致列表里出现假部署。
+    """
+
+    def test_bi_test_script_filtered(self):
+        # 还原真实 upbeat_lamport 容器
+        ci = {
+            "entrypoint": ["python3"],
+            "command": [
+                "/tests/test_qwen35_bi_pc_real_traffic.py",
+                "--model", "/opt/models/Qwen3.5-35B-A3B",
+                "--tp", "2", "--suites", "S5",
+            ],
+            "published_ports": {},
+            "port": None,
+        }
+        self.assertTrue(_is_non_service_container(ci))
+
+    def test_bench_script_filtered(self):
+        ci = {
+            "entrypoint": ["python"],
+            "command": ["/tests/benchmark_serving.py", "--model", "/m"],
+            "published_ports": {},
+            "port": None,
+        }
+        self.assertTrue(_is_non_service_container(ci))
+
+    def test_vllm_serve_kept(self):
+        # vllm serve 容器：entrypoint 含 vllm，不能误过滤
+        ci = {
+            "entrypoint": ["vllm", "serve"],
+            "command": ["/opt/models/Qwen3.6", "--port", "18080"],
+            "published_ports": {"8000/tcp": [{"HostPort": "18080"}]},
+            "port": 18080,
+        }
+        self.assertFalse(_is_non_service_container(ci))
+
+    def test_legacy_python_m_vllm_kept(self):
+        # 旧版镜像 python3 -m vllm.entrypoints.openai.api_server：是服务
+        ci = {
+            "entrypoint": ["nvidia_entrypoint.sh"],
+            "command": [
+                "python3", "-m", "vllm.entrypoints.openai.api_server",
+                "--model", "/x", "--port", "8000",
+            ],
+            "published_ports": {},
+            "port": 8000,
+        }
+        self.assertFalse(_is_non_service_container(ci))
+
+    def test_bash_script_kept(self):
+        # hb-serve 容器：bash 启动脚本（.sh 不是 .py，不进过滤分支）
+        ci = {
+            "entrypoint": [],
+            "command": ["bash", "/workspace/hb-serve/run.sh"],
+            "published_ports": {},
+            "port": 34001,
+        }
+        self.assertFalse(_is_non_service_container(ci))
+
+    def test_test_script_with_port_kept(self):
+        # 测试脚本但同时暴露端口：可能是 self-hosted 测试 API，不能盲删
+        ci = {
+            "entrypoint": ["python3"],
+            "command": ["/tests/test_with_api.py", "--port", "8000"],
+            "published_ports": {"8000/tcp": [{"HostPort": "8000"}]},
+            "port": 8000,
+        }
+        self.assertFalse(_is_non_service_container(ci))
+
+    def test_empty_command_kept(self):
+        self.assertFalse(_is_non_service_container({"entrypoint": [], "command": []}))
 
 
 class ResolveModelDirTest(unittest.TestCase):

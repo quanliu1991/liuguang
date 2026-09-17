@@ -137,6 +137,19 @@ def scan_server_containers(db: Session, server) -> dict:
                         env_lines.append(sl)
                     container_info["env"] = env_lines
 
+                # 过滤非服务容器（vLLM BI 测试 / 基准脚本 / 训练任务等）。
+                # 这些容器有 GPU 进程但不是模型服务：CMD 是 .py 脚本且非推理入口
+                # （典型特征：/tests/test_*.py、bench_*.py、eval_*.py 等），
+                # 也没有对外端口（published_ports 空 / PORT env 缺失）。
+                # 误登记会让部署列表出现 upbeat_lamport 这类 Docker 随机命名的"假部署"。
+                if _is_non_service_container(container_info):
+                    logger.info(
+                        f"跳过非服务容器 {container_name}: "
+                        f"启动命令为测试/基准脚本 (cmd={container_info.get('command') or []})"
+                    )
+                    result["skipped"] += 1
+                    continue
+
                 # Step 4: Check if deployment record already exists (by server_id + service_name)
                 existing = db.query(Deployment).filter(
                     Deployment.service_name == container_name,
@@ -230,6 +243,65 @@ def _map_to_host_path(container_path: str, mounts: list) -> str:
         if container_path == dest or container_path.startswith(dest + "/"):
             return src + container_path[len(dest):]
     return container_path
+
+
+# 测试 / 基准 / 评测脚本常见命名前缀（CMD 是这些前缀的 .py 文件 → 不是模型服务）
+_NON_SERVICE_SCRIPT_PREFIXES = (
+    "test_",
+    "tests/",
+    "bench",
+    "eval_",
+    "evals/",
+    "run_benchmark",
+    "profile_",
+    "tune_",
+)
+
+
+def _is_non_service_container(container_info: dict) -> bool:
+    """判断容器是否是非服务型（测试 / 基准脚本等），不应登记为部署。
+
+    判定（满足所有条件）：
+    1. 启动命令是 .py 脚本（entrypoint 或 CMD 第一项以 .py 结尾）
+    2. 脚本名命中测试/基准/评测前缀（test_/bench/eval_/profile_/tune_ 等）
+    3. 没有对外端口（published_ports 为空且 PORT env 缺失）
+
+    同时排除已知推理入口：vllm / api_server / openai / serve / sagemaker 等。
+    """
+    entrypoint = [str(t) for t in (container_info.get("entrypoint") or [])]
+    command = [str(t) for t in (container_info.get("command") or [])]
+    args = entrypoint + command
+    if not args:
+        return False
+
+    # 找出第一个可执行 token（跳过 python/python3/-m 等解释器）
+    script_tok = ""
+    for tok in args:
+        base = tok.rsplit("/", 1)[-1]
+        if base in ("python", "python3", "python3.10", "python3.11", "python3.12",
+                    "-m", "bash", "sh", "env"):
+            continue
+        script_tok = base
+        break
+    if not script_tok or not script_tok.endswith(".py"):
+        return False
+
+    # 已知推理入口（vllm / OpenAI / sagemaker 等）— 即使是 .py 也是服务
+    script_lower = script_tok.lower()
+    if any(k in script_lower for k in ("vllm", "api_server", "openai", "sagemaker", "serve")):
+        return False
+
+    # 命中测试/基准/评测前缀
+    if not any(script_lower.startswith(p) for p in _NON_SERVICE_SCRIPT_PREFIXES):
+        return False
+
+    # 没有对外端口才是"纯跑任务"容器；如果有端口说明可能同时起了 API
+    published = container_info.get("published_ports") or {}
+    port = container_info.get("port")
+    if published or port:
+        return False
+
+    return True
 
 
 def _extract_from_startup(ssh, container_info):
