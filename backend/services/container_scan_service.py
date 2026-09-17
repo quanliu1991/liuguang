@@ -437,7 +437,14 @@ def _extract_from_startup(ssh, container_info):
 
 
 def _sync_deployment_status(db: Session, deployment: Deployment, container_info: dict, server):
-    """同步部署状态到实际容器状态"""
+    """同步部署状态到实际容器状态。
+
+    服务器上容器若被外部重建/换参数（docker rm + run 新版本、改端口、换镜像），
+    这里把 Deployment 表的关键列对齐到最新 inspect 结果：
+    - status / gpus / detected_model_name / model_id（原有）
+    - image / port（之前从不更新，部署列表显示的还是老值）
+    - yaml_content 整段覆盖（含 argv/env/mounts，给方案库 / get_logs 用）
+    """
     container_status = container_info.get("status", "unknown")
     if container_status == "running":
         if deployment.status != "running":
@@ -445,6 +452,16 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     elif container_status in ("exited", "dead"):
         if deployment.status == "running":
             deployment.status = "failed"
+
+    # 同步镜像：容器换 tag / 换仓库时表里也是新值
+    new_image = (container_info.get("image") or "").strip()
+    if new_image and deployment.image != new_image:
+        deployment.image = new_image
+
+    # 同步端口：优先 docker inspect 推断的对外端口，其次 argv/env 的 --port / PORT
+    new_port = _extract_effective_port(container_info)
+    if new_port and deployment.port != new_port:
+        deployment.port = new_port
 
     # Update GPU IDs from actual nvidia-smi data
     gpu_ids = container_info.get("gpu_ids", [])
@@ -477,16 +494,18 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
             if deployment.model_id != registered_model.id:
                 deployment.model_id = registered_model.id
 
+    # 运行时元数据（served-model / api_key / 协议 / 端口映射）从容器真实状态刷新。
+    # 注意：之前调用的 apply_runtime_from_container_info 不存在（ImportError 被
+    # except 静默吞掉，导致这些字段从未同步）。现在用真实存在的
+    # fetch_runtime_inference_meta——但它每次会新开 SSH，扫描周期内全量跑太贵，
+    # 这里只对状态/端口/镜像实际变化的部署触发（必须放在 yaml_content 覆盖
+    # 之前，否则旧 fingerprint 已被新值覆盖、判断永远 false）。
+    _maybe_refresh_runtime_meta(db, deployment, server, container_info)
+
     deployment.yaml_content = json.dumps(container_info, indent=2, ensure_ascii=False)
 
     # 已存在部署的镜像若未登记，也补一份（覆盖部署后换镜像的场景）
     _register_image_version(db, container_info.get("image", ""))
-
-    try:
-        from services.deployment_runtime_service import apply_runtime_from_container_info
-        apply_runtime_from_container_info(db, deployment, server, container_info)
-    except Exception as e:
-        logger.debug(f"运行时解析跳过 {deployment.service_name}: {e}")
 
     db.commit()
 
@@ -616,6 +635,82 @@ def _auto_register_model(db: Session, server_id: int, model_path: str) -> int | 
         return None
 
 
+def _extract_effective_port(container_info: dict) -> int | None:
+    """从容器 inspect 推断对外端口（host 网络模式直接用监听端口）。
+
+    优先级：
+    1. inspect 推断的 effective_host_port（已考虑 bridge 端口映射）
+    2. argv 中的 --port / --port=NNNN
+    3. env 中的 PORT
+    4. internal_listen_port（host 网络下等于对外端口）
+    """
+    try:
+        ehp = container_info.get("effective_host_port")
+        if ehp is not None:
+            return int(ehp)
+
+        argv = container_info.get("argv") or []
+        for i, tok in enumerate(argv):
+            if not isinstance(tok, str):
+                continue
+            if tok == "--port" and i + 1 < len(argv) and str(argv[i + 1]).isdigit():
+                return int(argv[i + 1])
+            if tok.startswith("--port=") and tok[7:].isdigit():
+                return int(tok[7:])
+
+        env_list = container_info.get("env") or []
+        for e in env_list:
+            if isinstance(e, str) and e.startswith("PORT="):
+                v = e[5:].strip()
+                if v.isdigit():
+                    return int(v)
+
+        ilp = container_info.get("internal_listen_port")
+        if ilp is not None:
+            return int(ilp)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _maybe_refresh_runtime_meta(db: Session, deployment: Deployment, server, container_info: dict) -> None:
+    """容器外部变更（换镜像/换端口/状态翻转）时刷新运行时元数据。
+
+    fetch_runtime_inference_meta 会新开 SSH + docker exec /proc/<pid>/cmdline，
+    单次 ~1s。每个扫描周期对所有部署都跑太贵，所以只在
+    status / image / port 任一字段实际变化时才触发。
+    """
+    # 调用方已对齐过 status/image/port；这里通过对比 yaml_content 的旧值来
+    # 判断"是否发生了外部变更"——直接检测 SQLAlchemy 字段历史不可靠，
+    # 简化做法：用 inspect info 的关键 fingerprint 与 deployment 当前快照对比
+    fingerprint = f"{container_info.get('image','')}|{_extract_effective_port(container_info) or 0}|{container_info.get('status','')}"
+    import json as _json
+    try:
+        old_info = _json.loads(deployment.yaml_content or "{}")
+    except Exception:
+        old_info = {}
+    old_fingerprint = f"{old_info.get('image','')}|{_extract_effective_port(old_info) or 0}|{old_info.get('status','')}"
+    if fingerprint == old_fingerprint:
+        return  # 容器没变，跳过昂贵的运行时刷新
+
+    try:
+        from services.deployment_runtime_service import fetch_runtime_inference_meta
+        meta = fetch_runtime_inference_meta(server, deployment.service_name, deployment.port)
+        if not meta:
+            return
+        if meta.get("protocol"):
+            deployment.protocol = meta["protocol"]
+        if meta.get("model"):
+            deployment.detected_model_name = meta["model"]
+        # api_key 已 redact 时不覆盖；只有拿到新值才更新
+        if meta.get("api_key"):
+            deployment.api_key = meta["api_key"]
+        if meta.get("effective_host_port"):
+            deployment.port = int(meta["effective_host_port"])
+    except Exception as e:
+        logger.debug(f"运行时元数据刷新跳过 {deployment.service_name}: {e}")
+
+
 def _register_image_version(db: Session, image_ref: str) -> None:
     """扫描时自动登记新镜像到 image_versions（幂等，已存在或解析失败则跳过）。
 
@@ -719,9 +814,21 @@ def _create_deployment_from_container(
                 f"登记 ModelLocation 失败 model={model_id} server={server.id} path={model_path}: {exc}"
             )
 
+    # 新建部署的运行时元数据：用真实存在的 fetch_runtime_inference_meta。
+    # （之前调用的 apply_runtime_from_container_info 不存在，ImportError 被
+    #   except 静默吞掉，导致新建部署的 protocol/api_key/probe 字段从未填过）
     try:
-        from services.deployment_runtime_service import apply_runtime_from_container_info
-        apply_runtime_from_container_info(db, deploy, server, container_info)
+        from services.deployment_runtime_service import fetch_runtime_inference_meta
+        meta = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port)
+        if meta:
+            if meta.get("protocol"):
+                deploy.protocol = meta["protocol"]
+            if meta.get("model"):
+                deploy.detected_model_name = meta["model"]
+            if meta.get("api_key"):
+                deploy.api_key = meta["api_key"]
+            if meta.get("effective_host_port"):
+                deploy.port = int(meta["effective_host_port"])
         db.commit()
         db.refresh(deploy)
     except Exception as e:

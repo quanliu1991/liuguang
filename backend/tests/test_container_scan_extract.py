@@ -22,6 +22,7 @@ import unittest
 from unittest import mock
 
 from services.container_scan_service import (
+    _extract_effective_port,
     _extract_from_startup,
     _is_non_service_container,
     _map_to_host_path,
@@ -231,6 +232,98 @@ class ResolveModelDirTest(unittest.TestCase):
     def test_method_exists_on_real_class(self):
         from services.ssh_service import SSHService
         self.assertTrue(callable(getattr(SSHService, "_resolve_model_dir", None)))
+
+
+class ExtractEffectivePortTest(unittest.TestCase):
+    """_extract_effective_port：从容器 inspect 推断对外端口。
+
+    背景：服务器上的服务被外部重建换端口后，Deployment.port
+    在 _sync_deployment_status 中需要更新到新值。
+    """
+
+    def test_prefers_effective_host_port(self):
+        info = {"effective_host_port": 18081,
+                "argv": ["vllm", "serve", "/m/q", "--port", "8000"]}
+        self.assertEqual(_extract_effective_port(info), 18081)
+
+    def test_argv_flag(self):
+        info = {"argv": ["vllm", "serve", "/m/q", "--port", "18400"]}
+        self.assertEqual(_extract_effective_port(info), 18400)
+
+    def test_argv_equals_form(self):
+        info = {"argv": ["vllm", "serve", "/m/q", "--port=18401"]}
+        self.assertEqual(_extract_effective_port(info), 18401)
+
+    def test_env_port(self):
+        info = {"argv": [], "env": ["PORT=18402"]}
+        self.assertEqual(_extract_effective_port(info), 18402)
+
+    def test_internal_listen_fallback(self):
+        info = {"internal_listen_port": 8080}
+        self.assertEqual(_extract_effective_port(info), 8080)
+
+    def test_returns_none_when_no_port_info(self):
+        self.assertIsNone(_extract_effective_port({}))
+        self.assertIsNone(_extract_effective_port({"argv": ["vllm"], "env": []}))
+
+
+class SyncDeploymentStatusFieldSyncTest(unittest.TestCase):
+    """服务器上服务外部变更后，Deployment 表 image/port 同步对齐。
+
+    背景：容器被 docker rm + run 重建换 tag/端口后，_sync_deployment_status
+    旧版只更新 status/gpus/yaml_content，表里 image/port 一直是老值，
+    部署列表显示与实际不符。
+    """
+
+    def _make(self):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from database.models import Base, Deployment, Model, Server
+        engine = create_engine("sqlite://", connect_args={"check_same_thread": False},
+                               poolclass=StaticPool)
+        Base.metadata.create_all(engine)
+        db = sessionmaker(bind=engine)()
+        srv = Server(name="s", ip="1.1.1.1", ssh_user="root")
+        model = Model(name="qwen", path="/m/qwen")
+        db.add_all([srv, model]); db.commit(); db.refresh(srv); db.refresh(model)
+        deploy = Deployment(
+            service_name="old-svc", server_id=srv.id, model_id=model.id,
+            image="old:v1", port=18000, gpus="0,1", status="running",
+            yaml_content="{}", from_source="scanned",
+        )
+        db.add(deploy); db.commit(); db.refresh(deploy)
+        return db, deploy, srv
+
+    def test_updates_image_and_port_when_changed(self):
+        from services.container_scan_service import _sync_deployment_status
+        db, deploy, srv = self._make()
+        new_info = {
+            "name": "old-svc", "image": "new:v2", "status": "running",
+            "gpu_ids": [2, 3],
+            "argv": ["vllm", "serve", "/m/q", "--port", "18500"],
+            "env": [], "mounts": [],
+        }
+        with mock.patch("services.container_scan_service._register_image_version"), \
+             mock.patch("services.container_scan_service._maybe_refresh_runtime_meta"):
+            _sync_deployment_status(db, deploy, new_info, srv)
+        db.refresh(deploy)
+        self.assertEqual(deploy.image, "new:v2")         # 镜像同步
+        self.assertEqual(deploy.port, 18500)             # 端口同步
+        self.assertEqual(deploy.gpus, "2,3")             # GPU 同步（原有）
+        self.assertEqual(deploy.status, "running")
+
+    def test_keeps_image_when_unchanged(self):
+        from services.container_scan_service import _sync_deployment_status
+        db, deploy, srv = self._make()
+        new_info = {"name": "old-svc", "image": "old:v1", "status": "running",
+                    "gpu_ids": [0, 1], "argv": [], "env": []}
+        with mock.patch("services.container_scan_service._register_image_version"), \
+             mock.patch("services.container_scan_service._maybe_refresh_runtime_meta"):
+            _sync_deployment_status(db, deploy, new_info, srv)
+        db.refresh(deploy)
+        self.assertEqual(deploy.image, "old:v1")
+        self.assertEqual(deploy.port, 18000)  # 无端口信息不动
 
 
 if __name__ == "__main__":
