@@ -277,12 +277,19 @@ def list_deployments_tool(
     limit: int = 50,
     **_kwargs,
 ) -> list[dict[str, Any]]:
-    """列出部署记录（摘要视图，不含 yaml_content，避免上下文膨胀）。
+    """列出部署记录（极简摘要，节约智能体上下文）。
 
     可选过滤：server_id / status / model_id；limit 默认 50，最多 200。
-    如需 yaml_content 详情，用 get_logs(deployment_id)。
+    返回字段仅保留：id / service_name / server_id / model_id / model_name /
+    image / port / gpus / status / service_type / created_at（ISO 字符串）。
+    其他字段（health_*、consul_*、extra_env、yaml_content、api_key 等）
+    不进入摘要——需要时通过 get_deployment / get_logs 单点查询。
     """
     rows = get_deployments(db)
+    brief_keys = (
+        "id", "service_name", "server_id", "model_id", "model_name",
+        "image", "port", "gpus", "status", "service_type",
+    )
     result = []
     for row in rows:
         if server_id is not None and row.get("server_id") != int(server_id):
@@ -291,10 +298,10 @@ def list_deployments_tool(
             continue
         if model_id is not None and row.get("model_id") != int(model_id):
             continue
-        brief = {
-            k: v for k, v in row.items()
-            if k != "yaml_content"  # yaml 太长，看详情用 get_logs
-        }
+        brief = {k: row.get(k) for k in brief_keys}
+        # datetime → ISO 字符串（MCP / append_event / SSE 链路都不认 datetime）
+        if row.get("created_at") is not None:
+            brief["created_at"] = row["created_at"].isoformat(sep=" ")
         result.append(redact_value(brief))
     total = len(result)
     if len(result) > int(limit):

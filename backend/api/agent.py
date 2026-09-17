@@ -69,7 +69,7 @@ def write_audit(
     client_id: str | None = None,
 ) -> AgentAuditLog:
     if isinstance(summary, (dict, list)):
-        summary_text = json.dumps(redact_value(summary), ensure_ascii=False)
+        summary_text = json.dumps(redact_value(summary), ensure_ascii=False, default=str)
     else:
         summary_text = redact_value(summary) if summary is not None else None
     row = AgentAuditLog(
@@ -161,7 +161,10 @@ def append_event(
     event = AgentEvent(
         conversation_id=conversation_id,
         event_type=event_type,
-        payload=json.dumps(redact_value(payload or {}), ensure_ascii=False),
+        # default=str：兼容 payload 里携带的 datetime / Decimal / UUID 等
+        # 非 JSON 原生类型（如 list_deployments 返回的 created_at），
+        # 否则 json.dumps 直接抛 "Object of type datetime is not JSON serializable"
+        payload=json.dumps(redact_value(payload or {}), ensure_ascii=False, default=str),
     )
     db.add(event)
     db.commit()
@@ -342,7 +345,7 @@ def mark_action_status(
     action.status = transition_action(action.status, target)
     action.updated_at = _utc_now()
     if result is not None:
-        action.result_json = json.dumps(redact_value(result), ensure_ascii=False)
+        action.result_json = json.dumps(redact_value(result), ensure_ascii=False, default=str)
     if error is not None:
         action.error = redact_value(error)
     if deployment_id is not None:

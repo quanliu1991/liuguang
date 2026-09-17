@@ -32,7 +32,8 @@ def _handle(method: str, params: dict) -> dict:
         db = SessionLocal()
         try:
             result = invoke_tool(db, name, arguments)
-            return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False)}]}
+            # default=str：兼容工具返回值里的 datetime / Decimal / UUID
+            return {"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}]}
         except ToolError as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         finally:

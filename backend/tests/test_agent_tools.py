@@ -73,9 +73,10 @@ class AgentToolsTest(unittest.TestCase):
         self.assertNotIn("ssh_key", result[0])
 
     def test_list_deployments_redacts_api_key(self):
+        """摘要不包含 api_key（敏感信息不应进智能体上下文）。"""
         result = invoke_tool(self.db, "list_deployments", {})
         self.assertEqual(result[0]["service_name"], "qwen-chat")
-        self.assertEqual(result[0]["api_key"], "[REDACTED]")
+        self.assertNotIn("api_key", result[0])
 
     def test_list_deployments_strips_yaml_content(self):
         """yaml_content 不应进入智能体上下文（几百 KB 噪声）。"""
@@ -86,6 +87,28 @@ class AgentToolsTest(unittest.TestCase):
         self.assertNotIn("yaml_content", result[0])
         self.assertIn("service_name", result[0])
         self.assertIn("status", result[0])
+
+    def test_list_deployments_brief_keys_and_iso_datetime(self):
+        """摘要只保留 10 个核心字段；created_at 转 ISO 字符串（JSON 可序列化）。"""
+        import json as _json
+        result = invoke_tool(self.db, "list_deployments", {})
+        self.assertEqual(len(result), 1)
+        row = result[0]
+        # 核心字段必须存在
+        for k in ("id", "service_name", "server_id", "model_id", "model_name",
+                  "image", "port", "gpus", "status", "service_type", "created_at"):
+            self.assertIn(k, row, f"缺少字段 {k}")
+        # 冗余字段不应出现
+        for k in ("yaml_content", "api_key", "extra_env", "from_source",
+                  "detected_model_name", "template_name", "health_status",
+                  "health_reachability", "health_url", "probe_endpoint",
+                  "consul_token_source", "consul_host", "consul_port",
+                  "allow_consul", "protocol"):
+            self.assertNotIn(k, row, f"冗余字段 {k} 出现在摘要")
+        # created_at 是字符串（JSON 兼容），不是 datetime 对象
+        self.assertIsInstance(row["created_at"], str)
+        # 整行必须能 json.dumps（之前 append_event 在这里崩掉）
+        _json.dumps({"result": row})
 
     def test_list_deployments_filters_by_server_status_model(self):
         """server_id / status / model_id 过滤返回子集，不命中时为空列表。"""
@@ -127,6 +150,32 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(len(result), 2)
         self.assertEqual(result[0]["_total"], 4)
         self.assertTrue(result[0]["_truncated"])
+
+    def test_append_event_accepts_datetime_payload(self):
+        """回归：append_event 收到含 datetime 的 payload 不应抛
+        'Object of type datetime is not JSON serializable'。
+
+        背景：list_deployments 返回带 created_at: datetime 的 dict，
+        orchestrator 把它作为 tool.completed 的 result 传给 append_event，
+        旧版 json.dumps 没传 default=str 直接崩。
+        """
+        import datetime as _dt
+        from api.agent import append_event
+        from database.models import AgentConversation, AgentEvent
+
+        conv = AgentConversation(title="t", status="active")
+        self.db.add(conv)
+        self.db.commit()
+        self.db.refresh(conv)
+
+        payload_with_dt = {
+            "tool_name": "list_deployments",
+            "result": [{"id": 1, "created_at": _dt.datetime(2026, 9, 17, 12, 0, 0)}],
+        }
+        event = append_event(self.db, conv.id, "tool.completed", payload_with_dt)
+        self.assertIsInstance(event, AgentEvent)
+        self.assertIn("created_at", event.payload)
+        self.assertIn("2026-09-17", event.payload)
 
     def test_prepare_deployment_requires_ids(self):
         with self.assertRaises(ToolError):
