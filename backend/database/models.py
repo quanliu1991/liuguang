@@ -108,6 +108,9 @@ class Deployment(Base):
     consul_port = Column(Integer, default=8500)
     allow_consul = Column(Boolean, default=False)
     extra_env = Column(Text, nullable=True)  # JSON object as string
+    # 自动清理：容器连续 N 个扫描周期不存在时自动下线（避免残留 running 记录）。
+    # 每次扫描容器存在→重置 0；不存在→+1；达到阈值→状态置 stopped + 自动落库方案 + 删除记录
+    missing_count = Column(Integer, default=0)
 
 
 class DeploymentSnapshot(Base):
@@ -363,6 +366,14 @@ def init_db():
                 logger.info(f"添加列 deployment_snapshots.{col_name}")
             except Exception:
                 pass  # 列已存在
+
+        # deployments 新增列：自动清理用的连续缺失计数
+        try:
+            conn.execute(text("ALTER TABLE deployments ADD COLUMN missing_count INTEGER DEFAULT 0"))
+            conn.commit()
+            logger.info("添加列 deployments.missing_count")
+        except Exception:
+            pass  # 列已存在
 
         # 旧库曾用 UNIQUE(service_name)，迁移到 (server_id, service_name) 联合唯一。
         # 历史版本里曾通过"重建表"完成迁移——那种做法会丢掉 v0.0.3 新增列，

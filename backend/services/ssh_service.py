@@ -156,7 +156,7 @@ class SSHService:
             exit_code, output, error = self.exec_command(cmd)
             if exit_code != 0:
                 logger.debug(f"nvidia-smi 获取进程失败: {error}")
-                return []
+                return None  # 失败与「没有进程」区分开，避免误触发自动清理
 
             # Also get GPU index mapping
             cmd_index = "nvidia-smi --query-gpu=index,uuid --format=csv,noheader"

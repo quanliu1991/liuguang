@@ -1,9 +1,11 @@
 import json
 import logging
+import os
 import re
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from database.models import Deployment, Model
+from services.deployment_snapshot_service import save_snapshot
 from services.ssh_service import SSHService
 
 logger = logging.getLogger(__name__)
@@ -46,6 +48,12 @@ def scan_server_containers(db: Session, server) -> dict:
 
         # Step 1: Get GPU processes via nvidia-smi
         gpu_processes = ssh.get_gpu_processes()
+        if gpu_processes is None:
+            logger.warning(
+                f"扫描服务器 {server.name} nvidia-smi 失败，跳过本轮补录与清理"
+            )
+            result["errors"].append(f"扫描服务器 {server.name} nvidia-smi 失败，已跳过清理")
+            return result
         logger.info(f"扫描服务器 {server.name} ({server.ip}), 发现 {len(gpu_processes)} 个 GPU 进程")
 
         # Group processes by PID (a PID may use multiple GPUs)
@@ -179,22 +187,25 @@ def scan_server_containers(db: Session, server) -> dict:
                 result["errors"].append(f"处理容器 {container_name} 时出错: {str(e)}")
                 logger.error(f"处理容器 {container_name} 时出错: {str(e)}")
 
-        # Step 5: Remove stale deployments that no longer have a running container.
-        # 只清理扫描器自己补录的记录（from_source='scan'）。
-        # 用户手部部署（'manual'/'agent'）和正在 pending 的记录不能被扫描器删除——
-        # 容器可能还没起来（pending）或扫描暂时失败（manual），删除会丢失用户部署状态。
-        all_deploys = db.query(Deployment).filter(
-            Deployment.server_id == server.id,
-            Deployment.from_source == "scan",
-            Deployment.status != "pending",  # pending 表示正在部署，容器未起是正常的
-        ).all()
-        for dep in all_deploys:
-            if dep.service_name not in found_container_names:
-                logger.info(f"清理过期扫描记录: {dep.service_name} (容器已不存在, from_source=scan)")
-                db.delete(dep)
-                result["removed"] += 1
-        if result["removed"] > 0:
-            db.commit()
+        # Step 5: 残留部署自动清理（保持服务列表与真实服务一致）
+        #
+        # 背景：旧版只清理 from_source=='scan' 的记录，但代码里实际写入的是
+        # 'scanned'——清理器从未工作过。残留 running 记录（容器已 Exited 或被
+        # docker rm）会让平台显示错误状态。
+        #
+        # 两阶段策略：
+        # 1) 状态同步：容器 Exited → status='stopped'（保留记录 + 计数）
+        # 2) 自动清理：连续 N 个扫描周期容器不存在 → 状态置 stopped + 自动
+        #    落库为方案（可一键复刻）+ 删除记录
+        #
+        # 排除：pending（正在部署，容器未起是正常的）、正在运行的同名容器。
+        # 用户手动部署（manual/agent）也走同样流程——容器都没了，记录挂着
+        # running 没意义；先自动落库方案保证可复刻。
+        clean_result = _cleanup_missing_deployments(
+            db, server, found_container_names, ssh=ssh,
+        )
+        result["removed"] += clean_result["removed"]
+        result["marked_stopped"] = clean_result.get("marked_stopped", 0)
 
     except Exception as e:
         logger.error(f"扫描服务器 {server.name} 失败: {str(e)}")
@@ -204,6 +215,88 @@ def scan_server_containers(db: Session, server) -> dict:
             ssh.close()
 
     return result
+
+
+def _cleanup_missing_deployments(
+    db: Session,
+    server,
+    found_container_names: set[str],
+    ssh=None,
+) -> dict[str, int]:
+    """两阶段清理残留部署记录。
+
+    阶段 1（状态同步）：Deployment 存在但容器不在跑 → status='stopped'，
+        missing_count += 1，保留记录等待用户决定。
+    阶段 2（自动清理）：missing_count >= 阈值 → 自动保存方案 + 删除记录。
+        阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD，默认 3（即 3 个扫描周期后清理）。
+        自动落库方案可由 LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭。
+
+    GPU 进程列表只覆盖「正在用卡」的容器；已退出/被 rm 的不会出现。
+    因此对不在 found_container_names 里的记录，再用 docker inspect 二次确认：
+    容器仍 Running（暂时空闲 GPU）则不算缺失。
+
+    返回 {"removed": N, "marked_stopped": N}
+    """
+    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "3"))
+    auto_snapshot = os.environ.get("LIUGUANG_SNAPSHOT_ON_DELETE", "1") != "0"
+
+    out = {"removed": 0, "marked_stopped": 0}
+
+    # 只处理这台服务器上非 pending 的记录；容器存在的不动
+    all_deploys = db.query(Deployment).filter(
+        Deployment.server_id == server.id,
+        Deployment.status != "pending",  # pending 表示正在部署，容器未起是正常的
+    ).all()
+
+    for dep in all_deploys:
+        alive = dep.service_name in found_container_names
+        if not alive and ssh is not None:
+            try:
+                info = ssh.inspect_container(dep.service_name)
+                if info and info.get("running"):
+                    alive = True
+            except Exception as inspect_exc:
+                logger.debug(
+                    f"[autoclean] inspect {dep.service_name} 失败: {inspect_exc}"
+                )
+
+        if alive:
+            if (dep.missing_count or 0) > 0:
+                dep.missing_count = 0
+            continue
+
+        # 容器不存在或已退出 → 状态同步 + 计数
+        if dep.status != "stopped":
+            dep.status = "stopped"
+            out["marked_stopped"] += 1
+            logger.info(
+                f"[autoclean] 部署 {dep.service_name} (#{dep.id}, from={dep.from_source}) "
+                f"容器不存在或已退出 → status=stopped"
+            )
+        dep.missing_count = (dep.missing_count or 0) + 1
+
+        # 阶段 2：达到阈值 → 自动落库方案 + 删除
+        if dep.missing_count >= threshold:
+            # 自动保存方案（失败不阻断删除——容器都没了，留着记录没意义）
+            if auto_snapshot:
+                try:
+                    snap = save_snapshot(db, dep)
+                    logger.info(
+                        f"[autoclean] 部署 {dep.service_name} 自动落库为方案 #{snap.id}"
+                    )
+                except Exception as snap_exc:
+                    logger.warning(
+                        f"[autoclean] 自动落库方案失败 {dep.service_name}: {snap_exc}"
+                    )
+            logger.info(
+                f"[autoclean] 清理残留部署 {dep.service_name} (#{dep.id}, "
+                f"missing={dep.missing_count}, from={dep.from_source})"
+            )
+            db.delete(dep)
+            out["removed"] += 1
+
+    db.commit()
+    return out
 
 
 def _get_nvidia_smi_full(ssh):
