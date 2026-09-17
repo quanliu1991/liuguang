@@ -117,7 +117,17 @@ def scan_server_containers(db: Session, server) -> dict:
                 # Extract port and model info from startup command/script
                 startup_info = _extract_from_startup(ssh, container_info)
                 container_info["port"] = container_info.get("port") or startup_info.get("port")
-                container_info["model_path"] = container_info.get("model_path") or startup_info.get("model_path")
+                # 启动命令提取的 model_path 是容器内视角（/workspace/...），
+                # 通过 mounts 反查替换前缀还原宿主路径。
+                # 注意：启动命令（vllm serve 位置参数 / --model 标志 / PORT 环境变量）
+                # 是用户明确指定的模型，优先级高于挂载目录探测——挂载可能是父目录
+                # (/data/models 含多个模型)，探测会取错。
+                startup_model_path = _map_to_host_path(
+                    startup_info.get("model_path"), container_info.get("mounts") or []
+                )
+                if startup_model_path:
+                    container_info["model_path"] = startup_model_path
+                # 否则保留 inspect_container 从挂载还原的 model_path
                 container_info["model_name"] = startup_info.get("model_name")
 
                 if startup_info.get("served_env_line"):
@@ -204,6 +214,24 @@ def _get_nvidia_smi_full(ssh):
         return {}, False
 
 
+def _map_to_host_path(container_path: str, mounts: list) -> str:
+    """把容器内路径（/workspace/...）映射回宿主机路径。
+
+    遍历 Mounts，若容器路径以某 Destination 为前缀，则用对应 Source 替换前缀。
+    没有匹配的挂载或非绝对路径时原样返回。
+    """
+    if not container_path or not container_path.startswith("/"):
+        return container_path or ""
+    for mount in mounts or []:
+        dest = (mount.get("Destination") or "").rstrip("/")
+        src = (mount.get("Source") or "").rstrip("/")
+        if not dest or not src:
+            continue
+        if container_path == dest or container_path.startswith(dest + "/"):
+            return src + container_path[len(dest):]
+    return container_path
+
+
 def _extract_from_startup(ssh, container_info):
     """
     从容器的启动命令或启动脚本中提取部署信息
@@ -215,6 +243,7 @@ def _extract_from_startup(ssh, container_info):
     """
     result = {"port": None, "model_path": None, "model_name": None}
     env = container_info.get("env", [])
+    entrypoint = container_info.get("entrypoint") or []
     command = container_info.get("command", [])
 
     # Convert env list to dict for easy lookup
@@ -239,37 +268,64 @@ def _extract_from_startup(ssh, container_info):
             result["model_path"] = env_dict[key]
             break
 
-    # If command is a script, try to read the script content
-    script_content = None
-    if command:
-        cmd_str = " ".join(command) if isinstance(command, list) else str(command)
-        # Check if it's a script path
-        if cmd_str.endswith(".sh") or cmd_str.endswith(".py"):
-            script_path = cmd_str.strip().split()[-1]
-            if not script_path.startswith("/"):
-                script_path = "/workspace/" + script_path
-            script_content = ssh.read_remote_file(script_path)
-        elif "bash" in cmd_str or "sh" in cmd_str:
-            parts = cmd_str.split()
-            for p in parts:
-                if p.endswith(".sh"):
-                    script_content = ssh.read_remote_file(p)
-                    break
+    # vLLM 新版镜像（v0.6+）：ENTRYPOINT=["vllm","serve"]，CMD 第一个位置参数是模型路径。
+    # 旧版：ENTRYPOINT=[nvidia_entrypoint.sh]，CMD=[python3,-m,vllm...,--model,<path>]。
+    # 用与 parse_clone_spec 相同的判定方式，避免把 "vllm serve" 当 flag 读。
+    is_vllm_serve_style = (
+        "vllm" in entrypoint
+        and (entrypoint[-1:] == ["serve"] or "serve" in entrypoint)
+    )
+    vllm_args = command if is_vllm_serve_style else list(entrypoint) + list(command)
+
+    if command or entrypoint:
+        cmd_str = " ".join(vllm_args) if vllm_args else ""
+        # Check if it's a script path（精确 token 匹配，不能用 "in" 字符串包含
+        # —— 否则 "nvidia_entrypoint.sh" 等含 sh 字符的 entrypoint 会误命中）
+        # NVIDIA CUDA 镜像的官方 entrypoint 包装脚本，不是用户启动脚本，跳过
+        skip_entrypoint_wrappers = {
+            "nvidia_entrypoint.sh",
+            "/nvidia_entrypoint.sh",
+            "/usr/bin/nvidia_entrypoint.sh",
+            "/docker-entrypoint.sh",
+            "entrypoint.sh",
+        }
+        tokens = cmd_str.split()
+        script_content = None
+        for tk in tokens:
+            if tk == "bash" or tk == "sh":
+                continue
+            if tk in skip_entrypoint_wrappers:
+                continue
+            if tk.endswith(".sh") or tk.endswith(".py"):
+                script_path = tk
+                if not script_path.startswith("/"):
+                    script_path = "/workspace/" + script_path
+                script_content = ssh.read_remote_file(script_path)
+                break
 
         # CMD 直接是 vllm/推理服务启动命令（如 python -m vllm... --model /path --port 8000）
         # 不经过脚本，直接在 cmd_str 上正则提取
         if script_content is None:
+            # vllm serve 风格：第一个位置参数（绝对路径，不以 -- 开头）就是模型路径
+            if is_vllm_serve_style and vllm_args:
+                for tok in vllm_args:
+                    if isinstance(tok, str) and tok.startswith("/") and not tok.startswith("--"):
+                        if not result["model_path"]:
+                            result["model_path"] = tok
+                        break
             port_match_cmd = re.search(r'--port[= ](\d+)', cmd_str)
-            if port_match_cmd:
+            if port_match_cmd and not result["port"]:
                 result["port"] = int(port_match_cmd.group(1))
             model_match_cmd = re.search(
                 r'--model(?:_path|-dir)?[= ]["\']?([^\s"\']+)["\']?', cmd_str
             )
-            if model_match_cmd:
+            if model_match_cmd and not result["model_path"]:
                 result["model_path"] = model_match_cmd.group(1).strip()
             sm_cmd = re.search(r'--served-model-name[= ](\S+)', cmd_str)
             if sm_cmd:
                 result["served_env_line"] = f"SERVED_MODEL_NAME={sm_cmd.group(1)}"
+    else:
+        script_content = None
 
     if script_content:
         # Extract PORT from script
@@ -569,6 +625,27 @@ def _create_deployment_from_container(
     db.commit()
     db.refresh(deploy)
     logger.info(f"创建部署记录: id={deploy.id}, service_name={deploy.service_name}")
+
+    # 协同变更：扫描发现的 (model, server, path) 同步登记到 ModelLocation
+    # （容器在跑 → 模型在该路径实际存在；不登记会让"模型位置"页面/克隆流程看不到这一份）
+    model_path = container_info.get("model_path")
+    if model_path:
+        try:
+            from services.model_location_service import upsert_location
+            upsert_location(
+                db,
+                model_id=model_id,
+                server_id=server.id,
+                path=model_path,
+                source="scan",
+                verified=True,
+            )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(
+                f"登记 ModelLocation 失败 model={model_id} server={server.id} path={model_path}: {exc}"
+            )
 
     try:
         from services.deployment_runtime_service import apply_runtime_from_container_info

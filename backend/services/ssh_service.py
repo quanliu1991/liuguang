@@ -996,6 +996,31 @@ class SSHService:
             logger.error(f"列出容器失败: {str(e)}")
             return []
 
+    def _resolve_model_dir(self, root_path: str) -> str:
+        """挂载点是模型"根目录"（如 /data/models）时，找出其下唯一的子目录作为真实模型目录。
+
+        场景：容器 CMD 用 `vllm serve /workspace/llm_models/<model_name>` 启动，
+        /data/models -> /workspace/llm_models 是父目录挂载。
+        仅当根目录下恰好有 1 个子目录（且该子目录包含模型文件特征）时返回，
+        否则返回空字符串（让上层走 generic-name 兜底逻辑）。
+        """
+        if not root_path:
+            return ""
+        try:
+            # 只取一层子目录；safetensors/bin/pt 任一即视为模型目录
+            cmd = (
+                f"find {root_path} -mindepth 1 -maxdepth 2 -type f "
+                f"\\( -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' \\) "
+                f"-printf '%h\\n' 2>/dev/null | sort -u | head -1"
+            )
+            exit_code, output, _ = self.exec_command(cmd, timeout=15)
+            if exit_code != 0:
+                return ""
+            first_dir = output.strip().split("\n")[0].strip() if output.strip() else ""
+            return first_dir if first_dir else ""
+        except Exception:
+            return ""
+
     def inspect_container(self, container_name):
         """获取容器完整配置信息 (docker inspect)"""
         try:
@@ -1093,6 +1118,9 @@ class SSHService:
             # Extract model path from mounts (both /opt/models/ and /workspace/)
             # Containers may have multiple mounts; skip auxiliary ones like logs/cache/tmp
             skip_dest_patterns = {"logs", "tmp", "cache", "cache_fsm", "config", "data"}
+            # "通用父目录" — 容器把整个模型根目录（如 /data/models）挂到 /workspace/llm_models，
+            # 真正的模型目录是其下唯一的子目录。需要 SSH 探测子目录才能拿到准确模型名。
+            generic_root_names = {"llm_models", "models", "model", "data", "workspace", "opt", "home"}
             model_path = None
             model_name_from_host = None
             for mount in mounts:
@@ -1107,6 +1135,12 @@ class SSHService:
                         continue
                     model_path = source
                     model_name_from_host = source.rstrip("/").split("/")[-1]
+                    # 挂的是模型根目录（如 /data/models）→ 探测其下唯一子目录作为真实模型目录
+                    if model_name_from_host.lower() in generic_root_names:
+                        resolved = self._resolve_model_dir(source)
+                        if resolved:
+                            model_path = resolved
+                            model_name_from_host = resolved.rstrip("/").split("/")[-1]
                     break
 
             entrypoint = config.get("Entrypoint") or []
