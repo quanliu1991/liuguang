@@ -1,16 +1,7 @@
-"""残留部署自动清理（_cleanup_missing_deployments）回归测试。
+"""残留部署自动清理回归测试。
 
-背景（2026-09-17 用户反馈）：
-部署 18/20/21 status=running 但容器已 Exited 多小时，平台不清理。三个根因：
-1. 清理过滤器写 `from_source == 'scan'`，但代码实际写入 'scanned' → 永不匹配
-2. 清理只针对 'scan' 来源，manual/agent 残留不处理
-3. 无 missing_count 跟踪，单次扫描失败（SSH 抖动）就可能误删
-
-修复：
-- 修正 from_source 判断（直接对全部非 pending 部署生效）
-- Deployment 新增 missing_count 列
-- 两阶段策略：missing → status='stopped' + count+1；count>=阈值(默认3)
-  → 自动落库方案 + 删除记录
+确认容器已退出或不存在 → 立刻落库方案并删除（默认阈值 1）。
+inspect 异常本轮跳过；Running 空闲卡保留。
 """
 import unittest
 from unittest import mock
@@ -66,24 +57,25 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
         self.assertEqual(dep.missing_count, 0)
         self.assertEqual(dep.status, "running")
 
-    def test_missing_container_marks_stopped_and_increments(self):
-        """容器不存在 → status='stopped' + missing_count+1，记录保留。"""
-        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-b")
-        out = _cleanup_missing_deployments(self.db, self.srv, set())
-        self.db.refresh(dep)
-        self.assertEqual(out["marked_stopped"], 1)
-        self.assertEqual(out["removed"], 0)
-        self.assertEqual(dep.status, "stopped")
-        self.assertEqual(dep.missing_count, 1)
+    def test_missing_container_is_removed_immediately(self):
+        """确认容器不存在 → 立刻落库方案并删除，列表不再留 stopped 行。"""
+        _make_deploy(self.db, self.srv.id, self.model.id, "svc-b")
+        with mock.patch(
+            "services.container_scan_service.save_snapshot",
+            return_value=mock.MagicMock(id=77),
+        ) as m_snap:
+            out = _cleanup_missing_deployments(self.db, self.srv, set())
+        self.assertEqual(out["removed"], 1)
+        self.assertEqual(m_snap.call_count, 1)
+        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-b").count(), 0)
 
     def test_removed_after_threshold_reached(self):
-        """missing_count 达到阈值（默认 3）→ 自动落库方案 + 删除记录。"""
+        """默认阈值 1：第一次确认缺失即删除。"""
         with mock.patch.dict("os.environ", {}, clear=False):
             import os
             os.environ.pop("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", None)
             os.environ.pop("LIUGUANG_SNAPSHOT_ON_DELETE", None)
-            # missing_count=2，本次扫描 +1 = 3 → 删除
-            _make_deploy(self.db, self.srv.id, self.model.id, "svc-c", missing=2)
+            _make_deploy(self.db, self.srv.id, self.model.id, "svc-c")
             with mock.patch(
                 "services.container_scan_service.save_snapshot",
                 return_value=mock.MagicMock(id=99),
@@ -91,7 +83,6 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
                 out = _cleanup_missing_deployments(self.db, self.srv, set())
         self.assertEqual(out["removed"], 1)
         self.assertEqual(m_snap.call_count, 1)
-        # 记录被删除
         self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-c").count(), 0)
 
     def test_scanned_source_now_included(self):
@@ -101,11 +92,11 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
         """
         dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-d",
                            from_source="scanned")
-        out = _cleanup_missing_deployments(self.db, self.srv, set())
-        self.db.refresh(dep)
-        # 第 1 个周期：标记 stopped，不删除
-        self.assertEqual(out["marked_stopped"], 1)
-        self.assertEqual(dep.status, "stopped")
+        with mock.patch("services.container_scan_service.save_snapshot",
+                        return_value=mock.MagicMock(id=66)):
+            out = _cleanup_missing_deployments(self.db, self.srv, set())
+        self.assertEqual(out["removed"], 1)
+        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-d").count(), 0)
 
     def test_manual_source_also_cleaned(self):
         """manual/agent 来源的残留也走两阶段清理（之前完全不管）。"""
@@ -152,16 +143,27 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
         self.assertEqual(dep.status, "running")
         self.assertEqual(dep.missing_count, 0)
 
-    def test_inspect_exited_counts_as_missing(self):
-        """docker inspect 返回 Exited → 计为缺失，status=stopped。"""
-        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-exited")
+    def test_inspect_exited_is_removed(self):
+        """docker inspect 返回 Exited → 立刻删除。"""
+        _make_deploy(self.db, self.srv.id, self.model.id, "svc-exited")
         ssh = mock.MagicMock()
         ssh.inspect_container.return_value = {"running": False, "status": "exited"}
+        with mock.patch("services.container_scan_service.save_snapshot",
+                        return_value=mock.MagicMock(id=55)):
+            out = _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
+        self.assertEqual(out["removed"], 1)
+        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-exited").count(), 0)
+
+    def test_inspect_exception_skips_this_round(self):
+        """inspect 抛错（SSH 抖动）→ 本轮不删，避免误杀。"""
+        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-flaky")
+        ssh = mock.MagicMock()
+        ssh.inspect_container.side_effect = RuntimeError("ssh timeout")
         out = _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
         self.db.refresh(dep)
-        self.assertEqual(out["marked_stopped"], 1)
-        self.assertEqual(dep.status, "stopped")
-        self.assertEqual(dep.missing_count, 1)
+        self.assertEqual(out["removed"], 0)
+        self.assertEqual(dep.status, "running")
+        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-flaky").count(), 1)
 
 
 if __name__ == "__main__":

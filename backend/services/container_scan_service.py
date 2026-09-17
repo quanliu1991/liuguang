@@ -187,20 +187,11 @@ def scan_server_containers(db: Session, server) -> dict:
                 result["errors"].append(f"处理容器 {container_name} 时出错: {str(e)}")
                 logger.error(f"处理容器 {container_name} 时出错: {str(e)}")
 
-        # Step 5: 残留部署自动清理（保持服务列表与真实服务一致）
+        # Step 5: 残留部署自动清理（保持服务列表与真实 Running 容器一致）
         #
-        # 背景：旧版只清理 from_source=='scan' 的记录，但代码里实际写入的是
-        # 'scanned'——清理器从未工作过。残留 running 记录（容器已 Exited 或被
-        # docker rm）会让平台显示错误状态。
-        #
-        # 两阶段策略：
-        # 1) 状态同步：容器 Exited → status='stopped'（保留记录 + 计数）
-        # 2) 自动清理：连续 N 个扫描周期容器不存在 → 状态置 stopped + 自动
-        #    落库为方案（可一键复刻）+ 删除记录
-        #
-        # 排除：pending（正在部署，容器未起是正常的）、正在运行的同名容器。
-        # 用户手动部署（manual/agent）也走同样流程——容器都没了，记录挂着
-        # running 没意义；先自动落库方案保证可复刻。
+        # 旧版过滤 from_source=='scan'，实际写入 'scanned'，清理器从未工作。
+        # 现对全部非 pending 部署：docker inspect 确认已退出/不存在 → 立刻
+        # 落库方案并删除，列表不再留 stopped 残留行。
         clean_result = _cleanup_missing_deployments(
             db, server, found_container_names, ssh=ssh,
         )
@@ -223,41 +214,42 @@ def _cleanup_missing_deployments(
     found_container_names: set[str],
     ssh=None,
 ) -> dict[str, int]:
-    """两阶段清理残留部署记录。
+    """清理残留部署，使列表与真实 Running 容器一致。
 
-    阶段 1（状态同步）：Deployment 存在但容器不在跑 → status='stopped'，
-        missing_count += 1，保留记录等待用户决定。
-    阶段 2（自动清理）：missing_count >= 阈值 → 自动保存方案 + 删除记录。
-        阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD，默认 3（即 3 个扫描周期后清理）。
-        自动落库方案可由 LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭。
+    确认已死（不在 GPU 进程列表，且 docker inspect 不是 Running / 容器已不存在）
+    → 立刻自动落库方案并删除记录，不再在列表里留 stopped 行。
 
-    GPU 进程列表只覆盖「正在用卡」的容器；已退出/被 rm 的不会出现。
-    因此对不在 found_container_names 里的记录，再用 docker inspect 二次确认：
-    容器仍 Running（暂时空闲 GPU）则不算缺失。
+    inspect 抛异常（SSH 抖动）→ 本轮跳过该条，避免误删。
+    nvidia-smi 失败时调用方不会走进这里。
+
+    阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD 默认 1（确认即删）。
+    设为 2+ 可改回「先标 stopped 再等 N 个周期」。
+    LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭删除前落库。
 
     返回 {"removed": N, "marked_stopped": N}
     """
-    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "3"))
+    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "1"))
     auto_snapshot = os.environ.get("LIUGUANG_SNAPSHOT_ON_DELETE", "1") != "0"
 
     out = {"removed": 0, "marked_stopped": 0}
 
-    # 只处理这台服务器上非 pending 的记录；容器存在的不动
     all_deploys = db.query(Deployment).filter(
         Deployment.server_id == server.id,
-        Deployment.status != "pending",  # pending 表示正在部署，容器未起是正常的
+        Deployment.status != "pending",
     ).all()
 
     for dep in all_deploys:
         alive = dep.service_name in found_container_names
+        inspect_uncertain = False
         if not alive and ssh is not None:
             try:
                 info = ssh.inspect_container(dep.service_name)
                 if info and info.get("running"):
                     alive = True
             except Exception as inspect_exc:
-                logger.debug(
-                    f"[autoclean] inspect {dep.service_name} 失败: {inspect_exc}"
+                inspect_uncertain = True
+                logger.warning(
+                    f"[autoclean] inspect {dep.service_name} 失败，本轮跳过: {inspect_exc}"
                 )
 
         if alive:
@@ -265,7 +257,9 @@ def _cleanup_missing_deployments(
                 dep.missing_count = 0
             continue
 
-        # 容器不存在或已退出 → 状态同步 + 计数
+        if inspect_uncertain:
+            continue
+
         if dep.status != "stopped":
             dep.status = "stopped"
             out["marked_stopped"] += 1
@@ -275,9 +269,7 @@ def _cleanup_missing_deployments(
             )
         dep.missing_count = (dep.missing_count or 0) + 1
 
-        # 阶段 2：达到阈值 → 自动落库方案 + 删除
         if dep.missing_count >= threshold:
-            # 自动保存方案（失败不阻断删除——容器都没了，留着记录没意义）
             if auto_snapshot:
                 try:
                     snap = save_snapshot(db, dep)
