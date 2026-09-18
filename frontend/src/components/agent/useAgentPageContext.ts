@@ -14,22 +14,25 @@ const ROUTE_TITLES: Record<string, string> = {
   '/code-audit': '代码审计监控',
 };
 
+// 选中状态只属于当前页面：切换路由必须清空，
+// 否则上一页的 selected_ids 会冒充本页选中信息发给智能体（跨页污染）。
 export function useAgentRouteContext() {
   const location = useLocation();
   const setPageContext = useAgentPanelStore((state) => state.setPageContext);
 
   useEffect(() => {
-    const current = useAgentPanelStore.getState().pageContext;
     const next = sanitizePageContext({
       route: location.pathname,
       title: ROUTE_TITLES[location.pathname] || location.pathname,
-      selected_ids: current.selected_ids || {},
-      public_status: current.public_status || {},
+      selected_ids: {},
+      selected_label: '',
+      public_status: {},
     });
     setPageContext({
       route: next.route || location.pathname,
       title: next.title,
       selected_ids: next.selected_ids,
+      selected_label: next.selected_label,
       public_status: next.public_status,
     });
   }, [location.pathname, setPageContext]);
@@ -38,20 +41,27 @@ export function useAgentRouteContext() {
 export function setAgentSelection(
   ids: Record<string, number | string>,
   publicStatus?: Record<string, string>,
+  label?: string,
 ) {
   const current = useAgentPanelStore.getState().pageContext;
   const next = sanitizePageContext({
     route: current.route,
     title: current.title,
     selected_ids: ids,
+    selected_label: label || '',
     public_status: publicStatus || {},
   });
   useAgentPanelStore.getState().setPageContext({
     route: next.route || current.route,
     title: next.title || current.title,
     selected_ids: next.selected_ids,
+    selected_label: next.selected_label,
     public_status: next.public_status,
   });
+}
+
+export function clearAgentSelection() {
+  setAgentSelection({});
 }
 
 export function quoteAgentFormDraft(draft: Record<string, unknown>) {

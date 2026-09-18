@@ -11,12 +11,15 @@ const SECRET_KEYS = new Set([
   'form_draft',
 ]);
 
-const ALLOWED_KEYS = new Set(['route', 'title', 'selected_ids', 'public_status']);
+const ALLOWED_KEYS = new Set(['route', 'title', 'selected_ids', 'selected_label', 'public_status']);
+
+export const MAX_SELECTED_LABEL_CHARS = 200;
 
 export type SanitizedPageContext = {
   route?: string;
   title?: string;
   selected_ids?: Record<string, number | string>;
+  selected_label?: string;
   public_status?: Record<string, string>;
 };
 
@@ -25,6 +28,15 @@ export function sanitizePageContext(raw: Record<string, unknown> | null | undefi
   const cleaned: SanitizedPageContext = {};
   for (const [key, value] of Object.entries(raw)) {
     if (!ALLOWED_KEYS.has(key) || SECRET_KEYS.has(key.toLowerCase())) continue;
+    if (key === 'selected_label') {
+      const text = typeof value === 'string' ? value.trim() : '';
+      if (!text) continue;
+      cleaned.selected_label =
+        text.length > MAX_SELECTED_LABEL_CHARS
+          ? `${text.slice(0, MAX_SELECTED_LABEL_CHARS)}…`
+          : text;
+      continue;
+    }
     if (key === 'selected_ids' && value && typeof value === 'object' && !Array.isArray(value)) {
       const ids: Record<string, number | string> = {};
       for (const [innerKey, innerValue] of Object.entries(value as Record<string, unknown>)) {

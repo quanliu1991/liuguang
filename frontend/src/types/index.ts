@@ -344,5 +344,6 @@ export type AgentPageContext = {
   route: string;
   title?: string;
   selected_ids?: Record<string, number | string>;
+  selected_label?: string;
   public_status?: Record<string, string>;
 }

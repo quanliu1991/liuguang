@@ -5,7 +5,9 @@ import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cp
 import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment } from '../../api';
 import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
 import type { CloneDeployPreview } from '../../api';
+import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
+import { isInteractiveTarget } from '../../components/agent/rowClick';
 
 const statusColorMap: Record<string, { bg: string; text: string }> = {
   running: { bg: 'rgba(16,185,129,0.1)', text: '#059669' },
@@ -54,6 +56,10 @@ const DeployListPage: React.FC = () => {
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [logLines, setLogLines] = useState<string[]>([]);
   const [filterServerId, setFilterServerId] = useState<number | undefined>(undefined);
+  // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
+  const selectedDeploymentId = useAgentPanelStore(
+    (state) => (state.pageContext.selected_ids?.deployment_id as number | undefined) ?? null,
+  );
   const [filterModelName, setFilterModelName] = useState<string>('');
   const [scanProgress, setScanProgress] = useState<ScanProgress[]>([]);
   const [scanPopoverOpen, setScanPopoverOpen] = useState(false);
@@ -718,11 +724,16 @@ const DeployListPage: React.FC = () => {
           loading={loading}
           pagination={false}
           className="!border-0"
+          rowClassName={(record) => (record.id === selectedDeploymentId ? 'agent-selected-row' : '')}
           onRow={(record) => ({
-            onClick: () => setAgentSelection(
-              { deployment_id: record.id, server_id: record.server_id, model_id: record.model_id },
-              { status: record.status, service_name: record.service_name },
-            ),
+            onClick: (e) => {
+              if (isInteractiveTarget(e.target)) return;
+              setAgentSelection(
+                { deployment_id: record.id, server_id: record.server_id, model_id: record.model_id },
+                { status: record.status, service_name: record.service_name },
+                `部署 ${record.service_name}（#${record.id}）`,
+              );
+            },
           })}
         />
       </div>

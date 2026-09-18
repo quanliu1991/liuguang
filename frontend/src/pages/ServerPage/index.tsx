@@ -4,7 +4,9 @@ import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Mo
 import { Plus, Pencil, Trash2, RefreshCw, Settings, Activity, Cpu, Server, Shield } from 'lucide-react';
 import { getServers, createServer, updateServer, deleteServer, serverHealthCheck, serverDetectGpu, serverAutoSetup } from '../../api';
 import type { Server as ServerType } from '../../types';
+import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
+import { isInteractiveTarget } from '../../components/agent/rowClick';
 
 const ServerPage: React.FC = () => {
   const [servers, setServers] = useState<ServerType[]>([]);
@@ -15,6 +17,10 @@ const ServerPage: React.FC = () => {
   const [autoSetupServer, setAutoSetupServer] = useState<ServerType | null>(null);
   const [autoSetupForm] = Form.useForm();
   const [form] = Form.useForm();
+  // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
+  const selectedServerId = useAgentPanelStore(
+    (state) => (state.pageContext.selected_ids?.server_id as number | undefined) ?? null,
+  );
 
   const fetchServers = async () => {
     setLoading(true);
@@ -226,8 +232,16 @@ const ServerPage: React.FC = () => {
           rowKey="id"
           loading={loading}
           pagination={false}
+          rowClassName={(record) => (record.id === selectedServerId ? 'agent-selected-row' : '')}
           onRow={(record) => ({
-            onClick: () => setAgentSelection({ server_id: record.id }, { status: record.status }),
+            onClick: (e) => {
+              if (isInteractiveTarget(e.target)) return;
+              setAgentSelection(
+                { server_id: record.id },
+                { status: record.status },
+                `服务器 ${record.name}（${record.ip}）`,
+              );
+            },
           })}
         />
       </div>

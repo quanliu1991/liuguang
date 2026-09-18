@@ -3,7 +3,9 @@ import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, Switch, message, Space, Popconfirm, Modal } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Package } from 'lucide-react';
 import { getImageVersions, createImageVersion, updateImageVersion, deleteImageVersion } from '../../api';
+import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
+import { isInteractiveTarget } from '../../components/agent/rowClick';
 
 interface ImageVersion {
   id: number;
@@ -20,6 +22,10 @@ const ImagePage: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingImage, setEditingImage] = useState<ImageVersion | null>(null);
   const [form] = Form.useForm();
+  // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
+  const selectedImageId = useAgentPanelStore(
+    (state) => (state.pageContext.selected_ids?.image_id as number | undefined) ?? null,
+  );
 
   const fetchImages = async () => {
     setLoading(true);
@@ -185,8 +191,16 @@ const ImagePage: React.FC = () => {
           rowKey="id"
           loading={loading}
           pagination={false}
+          rowClassName={(record) => (record.id === selectedImageId ? 'agent-selected-row' : '')}
           onRow={(record) => ({
-            onClick: () => setAgentSelection({ image_id: record.id }, { name: record.name }),
+            onClick: (e) => {
+              if (isInteractiveTarget(e.target)) return;
+              setAgentSelection(
+                { image_id: record.id },
+                { name: record.name },
+                `镜像 ${record.name}:${record.version}`,
+              );
+            },
           })}
         />
       </div>

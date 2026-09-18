@@ -56,6 +56,26 @@
   background: rgba(91,140,255,0.03) !important;
 }
 
+/* Agent selected row: 用户点击行后高亮，与右侧智能体面板的选中回显对应 */
+.agent-selected-row > td {
+  background: rgba(91, 140, 255, 0.08) !important;
+}
+
+.agent-selected-row > td:first-child {
+  position: relative;
+}
+
+.agent-selected-row > td:first-child::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: #5B8CFF;
+}
+
 .ant-btn-primary {
   background: #5B8CFF;
   border-color: #5B8CFF;

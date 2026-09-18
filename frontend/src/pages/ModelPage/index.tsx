@@ -4,7 +4,9 @@ import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Mo
 import { Plus, Pencil, Trash2, RefreshCw, Brain, MapPin, Search } from 'lucide-react';
 import { getModels, createModel, updateModel, deleteModel, getServers, getModelLocations, createModelLocation, deleteModelLocation, discoverModelOnServer, patchModelVram, getModelGpuEstimates, type ModelLocationPayload, type GpuEstimatesResponse, type GpuEstimateEntry } from '../../api';
 import type { Model as ModelType, Server as ServerType } from '../../types';
+import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
+import { isInteractiveTarget } from '../../components/agent/rowClick';
 
 const ModelPage: React.FC = () => {
   const [models, setModels] = useState<ModelType[]>([]);
@@ -21,6 +23,10 @@ const ModelPage: React.FC = () => {
   const [gpuEstimates, setGpuEstimates] = useState<GpuEstimatesResponse | null>(null);
   const [refreshingWeight, setRefreshingWeight] = useState(false);
   const [vramForm] = Form.useForm();
+  // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
+  const selectedModelId = useAgentPanelStore(
+    (state) => (state.pageContext.selected_ids?.model_id as number | undefined) ?? null,
+  );
 
   const fetchModels = async () => {
     setLoading(true);
@@ -253,8 +259,16 @@ const ModelPage: React.FC = () => {
           rowKey="id"
           loading={loading}
           pagination={false}
+          rowClassName={(record) => (record.id === selectedModelId ? 'agent-selected-row' : '')}
           onRow={(record) => ({
-            onClick: () => setAgentSelection({ model_id: record.id }, { name: record.name }),
+            onClick: (e) => {
+              if (isInteractiveTarget(e.target)) return;
+              setAgentSelection(
+                { model_id: record.id },
+                { name: record.name },
+                `模型 ${record.name}`,
+              );
+            },
           })}
         />
       </div>
