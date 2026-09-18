@@ -11,6 +11,10 @@ DELETE_IMAGE_WARNING = "删除镜像版本记录不可恢复。"
 AGENT_ACTION_TYPES = {
     "deploy",
     "undeploy",
+    "clone_deployment",
+    "save_snapshot",
+    "delete_snapshot",
+    "deploy_from_snapshot",
     "create_server",
     "update_server",
     "delete_server",

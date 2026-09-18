@@ -3,9 +3,7 @@ export type Server = {
   name: string;
   ip: string;
   ssh_user: string;
-  ssh_password: string | null;
   ssh_port: number;
-  ssh_key: string | null;
   status: string;
   gpu_count: number;
   gpu_available: number;
@@ -34,30 +32,6 @@ export type Model = {
   vram_override_gb: number | null;
 }
 
-export type ModelLocation = {
-  id: number;
-  model_id: number;
-  server_id: number;
-  path: string;
-  source: string;
-  size_bytes: number | null;
-  verified: boolean;
-  last_seen_at: string | null;
-  updated_at: string | null;
-}
-
-export type GpuEstimate = {
-  model_id: number;
-  server_id: number;
-  needed_vram_gb: number;
-  basis: string;
-  cards: number | null;
-  gpu_memory_gb: number | null;
-  gpu_name?: string | null;
-  fallback_to_field?: number;
-  reason?: string;
-}
-
 export type Deployment = {
   id: number;
   service_name: string;
@@ -68,7 +42,6 @@ export type Deployment = {
   port: number;
   gpus: string;
   status: string;
-  yaml_content: string;
   from_source: string;
   detected_model_name: string;
   // v0.0.3 new fields
@@ -77,7 +50,6 @@ export type Deployment = {
   health_status: string;
   health_reachability?: string;
   health_url: string;
-  api_key: string;
   protocol: string;
   probe_endpoint: string;
   consul_token_source?: string | null;
@@ -101,36 +73,6 @@ export type TemplateInfo = {
     gpu_min: number;
     tags: string[];
   };
-}
-
-export type TransferProgress = {
-  transfer_id: string;
-  model_name: string;
-  source_path: string;
-  target_path: string;
-  total_bytes: number;
-  transferred_bytes: number;
-  total_gb: number;
-  transferred_gb: number;
-  speed_bps: number;
-  speed_mbps: number;
-  percent: number;
-  status: string;
-  error: string;
-}
-
-export type HealthCheckResult = {
-  deploy_id: number;
-  status: string;
-  endpoint: string;
-  service_type: string;
-  protocol: string;
-  response_time_ms: number;
-  status_code: number;
-  error: string;
-  last_check: number;
-  consecutive_failures: number;
-  consecutive_successes: number;
 }
 
 export type DeploymentCurlRuntime = {
@@ -275,6 +217,10 @@ export type AgentActionStatus =
 export type AgentActionType =
   | 'deploy'
   | 'undeploy'
+  | 'clone_deployment'
+  | 'save_snapshot'
+  | 'delete_snapshot'
+  | 'deploy_from_snapshot'
   | 'create_server'
   | 'update_server'
   | 'delete_server'
@@ -304,16 +250,6 @@ export type AgentConversation = {
   status: 'idle' | 'running' | 'error';
   created_at: string | null;
   updated_at: string | null;
-}
-
-export type AgentMessage = {
-  id: number;
-  conversation_id: number;
-  role: 'user' | 'assistant' | 'system' | 'tool';
-  content: string;
-  event_type: string | null;
-  payload: Record<string, unknown> | null;
-  created_at: string | null;
 }
 
 export type AgentAction = {

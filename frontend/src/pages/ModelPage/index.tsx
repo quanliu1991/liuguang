@@ -414,8 +414,8 @@ const ModelPage: React.FC = () => {
                     setGpuEstimates(res.data);
                     const m = models.find((m) => m.id === locationModel.id);
                     if (m && res.data.weight_bytes) {
-                      m.weight_bytes = res.data.weight_bytes;
-                      setModels([...models]);
+                      // 用新对象替换而非直接改引用属性（React 状态不可变约定）
+                      setModels(models.map((x) => x.id === m.id ? { ...x, weight_bytes: res.data.weight_bytes } : x));
                     }
                     message.success(res.data.weight_bytes ? '已实测' : '所有服务器均未找到该模型');
                   } catch (e) {

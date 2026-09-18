@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
@@ -45,7 +45,6 @@ from api.image import (
 from services.deploy_service import (
     run_deployment_async,
     get_deploy_progress,
-    clear_deploy_progress,
 )
 from services.gpu_service import get_gpu_status
 from services.gpu_meta_service import detect_gpu_meta
@@ -68,7 +67,6 @@ from services.curl_generate_service import (
     generate_health_check_url,
 )
 from services.deployment_runtime_service import fetch_runtime_inference_meta
-from services.model_transfer_service import get_transfer, list_transfers
 from services.model_location_service import (
     list_locations,
     upsert_location,
@@ -77,14 +75,12 @@ from services.model_location_service import (
     discover_on_server,
     discover_by_name,
     patch_vram,
-    estimate_gpus,
 )
 from pydantic import BaseModel
 from typing import Optional as _Optional
-import json
-import time
 import asyncio
 import logging
+import shlex
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -111,6 +107,30 @@ def startup():
     app.state.executor = ActionExecutor()
     app.state.session_factory = SessionLocal
     app.state.shutting_down = False
+    # 进程重启恢复：把残留 running 的会话重置为 error（否则重启后永久拒绝新消息）
+    from services.agent.orchestrator import recover_stale_conversations
+    db = SessionLocal()
+    try:
+        recovered = recover_stale_conversations(db)
+        if recovered:
+            logger.info("已恢复 %d 个残留 running 状态的会话（重置为 error）", recovered)
+        # 清理超时 pending 部署：部署线程随进程死掉后 DB 停留 pending，
+        # 前端轮询永远等不到结果；重启时统一落 failed
+        from database.models import Deployment
+        stale_pending = (
+            db.query(Deployment)
+            .filter(Deployment.status == "pending")
+            .all()
+        )
+        for dep in stale_pending:
+            dep.status = "failed"
+        if stale_pending:
+            db.commit()
+            logger.info("已清理 %d 个残留 pending 状态的部署（置为 failed）", len(stale_pending))
+    except Exception as exc:
+        logger.warning("恢复残留会话状态失败（忽略）: %s", exc)
+    finally:
+        db.close()
     from services.scan_scheduler import ScanScheduler
     scheduler = ScanScheduler(app, interval=3600)
     scheduler.start()
@@ -134,13 +154,13 @@ def get_db():
 
 
 # ====== Server API ======
-@app.get("/api/servers")
+@app.get("/api/servers", response_model=list[ServerResponse])
 def list_servers(db: Session = Depends(get_db)):
     servers = get_servers(db)
     return servers
 
 
-@app.get("/api/servers/{server_id}")
+@app.get("/api/servers/{server_id}", response_model=ServerResponse)
 def get_server_detail(server_id: int, db: Session = Depends(get_db)):
     server = get_server(db, server_id)
     if not server:
@@ -148,7 +168,7 @@ def get_server_detail(server_id: int, db: Session = Depends(get_db)):
     return server
 
 
-@app.post("/api/servers")
+@app.post("/api/servers", response_model=ServerResponse)
 def add_server(data: ServerCreate, db: Session = Depends(get_db)):
     try:
         server = create_server(db, data)
@@ -157,7 +177,7 @@ def add_server(data: ServerCreate, db: Session = Depends(get_db)):
     return server
 
 
-@app.put("/api/servers/{server_id}")
+@app.put("/api/servers/{server_id}", response_model=ServerResponse)
 def edit_server(server_id: int, data: ServerUpdate, db: Session = Depends(get_db)):
     try:
         server = update_server(db, server_id, data)
@@ -209,9 +229,12 @@ def server_health_check(server_id: int, db: Session = Depends(get_db)):
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key,
+            port=getattr(server, "ssh_port", None) or 22,
         )
-        exit_code, output, error = ssh.exec_command("echo ok", timeout=10)
-        ssh.close()
+        try:
+            exit_code, output, error = ssh.exec_command("echo ok", timeout=10)
+        finally:
+            ssh.close()
         if exit_code == 0:
             server.status = "online"
             db.commit()
@@ -431,18 +454,6 @@ def model_patch_vram(model_id: int, data: VramPatch, db: Session = Depends(get_d
     }
 
 
-@app.get("/api/models/{model_id}/gpu-estimate")
-def model_gpu_estimate(model_id: int, server_id: int, db: Session = Depends(get_db)):
-    model = get_model(db, model_id)
-    if not model:
-        raise HTTPException(404, "Model not found")
-    from api.server import get_server as _get_server
-    server = _get_server(db, server_id)
-    if not server:
-        raise HTTPException(404, "Server not found")
-    return estimate_gpus(model, server)
-
-
 @app.get("/api/models/{model_id}/gpu-estimates")
 def model_gpu_estimates(model_id: int, refresh: bool = False, db: Session = Depends(get_db)):
     """按所有服务器上的显卡型号分别估算卡数。
@@ -620,6 +631,8 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
             "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
             # 源部署的模型宿主路径前缀，用于把 --chat-template 等子路径重写为新容器内路径
             "source_model_path": payload.get("_source_model_path") or "",
+            # 源部署解析出的额外挂载（overlay 卷）
+            "extra_volumes": payload.get("extra_volumes") or [],
         },
     )
 
@@ -756,6 +769,7 @@ def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Sess
             "vllm_command": payload.get("vllm_command") or [],
             "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
             "source_model_path": payload.get("_source_model_path") or "",
+            "extra_volumes": payload.get("extra_volumes") or [],
         },
     )
     try:
@@ -848,46 +862,57 @@ def remove_image(image_id: int, db: Session = Depends(get_db)):
 
 
 # ====== Deploy Log Streaming API ======
-def generate_deploy_log(deploy_id: int, db_gen: Session):
+def generate_deploy_log(deploy_id: int):
     from api.deploy import get_deployment
     from api.server import get_server
     from services.ssh_service import SSHService
 
-    deploy = get_deployment(db_gen, deploy_id)
-    if not deploy:
-        yield "data: [ERROR] 部署不存在\n\n"
-        return
-
-    server = get_server(db_gen, deploy.server_id)
-    if not server:
-        yield "data: [ERROR] 服务器不存在\n\n"
-        return
-
+    # SSE 生成器在响应阶段才执行，依赖注入的请求级 Session 那时已被 FastAPI 关闭；
+    # 必须自建短生命周期 Session（照抄 agent_routes 的做法）。
+    db_gen = SessionLocal()
+    ssh = None
     try:
+        deploy = get_deployment(db_gen, deploy_id)
+        if not deploy:
+            yield "data: [ERROR] 部署不存在\n\n"
+            return
+
+        server = get_server(db_gen, deploy.server_id)
+        if not server:
+            yield "data: [ERROR] 服务器不存在\n\n"
+            return
+
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key,
+            port=getattr(server, "ssh_port", None) or 22,
         )
         service_name = deploy.service_name
 
         status = ssh.check_container_status(service_name)
         yield f"data: [STATUS] 容器状态: {status}\n\n"
 
-        for line in ssh.exec_command_stream(f"docker logs --follow --tail 10 {service_name}", timeout=600):
+        for line in ssh.exec_command_stream(f"docker logs --follow --tail 10 {shlex.quote(service_name)}", timeout=600):
             yield f"data: {line}\n\n"
             if "Error" in line or "error" in line or "Exception" in line or "failed" in line.lower():
                 yield f"data: [ALERT] {line}\n\n"
-
-        ssh.close()
     except Exception as e:
         yield f"data: [ERROR] {str(e)}\n\n"
+    finally:
+        # GeneratorExit（客户端断开）不会走 except Exception，必须 finally 兜底
+        if ssh is not None:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+        db_gen.close()
 
 
 @app.get("/api/deployments/{deploy_id}/logs")
-def stream_deploy_logs(deploy_id: int, db: Session = Depends(get_db)):
+def stream_deploy_logs(deploy_id: int):
     return StreamingResponse(
-        generate_deploy_log(deploy_id, db),
+        generate_deploy_log(deploy_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
@@ -911,74 +936,6 @@ def get_deployment_progress(deploy_id: int):
     finally:
         db.close()
     return {"step": "none", "message": "", "percent": 0, "status": "pending"}
-
-
-def generate_progress_stream(deploy_id: int):
-    """SSE 生成器: 持续推送部署进度"""
-    timeout_count = 0
-    max_timeout = 600
-
-    while timeout_count < max_timeout:
-        progress = get_deploy_progress(deploy_id)
-        if progress:
-            yield f"data: {json.dumps(progress)}\n\n"
-            if progress["status"] in ("done", "failed"):
-                clear_deploy_progress(deploy_id)
-                break
-        time.sleep(1)
-        timeout_count += 1
-
-
-@app.get("/api/deployments/{deploy_id}/progress/stream")
-def stream_deploy_progress(deploy_id: int):
-    """SSE 部署进度流"""
-    return StreamingResponse(
-        generate_progress_stream(deploy_id),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
-
-# ====== WebSocket: Deploy Progress ======
-@app.websocket("/api/ws/deploy-progress/{deploy_id}")
-async def websocket_deploy_progress(websocket: WebSocket, deploy_id: int):
-    await websocket.accept()
-    try:
-        while True:
-            progress = get_deploy_progress(deploy_id)
-            if progress:
-                await websocket.send_json(progress)
-                if progress["status"] in ("done", "failed"):
-                    clear_deploy_progress(deploy_id)
-                    await websocket.close()
-                    break
-            await asyncio.sleep(0.5)
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
-
-
-# ====== WebSocket: Model Transfer Progress ======
-@app.websocket("/api/ws/transfer-progress/{transfer_id}")
-async def websocket_transfer_progress(websocket: WebSocket, transfer_id: str):
-    await websocket.accept()
-    try:
-        while True:
-            tp = get_transfer(transfer_id)
-            if tp:
-                await websocket.send_json(tp.to_dict())
-                if tp.status in ("done", "failed", "cancelled"):
-                    await websocket.close()
-                    break
-            await asyncio.sleep(0.5)
-    except WebSocketDisconnect:
-        pass
-    except Exception:
-        pass
 
 
 # ====== Template API ======
@@ -1058,7 +1015,11 @@ async def trigger_health_check(deploy_id: int, db: Session = Depends(get_db)):
     protocol = getattr(deploy, "protocol", "http") or "http"
     probe_port = deploy.port
 
-    runtime = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port or 0)
+    # SSH + docker inspect/kubectl 可能耗时数分钟，必须放线程池，
+    # 否则同步调用会挂死整个 asyncio 事件循环（所有请求/SSE 停摆）
+    runtime = await asyncio.to_thread(
+        fetch_runtime_inference_meta, server, deploy.service_name, deploy.port or 0
+    )
     if runtime:
         if runtime.get("model"):
             model_name = runtime["model"]
@@ -1099,9 +1060,15 @@ async def get_probe_status(deploy_id: int):
     return result
 
 
-@app.get("/api/deployments/{deploy_id}/health-all")
+@app.get("/api/deployments/health-all")
 async def get_all_health(db: Session = Depends(get_db)):
-    """获取所有部署的健康状态"""
+    """获取所有部署的健康状态。
+
+    旧路径 POST /api/deployments/{deploy_id}/health-all 有两个问题：
+    1. 前端以 GET 调用 → 405；2. 集合语义放在 {deploy_id} 路径段下，会被
+    /{deploy_id} 数字转换挤占。改为 GET /api/deployments/health-all。
+    """
+    del db
     from services.service_probe_service import get_all_probe_results
     results = await get_all_probe_results()
     return {"results": results}

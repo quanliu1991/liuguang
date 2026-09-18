@@ -111,65 +111,6 @@ class ConsulService:
             logger.warning(f"Consul Token 验证失败: {e}")
             return False
 
-    def register_service(
-        self,
-        consul_host: str,
-        token: str,
-        service_name: str,
-        service_id: str,
-        address: str,
-        port: int,
-        tags: list[str] | None = None,
-        health_check_path: str = "/health",
-    ) -> bool:
-        """Register a service in Consul."""
-        import requests
-
-        try:
-            url = f"http://{consul_host}:{port}/v1/agent/service/register"
-            headers = {"X-Consul-Token": token}
-            payload = {
-                "ID": service_id,
-                "Name": service_name,
-                "Address": address,
-                "Port": port,
-                "Tags": tags or [],
-                "Check": {
-                    "HTTP": f"http://{address}:{port}{health_check_path}",
-                    "Interval": "10s",
-                    "Timeout": "5s",
-                },
-            }
-            resp = requests.put(url, headers=headers, json=payload, timeout=10)
-            if resp.status_code == 200:
-                logger.info(f"Consul 服务注册成功: {service_name}")
-                return True
-            else:
-                logger.error(f"Consul 服务注册失败: {resp.status_code} {resp.text}")
-                return False
-        except Exception as e:
-            logger.error(f"Consul 服务注册异常: {e}")
-            return False
-
-    def deregister_service(
-        self,
-        consul_host: str,
-        token: str,
-        service_id: str,
-        port: int = 8500,
-    ) -> bool:
-        """Deregister a service from Consul."""
-        import requests
-
-        try:
-            url = f"http://{consul_host}:{port}/v1/agent/service/deregister/{service_id}"
-            headers = {"X-Consul-Token": token}
-            resp = requests.put(url, headers=headers, timeout=10)
-            return resp.status_code == 200
-        except Exception as e:
-            logger.error(f"Consul 服务注销异常: {e}")
-            return False
-
     def get_token_source(self, consul_host: str, auto_detect: bool = True) -> tuple[str, str]:
         """Get the Consul token and its source.
 

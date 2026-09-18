@@ -217,6 +217,69 @@ class AgentExecutorTest(unittest.TestCase):
         with self.assertRaises(ActionExecutorError):
             executor.execute(self.db, action.id)
 
+    def test_failed_txn_does_not_stick_in_running(self):
+        """P1 回归：执行函数内部 SQL 失败（session 进 failed 事务态）后，
+        action 必须能落 failed 而非卡 running（PendingRollbackError 连锁）。
+        """
+        from sqlalchemy.exc import OperationalError
+
+        def broken_deploy_fn(db, params):
+            # 模拟 flush 期 SQL 异常：session 进入 failed 状态
+            raise OperationalError("stmt", {}, "boom")
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="k3")
+        executor = ActionExecutor(deploy_fn=broken_deploy_fn, undeploy_fn=lambda db, params: {})
+        with self.assertRaises(ActionExecutorError):
+            executor.execute(self.db, action.id)
+        self.db.refresh(action)
+        self.assertEqual(action.status, "failed")
+        self.assertIn("boom", action.error or "")
+
+    def test_concurrent_claim_is_idempotent(self):
+        """P1 回归：已抢到 running 后，重复 execute 不再二次执行（原子条件更新）。"""
+        calls = []
+
+        def deploy_fn(db, params):
+            calls.append(params)
+            return {"id": 99, "status": "pending"}
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="k4")
+        # 模拟并发：另一个执行器先抢到锁（状态置 running）
+        executor_a = ActionExecutor(deploy_fn=deploy_fn, undeploy_fn=lambda db, params: {})
+        result_a = executor_a.execute(self.db, action.id)
+        self.assertEqual(result_a.status, "succeeded")
+        # succeeded 后再 execute 幂等返回
+        executor_b = ActionExecutor(deploy_fn=deploy_fn, undeploy_fn=lambda db, params: {})
+        result_b = executor_b.execute(self.db, action.id)
+        self.assertEqual(result_b.status, "succeeded")
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,14 @@ function actionTitle(actionType: AgentActionType): string {
       return '模型部署';
     case 'undeploy':
       return '模型下线';
+    case 'clone_deployment':
+      return '克隆部署';
+    case 'save_snapshot':
+      return '保存部署方案';
+    case 'delete_snapshot':
+      return '删除部署方案';
+    case 'deploy_from_snapshot':
+      return '从方案实例化';
     case 'create_server':
       return '新增服务器';
     case 'update_server':
@@ -67,6 +75,7 @@ function isDeleteAction(actionType: AgentActionType): boolean {
     || actionType === 'delete_server'
     || actionType === 'delete_model'
     || actionType === 'delete_image'
+    || actionType === 'delete_snapshot'
   );
 }
 

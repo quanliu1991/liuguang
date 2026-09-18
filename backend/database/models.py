@@ -14,12 +14,28 @@ DATABASE_URL = (
     or "sqlite:///./deploy_platform.db"
 )
 
-# SQLite uses StaticPool for threaded access; pool_size etc are for connection-pooling DBs
+# SQLite Uses StaticPool for threaded access; pool_size etc are for connection-pooling DBs.
+# timeout=30s：并发写（部署后台线程 + 扫描调度 + 请求）下等待锁而非立刻抛
+# "database is locked"；WAL 模式允许读写并发，156 人在线时显著减少锁冲突。
+_connect_args = {"check_same_thread": False}
+if DATABASE_URL.startswith("sqlite"):
+    _connect_args["timeout"] = 30
+
 engine = create_engine(
     DATABASE_URL,
-    connect_args={"check_same_thread": False},
+    connect_args=_connect_args,
     pool_pre_ping=True,
 )
+
+if DATABASE_URL.startswith("sqlite"):
+    from sqlalchemy import event
+
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragma(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
+        cursor.close()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 
@@ -80,6 +96,12 @@ class ModelLocation(Base):
 
 class Deployment(Base):
     __tablename__ = "deployments"
+    # 同一服务器上服务名唯一：create_deployment 的并发冲突兜底靠此索引
+    # （IntegrityError → 409）。create_all 不改既有表，老库由迁移逻辑补建（见 init_db）。
+    __table_args__ = (
+        # 索引名与 init_db 迁移建的 uq_deploy_server_service 保持一致
+        UniqueConstraint("server_id", "service_name", name="uq_deploy_server_service"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     service_name = Column(String(100), nullable=False)
@@ -379,29 +401,11 @@ def init_db():
         # 历史版本里曾通过"重建表"完成迁移——那种做法会丢掉 v0.0.3 新增列，
         # 已改为：保留所有列，仅重建索引（SQLite 不支持直接改约束，但唯一索引可以删建）
         try:
-            result = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='table' AND name='deployments'"))
-            row = result.fetchone()
-            if row and row[0]:
-                schema = row[0]
-                has_old_unique = "UNIQUE (service_name)" in schema or "UNIQUE(service_name)" in schema
-                has_new_unique = "UNIQUE (server_id, service_name)" in schema
-                if has_old_unique and not has_new_unique:
-                    # SQLite: 表内 UNIQUE 约束随表重建才能改，但 SQLite 会把 UNIQUE(col)
-                    # 自动落到 sqlite_autoindex_*，可以用 DROP INDEX 删掉
-                    idx_rows = conn.execute(text(
-                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='deployments'"
-                    )).fetchall()
-                    for (idx_name,) in idx_rows:
-                        if idx_name and idx_name.startswith("sqlite_autoindex"):
-                            continue  # autoindex 不能直接 DROP
-                    # 退化方案：直接建一个 (server_id, service_name) 唯一索引；
-                    # 旧的 UNIQUE(service_name) 自动索引如果还在，重复服务名会被它先挡掉。
-                    # 由于该迁移只发生在升级路径，保守做法是只添加新索引不动旧约束
-                    conn.execute(text(
-                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_deploy_server_service ON deployments(server_id, service_name)"
-                    ))
-                    conn.commit()
-                    logger.info("已为 deployments 添加 (server_id, service_name) 联合唯一索引")
+            # 无条件幂等创建：老库无论带着哪种旧约束，联合唯一索引缺了就补
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_deploy_server_service ON deployments(server_id, service_name)"
+            ))
+            conn.commit()
         except Exception as e:
             logger.warning(f"deployments 唯一索引迁移失败（可能已存在）: {e}")
             conn.rollback()

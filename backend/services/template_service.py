@@ -82,8 +82,12 @@ class TemplateService:
             cat_meta_file = os.path.join(cat_path, "metadata.json")
             cat_meta = None
             if os.path.exists(cat_meta_file):
-                with open(cat_meta_file, "r") as f:
-                    cat_meta = json.load(f)
+                try:
+                    with open(cat_meta_file, "r") as f:
+                        cat_meta = json.load(f)
+                except (json.JSONDecodeError, OSError) as exc:
+                    # 坏 metadata 不能炸启动——跳过该分类的类级元数据，模板级 .meta.json 仍可用
+                    logger.warning(f"分类元数据解析失败，忽略 {cat_meta_file}: {exc}")
 
             for fname in os.listdir(cat_path):
                 if fname.endswith(".yaml.j2") or fname.endswith(".yml.j2"):
@@ -94,8 +98,13 @@ class TemplateService:
                     meta_file = os.path.join(cat_path, f"{template_name}.meta.json")
                     metadata = None
                     if os.path.exists(meta_file):
-                        with open(meta_file, "r") as f:
-                            raw = json.load(f)
+                        try:
+                            with open(meta_file, "r") as f:
+                                raw = json.load(f)
+                        except (json.JSONDecodeError, OSError) as exc:
+                            logger.warning(f"模板元数据解析失败，跳过 {meta_file}: {exc}")
+                            raw = None
+                        if raw is not None:
                             metadata = TemplateMetadata(
                                 name=raw.get("name", template_name),
                                 docker=raw.get("docker", ""),
@@ -151,13 +160,6 @@ class TemplateService:
             if t.name == name or t.metadata.name == name:
                 return t
         return None
-
-    def get_templates_by_type(self, type_: str) -> list[TemplateInfo]:
-        """Filter templates by type."""
-        return [t for t in self._templates if t.metadata.type == type_]
-
-    def get_templates_by_category(self, category: str) -> list[TemplateInfo]:
-        return [t for t in self._templates if t.category == category]
 
     def validate_params(self, template_name: str, params: dict) -> list[str]:
         """Validate deployment parameters against template requirements."""

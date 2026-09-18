@@ -15,6 +15,7 @@ def get_gpu_status(server):
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key,
+            port=getattr(server, "ssh_port", None) or 22,
         )
         exit_code, output, error = ssh.exec_command(
             "nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader"

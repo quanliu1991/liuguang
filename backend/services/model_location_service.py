@@ -5,6 +5,7 @@
 """
 import logging
 import math
+import shlex
 from datetime import datetime
 from typing import Optional
 
@@ -307,7 +308,9 @@ def lookup_locations_by_name(db: Session, name: str):
 
 def _measure_remote_path(ssh: SSHService, path: str) -> Optional[int]:
     """返回远端目录/文件大小（字节）；失败返回 None。"""
-    exit_code, out, _ = ssh.exec_command(f"du -sb {path} 2>/dev/null | head -1 | awk '{{print $1}}'")
+    exit_code, out, _ = ssh.exec_command(
+        f"du -sb {shlex.quote(path)} 2>/dev/null | head -1 | awk '{{print $1}}'"
+    )
     if exit_code != 0 or not out.strip():
         return None
     try:
@@ -324,8 +327,8 @@ def _find_remote_model(ssh: SSHService, model_name: str) -> Optional[str]:
     """
     for search_dir in REMOTE_MODEL_SEARCH_DIRS:
         cmd = (
-            f"find {search_dir} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
-            f"-type d -name '{model_name}' 2>/dev/null | head -1"
+            f"find {shlex.quote(search_dir)} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
+            f"-type d -name {shlex.quote(model_name)} 2>/dev/null | head -1"
         )
         exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
         if exit_code == 0 and output.strip():

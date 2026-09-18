@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Table, Button, Space, Modal, message, Tag, Tooltip, Drawer, Form,
@@ -37,6 +37,17 @@ const DeploymentPlansPage: React.FC = () => {
   const [deploySubmitting, setDeploySubmitting] = useState(false);
   const [deployPreview, setDeployPreview] = useState<DeployPlanPreview | null>(null);
   const [deployForm] = Form.useForm();
+  const deployPreviewSeq = useRef(0);
+  const deployDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      if (deployDebounceRef.current) clearTimeout(deployDebounceRef.current);
+    };
+  }, []);
 
   const fetchData = async () => {
     setLoading(true);
@@ -111,7 +122,8 @@ const DeploymentPlansPage: React.FC = () => {
     setDeployPlan(plan);
     setDeployPreview(null);
     deployForm.resetFields();
-    const other = servers[0];
+    // 默认选第一台在线服务器（离线机器部署必失败）
+    const other = servers.find((s) => s.status === 'online') || servers[0];
     if (other) {
       deployForm.setFieldsValue({ target_server_id: other.id, service_name: '', gpus: '', port: undefined });
       handlePreviewDeploy(plan.id, other.id);
@@ -120,6 +132,8 @@ const DeploymentPlansPage: React.FC = () => {
   };
 
   const handlePreviewDeploy = async (planId: number, targetServerId: number) => {
+    // 请求序号守卫：慢响应晚到不能覆盖新请求的结果
+    const seq = ++deployPreviewSeq.current;
     setDeployLoading(true);
     try {
       const values = deployForm.getFieldsValue();
@@ -129,20 +143,26 @@ const DeploymentPlansPage: React.FC = () => {
         gpus: values.gpus || undefined,
         port: values.port ?? undefined,
       });
+      if (seq !== deployPreviewSeq.current || unmountedRef.current) return;
       setDeployPreview(res.data);
     } catch (e: any) {
+      if (seq !== deployPreviewSeq.current || unmountedRef.current) return;
       message.error(e?.response?.data?.detail || '组装部署参数失败');
       setDeployPreview(null);
     } finally {
-      setDeployLoading(false);
+      if (seq === deployPreviewSeq.current) setDeployLoading(false);
     }
   };
 
   const handleDeployFormChange = () => {
-    const values = deployForm.getFieldsValue();
-    if (values.target_server_id && deployPlan) {
-      handlePreviewDeploy(deployPlan.id, values.target_server_id);
-    }
+    // 300ms 防抖：每个键入字符都触发一次 preview 请求会打爆后端（组装含 DB 查询）
+    if (deployDebounceRef.current) clearTimeout(deployDebounceRef.current);
+    deployDebounceRef.current = setTimeout(() => {
+      const values = deployForm.getFieldsValue();
+      if (values.target_server_id && deployPlan) {
+        handlePreviewDeploy(deployPlan.id, values.target_server_id);
+      }
+    }, 300);
   };
 
   const handleSubmitDeploy = async () => {

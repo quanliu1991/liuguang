@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { AgentConversation, AgentEvent, AgentMessage, AgentPageContext } from '../types';
+import type { AgentConversation, AgentEvent, AgentPageContext } from '../types';
 
 export const AGENT_PANEL_WIDTH_STORAGE_KEY = 'liuguang-agent-panel-width';
 export const AGENT_PANEL_OPEN_STORAGE_KEY = 'liuguang-agent-panel-open';
@@ -37,7 +37,6 @@ type AgentPanelState = {
   panelResizing: boolean;
   conversations: AgentConversation[];
   conversationId: number | null;
-  messages: AgentMessage[];
   events: AgentEvent[];
   sending: boolean;
   lastEventId: number;
@@ -52,7 +51,6 @@ type AgentPanelState = {
   setPanelResizing: (resizing: boolean) => void;
   setConversations: (items: AgentConversation[]) => void;
   setConversationId: (id: number | null) => void;
-  setMessages: (items: AgentMessage[]) => void;
   appendEvents: (items: AgentEvent[]) => void;
   resetEvents: (items?: AgentEvent[]) => void;
   setSending: (sending: boolean) => void;
@@ -69,7 +67,6 @@ export const useAgentPanelStore = create<AgentPanelState>((set) => ({
   panelResizing: false,
   conversations: [],
   conversationId: null,
-  messages: [],
   events: [],
   sending: false,
   lastEventId: 0,
@@ -106,8 +103,7 @@ export const useAgentPanelStore = create<AgentPanelState>((set) => ({
   },
   setPanelResizing: (panelResizing) => set({ panelResizing }),
   setConversations: (conversations) => set({ conversations }),
-  setConversationId: (conversationId) => set({ conversationId, events: [], messages: [], lastEventId: 0 }),
-  setMessages: (messages) => set({ messages }),
+  setConversationId: (conversationId) => set({ conversationId, events: [], lastEventId: 0 }),
   appendEvents: (items) =>
     set((state) => {
       const merged = [...state.events];

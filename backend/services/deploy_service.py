@@ -1,15 +1,13 @@
 import logging
 import os
-import subprocess
-import tarfile
-import tempfile
+import shlex
 import threading
 import uuid
 from datetime import datetime
 from database.models import Deployment
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml
-from services.model_transfer_service import sync_model_rsync, sync_key_files, get_transfer
+from services.model_transfer_service import sync_model_rsync, sync_key_files
 from services.template_service import get_template_service
 from services.curl_generate_service import generate_health_check_url
 from api.deploy import update_deployment_status
@@ -69,8 +67,8 @@ def _search_model_on_server(ssh: SSHService, model_name: str) -> str | None:
     """
     for search_dir in REMOTE_MODEL_SEARCH_DIRS:
         cmd = (
-            f"find {search_dir} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
-            f"-type d -name '{model_name}' 2>/dev/null | head -1"
+            f"find {shlex.quote(search_dir)} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
+            f"-type d -name {shlex.quote(model_name)} 2>/dev/null | head -1"
         )
         exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
         if exit_code == 0:
@@ -113,6 +111,7 @@ def _run_deployment_impl(
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key,
+            port=getattr(server, "ssh_port", None) or 22,
         )
 
         exit_code, output, error = ssh.exec_command(
@@ -134,7 +133,8 @@ def _run_deployment_impl(
         # 2. 校验 Port 是否占用
         set_deploy_progress(deploy_id, "check_port", f"正在检查端口 {port} 是否占用...", 15)
         logger.info(f"[部署 {deploy_id}] 步骤2: 校验 Port {port} 是否占用")
-        exit_code, output, error = ssh.exec_command(f"ss -tlnp | grep :{port}")
+        # 精确匹配行尾端口：裸 grep :{port} 会把 8000 误判到 :18000/:80001
+        exit_code, output, error = ssh.exec_command(f"ss -tlnp | grep -E ':{int(port)}\\s'")
         if exit_code == 0:
             raise RuntimeError(f"Port {port} 已被占用")
 
@@ -154,8 +154,8 @@ def _run_deployment_impl(
             # 部署把空目录挂进容器，vLLM 报 chat_template 不存在等难懂错误。
             # 必须看到至少一个 safetensors / bin / pt 文件才算有效模型目录。
             exit_code, _, _ = ssh.exec_command(
-                f"test -d {registered_loc.path} && "
-                f"find {registered_loc.path} -maxdepth 1 -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' 2>/dev/null | head -1 | grep -q ."
+                f"test -d {shlex.quote(registered_loc.path)} && "
+                f"find {shlex.quote(registered_loc.path)} -maxdepth 1 -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' 2>/dev/null | head -1 | grep -q ."
             )
             if exit_code == 0:
                 remote_model_path = registered_loc.path
@@ -222,7 +222,7 @@ def _run_deployment_impl(
             logger.info(f"[部署 {deploy_id}] 步骤3.5: 同步 key 文件到远程")
             try:
                 remote_key_target = f"{remote_key_dir}"
-                exit_code, output, error = ssh.exec_command(f"mkdir -p {remote_key_target}")
+                exit_code, output, error = ssh.exec_command(f"mkdir -p {shlex.quote(remote_key_target)}")
                 if exit_code != 0:
                     raise RuntimeError(f"创建 key 目录失败: {error}")
 
@@ -491,9 +491,12 @@ def run_deployment_async(
             model = get_model(db_thread, model_id)
             if not server:
                 set_deploy_progress(deploy_id, "failed", "服务器不存在", 100, "failed")
+                # 落库防止 pending 永久卡死（重启后内存进度丢失）
+                update_deployment_status(db_thread, deploy_id, "failed")
                 return
             if not model:
                 set_deploy_progress(deploy_id, "failed", "模型不存在", 100, "failed")
+                update_deployment_status(db_thread, deploy_id, "failed")
                 return
 
             _run_deployment_impl(
@@ -517,40 +520,12 @@ def run_deployment_async(
             )
         except Exception as e:
             set_deploy_progress(deploy_id, "failed", str(e), 100, "failed")
+            try:
+                update_deployment_status(db_thread, deploy_id, "failed")
+            except Exception as db_exc:
+                logger.error("落库失败状态出错 deploy=%s: %s", deploy_id, db_exc)
         finally:
             db_thread.close()
 
     thread = threading.Thread(target=_run, daemon=True)
     thread.start()
-
-
-def run_deployment(
-    db: Session,
-    deploy_id: int,
-    server,
-    model,
-    image: str,
-    port: int,
-    gpus: str,
-    consul_host: str,
-    consul_token: str,
-    service_name: str,
-    template_name: str = "",
-    service_type: str = "chat",
-):
-    """同步执行部署 (兼容旧调用方式, 会报告进度)"""
-    set_deploy_progress(deploy_id, "initializing", "正在初始化部署...", 0)
-    return _run_deployment_impl(
-        db=db,
-        deploy_id=deploy_id,
-        server=server,
-        model=model,
-        image=image,
-        port=port,
-        gpus=gpus,
-        consul_host=consul_host,
-        consul_token=consul_token,
-        service_name=service_name,
-        template_name=template_name,
-        service_type=service_type,
-    )

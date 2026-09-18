@@ -1,11 +1,14 @@
 import axios from 'axios';
 import type { Deployment } from '../types';
 
-const API = axios.create({ baseURL: '/api' });
+const API = axios.create({
+  baseURL: '/api',
+  // 无超时会让挂起的请求堆积（156 人并发下连接池耗尽）；15s 覆盖最慢的健康检查
+  timeout: 15000,
+});
 
 // Servers
 export const getServers = () => API.get('/servers');
-export const getServer = (id: number) => API.get(`/servers/${id}`);
 export const createServer = (data: any) => API.post('/servers', data);
 export const updateServer = (id: number, data: any) => API.put(`/servers/${id}`, data);
 export const deleteServer = (id: number) => API.delete(`/servers/${id}`);
@@ -31,41 +34,16 @@ export interface ModelLocationPayload {
   last_seen_at?: string | null;
   updated_at?: string | null;
 }
-export interface ModelLookupResult {
-  name: string;
-  model: { id: number; name: string; path: string } | null;
-  locations: Array<Omit<ModelLocationPayload, 'last_seen_at' | 'updated_at'>>;
-}
-export interface GpuEstimatePayload {
-  model_id: number;
-  server_id: number;
-  needed_vram_gb: number;
-  basis: string;
-  cards: number | null;
-  gpu_memory_gb: number | null;
-  gpu_name?: string;
-  fallback_to_field?: number;
-  reason?: string;
-}
-export const lookupModelByName = (name: string) =>
-  API.get<ModelLookupResult>('/models/lookup', { params: { name } });
 export const getModelLocations = (modelId: number) =>
   API.get<ModelLocationPayload[]>(`/models/${modelId}/locations`);
 export const createModelLocation = (
   modelId: number,
   data: { server_id: number; path: string; source?: string; size_bytes?: number | null },
 ) => API.post(`/models/${modelId}/locations`, data);
-export const updateModelLocation = (
-  modelId: number,
-  locationId: number,
-  data: { path: string; source?: string; size_bytes?: number | null },
-) => API.put(`/models/${modelId}/locations/${locationId}`, data);
 export const deleteModelLocation = (modelId: number, locationId: number) =>
   API.delete(`/models/${modelId}/locations/${locationId}`);
 export const discoverModelOnServer = (modelId: number, serverId: number) =>
   API.post(`/models/${modelId}/discover`, null, { params: { server_id: serverId } });
-export const discoverModelByName = (name: string) =>
-  API.post('/models/discover-by-name', null, { params: { name } });
 export const patchModelVram = (
   modelId: number,
   data: { weight_bytes?: number | null; vram_overhead_gb?: number | null; vram_override_gb?: number | null },
@@ -96,7 +74,6 @@ export const getModelGpuEstimates = (modelId: number, refresh = false) =>
 
 // Deployments
 export const getDeployments = () => API.get('/deployments');
-export const scanDeployments = () => API.post('/deployments/scan');
 export const scanSingleServer = (serverId: number) => API.post(`/deployments/scan/${serverId}`);
 export const createDeployment = (data: any) => API.post('/deployments', data);
 export const deleteDeployment = (id: number) => API.delete(`/deployments/${id}`);
@@ -173,7 +150,6 @@ export interface DeployPlanPreview extends CloneDeployPreview {
   snapshot_name?: string;
 }
 export const listDeploymentPlans = () => API.get<DeploymentPlan[]>('/deployment-snapshots');
-export const getDeploymentPlan = (id: number) => API.get<DeploymentPlan>(`/deployment-snapshots/${id}`);
 export const saveDeploymentPlan = (req: SavePlanRequest) =>
   API.post<DeploymentPlan>('/deployment-snapshots', req);
 export const deleteDeploymentPlan = (id: number) => API.delete(`/deployment-snapshots/${id}`);
@@ -185,8 +161,6 @@ export const deployFromPlan = (id: number, req: DeployPlanRequest) =>
 // v0.0.3 new deployment APIs
 export const getDeploymentCurl = (id: number) => API.get(`/deployments/${id}/curl`);
 export const triggerHealthCheck = (id: number) => API.post(`/deployments/${id}/health-check`);
-export const getProbeStatus = (id: number) => API.get(`/deployments/${id}/probe`);
-export const getAllHealth = () => API.get('/deployments/health-all');
 
 // Image Versions
 export const getImageVersions = () => API.get('/images');
@@ -199,14 +173,10 @@ export const getDeployLogsUrl = (id: number) => `/api/deployments/${id}/logs`;
 
 // Templates
 export const getTemplates = () => API.get('/templates');
-export const getTemplate = (name: string) => API.get(`/templates/${name}`);
-export const validateTemplate = (name: string, params: any) => API.post(`/templates/${name}/validate`, params);
 
 // Consul
 export const detectConsulAcl = (consulHost: string, consulPort: number = 8500) =>
   API.post('/consul/detect-acl', null, { params: { consul_host: consulHost, consul_port: consulPort } });
-export const validateConsulToken = (consulHost: string, token: string, consulPort: number = 8500) =>
-  API.post('/consul/validate-token', null, { params: { consul_host: consulHost, token, consul_port: consulPort } });
 
 // Digital Twin
 export const getDigitalTwin = () => API.get('/digital-twin');
@@ -218,8 +188,6 @@ export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
 export const getAgentConversations = () => API.get('/agent/conversations');
 export const createAgentConversation = (title = '新对话') => API.post('/agent/conversations', { title });
 export const getAgentConversation = (id: number) => API.get(`/agent/conversations/${id}`);
-export const getAgentMessages = (id: number, afterId = 0) =>
-  API.get(`/agent/conversations/${id}/messages`, { params: { after_id: afterId } });
 export const getAgentEvents = (id: number, afterId = 0) =>
   API.get(`/agent/conversations/${id}/events`, { params: { after_id: afterId } });
 export const sendAgentMessage = (
@@ -239,7 +207,6 @@ export const confirmAgentAction = (actionId: number, confirmToken: string, idemp
   });
 export const cancelAgentAction = (actionId: number) =>
   API.post(`/agent/actions/${actionId}/cancel`, { reason: 'user_cancelled' });
-export const getAgentAction = (actionId: number) => API.get(`/agent/actions/${actionId}`);
 export const getAgentStreamUrl = (id: number, afterId = 0) =>
   `/api/agent/conversations/${id}/stream?after_id=${afterId}`;
 

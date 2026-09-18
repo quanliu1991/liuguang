@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import shlex
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from database.models import Deployment, Model
@@ -43,7 +44,7 @@ def scan_server_containers(db: Session, server) -> dict:
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key or None,
-            port=server.ssh_port,
+            port=server.ssh_port or 22,
         )
 
         # Step 1: Get GPU processes via nvidia-smi
@@ -222,13 +223,13 @@ def _cleanup_missing_deployments(
     inspect 抛异常（SSH 抖动）→ 本轮跳过该条，避免误删。
     nvidia-smi 失败时调用方不会走进这里。
 
-    阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD 默认 1（确认即删）。
-    设为 2+ 可改回「先标 stopped 再等 N 个周期」。
+    阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD 默认 2（标 stopped 后再等一个周期确认）。
+    设为 1 可改回「确认即删」；3+ 更保守。
     LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭删除前落库。
 
     返回 {"removed": N, "marked_stopped": N}
     """
-    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "1"))
+    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "2"))
     auto_snapshot = os.environ.get("LIUGUANG_SNAPSHOT_ON_DELETE", "1") != "0"
 
     out = {"removed": 0, "marked_stopped": 0}
@@ -237,6 +238,21 @@ def _cleanup_missing_deployments(
         Deployment.server_id == server.id,
         Deployment.status != "pending",
     ).all()
+
+    def _containerd_alive(service_name: str) -> bool:
+        """crictl 再确认：containerd/K8s 容器不在 docker ps 里，docker inspect
+        会误判为已死；用 crictl ps --name 确认（无 crictl 的环境命令失败返回 False）。
+        """
+        if ssh is None:
+            return False
+        try:
+            exit_code, cout, _ = ssh.exec_command(
+                f"crictl ps --state Running --name {shlex.quote(service_name)} -q 2>/dev/null | head -1",
+                timeout=15,
+            )
+            return exit_code == 0 and bool(cout.strip())
+        except Exception:
+            return False
 
     for dep in all_deploys:
         alive = dep.service_name in found_container_names
@@ -251,6 +267,9 @@ def _cleanup_missing_deployments(
                 logger.warning(
                     f"[autoclean] inspect {dep.service_name} 失败，本轮跳过: {inspect_exc}"
                 )
+
+        if not alive and not inspect_uncertain and _containerd_alive(dep.service_name):
+            alive = True
 
         if alive:
             if (dep.missing_count or 0) > 0:

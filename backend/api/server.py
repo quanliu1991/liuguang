@@ -127,37 +127,37 @@ def auto_setup_server(db: Session, server_id: int, password: str, port: int = 22
         port=port,
         timeout=10,
     )
+    try:
+        # 2. 获取目标服务器私钥
+        private_key = None
+        for key_file in ["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]:
+            stdin, stdout, stderr = client.exec_command(f"cat {key_file}")
+            key_content = stdout.read().decode("utf-8").strip()
+            if key_content and "PRIVATE KEY" in key_content:
+                private_key = key_content
+                break
 
-    # 2. 获取目标服务器私钥
-    private_key = None
-    for key_file in ["~/.ssh/id_ed25519", "~/.ssh/id_rsa"]:
-        stdin, stdout, stderr = client.exec_command(f"cat {key_file}")
-        key_content = stdout.read().decode("utf-8").strip()
-        if key_content and "PRIVATE KEY" in key_content:
-            private_key = key_content
-            break
+        if not private_key:
+            # 如果目标服务器没有密钥，生成一个
+            client.exec_command("ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' -q")
+            stdin, stdout, stderr = client.exec_command("cat ~/.ssh/id_ed25519")
+            private_key = stdout.read().decode("utf-8").strip()
 
-    if not private_key:
-        # 如果目标服务器没有密钥，生成一个
-        client.exec_command("ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519 -N '' -q")
-        stdin, stdout, stderr = client.exec_command("cat ~/.ssh/id_ed25519")
-        private_key = stdout.read().decode("utf-8").strip()
+        # 3. 获取主服务器的公钥
+        main_public_key = None
+        for key_file in ["~/.ssh/id_ed25519.pub", "~/.ssh/id_rsa.pub"]:
+            if os.path.exists(os.path.expanduser(key_file)):
+                with open(os.path.expanduser(key_file), "r") as f:
+                    main_public_key = f.read().strip()
+                break
 
-    # 3. 获取主服务器的公钥
-    main_public_key = None
-    for key_file in ["~/.ssh/id_ed25519.pub", "~/.ssh/id_rsa.pub"]:
-        if os.path.exists(os.path.expanduser(key_file)):
-            with open(os.path.expanduser(key_file), "r") as f:
-                main_public_key = f.read().strip()
-            break
-
-    if main_public_key:
-        # 4. 将主服务器公钥添加到目标服务器
-        client.exec_command(f"mkdir -p ~/.ssh && chmod 700 ~/.ssh")
-        stdin, stdout, stderr = client.exec_command(f"grep -qF '{main_public_key}' ~/.ssh/authorized_keys || echo '{main_public_key}' >> ~/.ssh/authorized_keys")
-        client.exec_command("chmod 600 ~/.ssh/authorized_keys")
-
-    client.close()
+        if main_public_key:
+            # 4. 将主服务器公钥添加到目标服务器
+            client.exec_command(f"mkdir -p ~/.ssh && chmod 700 ~/.ssh")
+            stdin, stdout, stderr = client.exec_command(f"grep -qF '{main_public_key}' ~/.ssh/authorized_keys || echo '{main_public_key}' >> ~/.ssh/authorized_keys")
+            client.exec_command("chmod 600 ~/.ssh/authorized_keys")
+    finally:
+        client.close()
 
     # 5. 更新服务器信息
     server.ssh_key = private_key
@@ -181,7 +181,7 @@ def _detect_gpu_count(server, private_key):
             host=server.ip,
             username=server.ssh_user,
             key_content=private_key,
-            port=server.ssh_port,
+            port=server.ssh_port or 22,
         )
         exit_code, output, error = ssh.exec_command("nvidia-smi -L | wc -l")
         ssh.close()

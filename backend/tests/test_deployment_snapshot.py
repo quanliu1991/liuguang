@@ -403,5 +403,102 @@ class SnapshotExtraVolumesTest(unittest.TestCase):
         self.assertEqual(payload["extra_env"].get("VLLM_BATCH_INVARIANT"), "1")
 
 
+class ProposalParamsContractTest(unittest.TestCase):
+    """P0 回归：克隆/方案实例化提案必须携带 vLLM 关键参数（两头契约）。
+
+    背景：prepare_clone_deployment / prepare_deploy_from_snapshot 曾只带 extra_env，
+    丢失 vllm_command / is_vllm_serve_style / extra_volumes / _source_model_path，
+    导致 executor 端恒取默认值——vllm serve 风格镜像克隆必然 unrecognized arguments，
+    overlay 挂载静默丢失。
+    """
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80")
+        self.db.add(self.model)
+        src_srv = Server(name="src", ip="1.1.1.1", ssh_user="root")
+        tgt_srv = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add_all([self.model, src_srv, tgt_srv])
+        self.db.commit()
+        for x in (self.model, src_srv, tgt_srv):
+            self.db.refresh(x)
+        self.src_srv, self.tgt_srv = src_srv, tgt_srv
+        # 带 overlay 挂载与 BI env 的源部署（同 SnapshotExtraVolumesTest）
+        self.deploy = _make_source_deploy(self.db, self.model.id, src_srv.id)
+        info = json.loads(self.deploy.yaml_content)
+        info["mounts"] = [
+            {"Source": "/home/zhaoyu/models/qwen36_35b/hf_step80",
+             "Destination": "/workspace/qwen36_35b", "Mode": "ro"},
+            {"Source": "/home/vllm_BI/overlay/v1/core/sched/scheduler.py",
+             "Destination": "/usr/local/lib/python3.12/dist-packages/vllm/v1/core/sched/scheduler.py",
+             "Mode": "ro"},
+        ]
+        info["env"] = ["PATH=/usr/bin", "VLLM_BATCH_INVARIANT=1"]
+        self.deploy.yaml_content = json.dumps(info, ensure_ascii=False)
+        self.db.add(ModelLocation(model_id=self.model.id, server_id=tgt_srv.id, path="/data/qwen36_35b"))
+        self.db.commit()
+
+    def test_prepare_clone_deployment_carries_vllm_params(self):
+        """克隆提案 params 必须包含 executor 消费的全部 vLLM 键。"""
+        from services.agent.tools.registry import invoke_tool
+        result = invoke_tool(self.db, "prepare_clone_deployment", {
+            "deployment_id": self.deploy.id,
+            "target_server_id": self.tgt_srv.id,
+            "gpus": "4,5", "port": 29000,
+        })
+        self.assertEqual(result["action_type"], "clone_deployment")
+        p = result["params"]
+        self.assertIn("vllm_command", p)
+        self.assertIn("is_vllm_serve_style", p)
+        self.assertIn("extra_volumes", p)
+        self.assertIn("_source_model_path", p)
+        # overlay 挂载必须出现在提案参数里（否则克隆后行为与原部署不一致）
+        overlay = [v for v in p["extra_volumes"] if "vllm_BI/overlay" in v]
+        self.assertEqual(len(overlay), 1)
+        self.assertEqual(p["_source_model_path"], "/home/zhaoyu/models/qwen36_35b/hf_step80")
+
+    def test_prepare_deploy_from_snapshot_carries_vllm_params(self):
+        """方案实例化提案同样必须携带 vLLM 键。"""
+        from services.agent.tools.registry import invoke_tool
+        from services.deployment_snapshot_service import save_snapshot
+        snap = save_snapshot(self.db, self.deploy)
+        result = invoke_tool(self.db, "prepare_deploy_from_snapshot", {
+            "snapshot_id": snap.id,
+            "target_server_id": self.tgt_srv.id,
+            "gpus": "4,5", "port": 29000,
+        })
+        self.assertEqual(result["action_type"], "deploy_from_snapshot")
+        p = result["params"]
+        self.assertIn("vllm_command", p)
+        self.assertIn("is_vllm_serve_style", p)
+        self.assertIn("extra_volumes", p)
+        self.assertIn("_source_model_path", p)
+        overlay = [v for v in p["extra_volumes"] if "vllm_BI/overlay" in v]
+        self.assertEqual(len(overlay), 1)
+
+    def test_new_action_types_accepted_by_propose_action(self):
+        """clone/save/delete/deploy_from_snapshot 四类动作类型必须能通过提案校验。"""
+        from api.agent import propose_action
+        from database.models import AgentConversation
+        conv = AgentConversation(title="t", status="idle")
+        self.db.add(conv)
+        self.db.commit()
+        self.db.refresh(conv)
+        for action_type in (
+            "clone_deployment",
+            "save_snapshot",
+            "delete_snapshot",
+            "deploy_from_snapshot",
+        ):
+            action, _token = propose_action(
+                self.db,
+                conversation_id=conv.id,
+                action_type=action_type,
+                params={"k": "v"},
+                warnings=[],
+            )
+            self.assertEqual(action.action_type, action_type, action_type)
+
+
 if __name__ == "__main__":
     unittest.main()

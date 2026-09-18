@@ -75,7 +75,12 @@ const ServerPage: React.FC = () => {
   const handleHealthCheck = async (id: number) => {
     try {
       const res = await serverHealthCheck(id);
-      message.success(res.data.message);
+      // 后端 offline 时仍返回 200 + status:offline，须按状态分流提示
+      if (res.data.status === 'offline') {
+        message.warning(res.data.message || '服务器连接异常');
+      } else {
+        message.success(res.data.message);
+      }
       fetchServers();
     } catch (e: any) {
       message.error(e.response?.data?.detail || '健康检查失败');

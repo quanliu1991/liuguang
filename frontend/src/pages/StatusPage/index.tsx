@@ -109,7 +109,7 @@ const StatusPage: React.FC = () => {
                   background: 'rgba(255,255,255,0.9)',
                   boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
                 }}
-                bodyStyle={{ padding: '24px' }}
+                styles={{ body: { padding: '24px' } }}
               >
                 <div className="flex items-center justify-between">
                   <div>
@@ -146,7 +146,7 @@ const StatusPage: React.FC = () => {
             background: 'rgba(255,255,255,0.9)',
             boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
           }}
-          bodyStyle={{ padding: '32px' }}
+          styles={{ body: { padding: '32px' } }}
         >
           <div className="flex items-center gap-2 mb-6">
             <Clock size={18} className="text-text-muted" />

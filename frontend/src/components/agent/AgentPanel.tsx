@@ -86,11 +86,16 @@ export default function AgentPanel() {
 
   useEffect(() => {
     if (!conversationId) return;
+    let cancelled = false;
     void getAgentConversation(conversationId)
       .then((res) => {
-        resetEvents(res.data.events || []);
+        // 会话切换竞态守卫：慢响应晚到不能覆盖已切走的事件列表
+        if (!cancelled) resetEvents(res.data.events || []);
       })
       .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
   }, [conversationId, resetEvents]);
 
   const lastEventIdRef = useRef(0);
@@ -101,6 +106,9 @@ export default function AgentPanel() {
     let cancelled = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
+    // 指数退避重连：固定 1.2s 重连在服务端长时间不可用时产生连接风暴
+    let backoffMs = 1200;
+    const maxBackoffMs = 30000;
 
     const pollOnce = () => {
       void getAgentEvents(conversationId, lastEventIdRef.current)
@@ -114,6 +122,9 @@ export default function AgentPanel() {
       if (cancelled) return;
       source?.close();
       source = new EventSource(getAgentStreamUrl(conversationId, lastEventIdRef.current));
+      source.onopen = () => {
+        backoffMs = 1200; // 连接成功后重置退避
+      };
       source.onmessage = (message) => {
         try {
           const parsed = JSON.parse(message.data) as AgentEvent;
@@ -127,7 +138,8 @@ export default function AgentPanel() {
         source = null;
         pollOnce();
         if (!cancelled) {
-          reconnectTimer = window.setTimeout(connect, 1200);
+          reconnectTimer = window.setTimeout(connect, backoffMs);
+          backoffMs = Math.min(backoffMs * 2, maxBackoffMs);
         }
       };
     };

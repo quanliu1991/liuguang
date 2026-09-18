@@ -54,6 +54,17 @@ class DeployResponse(BaseModel):
         from_attributes = True
 
 
+# 列表接口输出白名单：不含 api_key / yaml_content / extra_env / consul_* 等敏感或大字段。
+# 前端 curl 功能经 /api/deployments/{id}/curl 单点获取，不依赖列表里的 api_key。
+_LIST_FIELDS = (
+    "id", "service_name", "server_id", "model_id", "model_name",
+    "image", "port", "gpus", "status", "from_source",
+    "detected_model_name", "template_name", "service_type",
+    "health_status", "health_reachability", "health_url",
+    "protocol", "probe_endpoint", "created_at",
+)
+
+
 def get_deployments(db: Session):
     rows = (
         db.query(Deployment, Model.name.label("model_name"))
@@ -62,11 +73,8 @@ def get_deployments(db: Session):
     )
     results = []
     for deploy, model_name in rows:
-        d = {
-            c.name: getattr(deploy, c.name)
-            for c in deploy.__table__.columns
-        }
-        d["model_name"] = model_name or ""
+        d = {name: getattr(deploy, name, None) for name in _LIST_FIELDS}
+        d["model_name"] = model_name or deploy.model_name or ""
         d["service_type"] = effective_service_type_for_deploy(
             d.get("service_type"),
             d.get("image"),

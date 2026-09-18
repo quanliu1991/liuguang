@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from database.models import ImageVersion
 from pydantic import BaseModel
 from datetime import datetime
+from typing import Optional
 
 
 class ImageVersionCreate(BaseModel):
@@ -13,10 +14,10 @@ class ImageVersionCreate(BaseModel):
 
 
 class ImageVersionUpdate(BaseModel):
-    name: str = None
-    version: str = None
-    image_url: str = None
-    is_latest: bool = None
+    name: Optional[str] = None
+    version: Optional[str] = None
+    image_url: Optional[str] = None
+    is_latest: Optional[bool] = None
 
 
 class ImageVersionResponse(BaseModel):
@@ -41,7 +42,8 @@ def get_image_version(db: Session, version_id: int):
 
 def create_image_version(db: Session, data: ImageVersionCreate):
     if data.is_latest:
-        db.query(ImageVersion).update({ImageVersion.is_latest: 0})
+        # 只清同名镜像的 latest（每个 name 一个 latest），不能全局清零
+        db.query(ImageVersion).filter(ImageVersion.name == data.name).update({ImageVersion.is_latest: 0})
     version = ImageVersion(**data.model_dump())
     db.add(version)
     try:
@@ -58,7 +60,11 @@ def update_image_version(db: Session, version_id: int, data: ImageVersionUpdate)
     if not version:
         return None
     if data.is_latest:
-        db.query(ImageVersion).filter(ImageVersion.id != version_id).update({ImageVersion.is_latest: 0})
+        # 只清同名镜像的 latest（不含自身），其他镜像名的 latest 不受影响
+        db.query(ImageVersion).filter(
+            ImageVersion.id != version_id,
+            ImageVersion.name == (data.name if data.name is not None else version.name),
+        ).update({ImageVersion.is_latest: 0})
     for key, value in data.model_dump(exclude_unset=True).items():
         setattr(version, key, value)
     try:

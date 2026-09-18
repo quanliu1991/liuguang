@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import subprocess
 import threading
 import time
@@ -73,11 +74,6 @@ def cancel_transfer(transfer_id: str) -> bool:
         return False
 
 
-def list_transfers() -> list[dict]:
-    with _state_lock:
-        return [tp.to_dict() for tp in _transfer_state.values()]
-
-
 def _get_dir_size(path: str) -> int:
     """Get total size of a directory in bytes."""
     total = 0
@@ -122,11 +118,11 @@ def _ensure_rsync_installed(host: str, user: str, key_content: str, port: int = 
     """Check if rsync is available on remote server, attempt install if not."""
     from services.ssh_service import SSHService
 
+    ssh = None
     try:
         ssh = SSHService(host=host, username=user, key_content=key_content, port=port)
         exit_code, output, _ = ssh.exec_command("which rsync 2>/dev/null")
         if exit_code == 0 and output.strip():
-            ssh.close()
             return True
 
         # Try to install rsync
@@ -139,14 +135,15 @@ def _ensure_rsync_installed(host: str, user: str, key_content: str, port: int = 
             exit_code, _, _ = ssh.exec_command(cmd, timeout=120)
             if exit_code == 0:
                 logger.info("rsync 安装成功")
-                ssh.close()
                 return True
 
-        ssh.close()
         return False
     except Exception as e:
         logger.error(f"rsync 检查/安装失败: {e}")
         return False
+    finally:
+        if ssh is not None:
+            ssh.close()
 
 
 def sync_model_rsync(
@@ -205,18 +202,26 @@ def sync_model_rsync(
     try:
         os.chmod(key_file, 0o600)
 
-        rsync_cmd = (
-            f"rsync -avz --info=progress2 --partial --timeout=3600 "
-            f"-e 'ssh -p {ssh_port} -i {key_file} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null' "
-            f"{local_path}/ "
-            f"{remote_user}@{remote_host}:{remote_path}/"
+        # 列表参数 + shell=False：local_path/remote_path 来自用户可控的 Model.path，
+        # 拼接 shell 字符串会被注入任意命令；作为独立 argv 传递则仅是路径字面量。
+        # rsync 的 -e 选项值是一个完整 argv（rsync 内部不再走 shell），ssh 选项在此内联。
+        ssh_options = (
+            f"ssh -p {int(ssh_port)} -i {shlex.quote(key_file)} "
+            f"-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         )
+        rsync_cmd = [
+            "rsync", "-avz", "--info=progress2", "--partial", "--timeout=3600",
+            "-e", ssh_options,
+            f"{local_path}/",
+            f"{remote_user}@{remote_host}:{remote_path}/",
+        ]
 
-        logger.info(f"[Transfer {transfer_id}] rsync 命令: {rsync_cmd}")
+        logger.info(
+            f"[Transfer {transfer_id}] rsync 命令: {' '.join(rsync_cmd)}"
+        )
 
         process = subprocess.Popen(
             rsync_cmd,
-            shell=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -294,7 +299,7 @@ def _sync_model_scp(
 
     try:
         ssh = SSHService(host=remote_host, username=remote_user, key_content=remote_key_content, port=ssh_port)
-        ssh.exec_command(f"mkdir -p {remote_path}")
+        ssh.exec_command(f"mkdir -p {shlex.quote(remote_path)}")
 
         transferred = 0
         total_files = 0
@@ -307,7 +312,7 @@ def _sync_model_scp(
             rel_dir = os.path.relpath(dirpath, local_path)
             remote_dir = remote_path if rel_dir == "." else f"{remote_path}/{rel_dir}"
 
-            ssh.exec_command(f"mkdir -p {remote_dir}")
+            ssh.exec_command(f"mkdir -p {shlex.quote(remote_dir)}")
 
             for f in filenames:
                 local_file = os.path.join(dirpath, f)
@@ -345,6 +350,11 @@ def _sync_model_scp(
         tp.finished_at = time.time()
         set_transfer(transfer_id, tp)
         logger.error(f"[Transfer {transfer_id}] SCP 同步失败: {e}")
+    finally:
+        try:
+            ssh.close()
+        except Exception:
+            pass
 
     return tp
 
@@ -365,7 +375,7 @@ def sync_key_files(
 
     ssh = SSHService(host=remote_host, username=remote_user, key_content=remote_key_content, port=ssh_port)
     try:
-        ssh.exec_command(f"mkdir -p {remote_key_dir}")
+        ssh.exec_command(f"mkdir -p {shlex.quote(remote_key_dir)}")
         if os.path.isfile(local_key_path):
             ssh.upload_file(local_key_path, f"{remote_key_dir}/{os.path.basename(local_key_path)}")
         elif os.path.isdir(local_key_path):

@@ -2,12 +2,17 @@ from __future__ import annotations
 
 from typing import Any
 
-from services.agent.redaction import SECRET_KEYS, redact_value
+from services.agent.redaction import SECRET_KEY_STEMS, redact_value
 
 ALLOWED_CONTEXT_KEYS = {"route", "selected_ids", "selected_label", "public_status", "title"}
 
 # 人类可读的选中标签上限：防止超长文本把 prompt 撑爆，也便于存储
 MAX_SELECTED_LABEL_CHARS = 200
+
+
+def _is_secret_key(key: str) -> bool:
+    key_lower = str(key).lower()
+    return any(stem in key_lower for stem in SECRET_KEY_STEMS)
 
 
 def sanitize_page_context(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -30,7 +35,7 @@ def sanitize_page_context(raw: dict[str, Any] | None) -> dict[str, Any]:
             nested = {
                 nested_key: nested_value
                 for nested_key, nested_value in value.items()
-                if str(nested_key).lower() not in SECRET_KEYS
+                if not _is_secret_key(nested_key)
             }
             cleaned[key] = redact_value(nested)
         else:

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { getDigitalTwin } from '../../api';
 import { useDigitalTwinStore } from '../../stores/digitalTwinStore';
@@ -24,8 +24,12 @@ export default function DigitalTwinPage() {
 
   const [allAlerts, setAllAlerts] = useState<FragmentAlert[]>([]);
   const [allSuggestions, setAllSuggestions] = useState<ScheduleSuggestion[]>([]);
+  const fetchInFlight = useRef(false);
 
   const fetchData = useCallback(async () => {
+    // 防重叠：上一轮 SSH 采集（可达 30s+）未完成时跳过本轮，避免请求堆叠
+    if (fetchInFlight.current) return;
+    fetchInFlight.current = true;
     setLoading(true);
     try {
       const res = await getDigitalTwin();
@@ -37,11 +41,13 @@ export default function DigitalTwinPage() {
       // error handled silently
     }
     setLoading(false);
+    fetchInFlight.current = false;
   }, [setLoading, setTwinData, setSummary]);
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, 3000);
+    // 后端缓存 TTL=10s；3s 轮询在 SSH 采集慢时堆叠请求，改 10s 对齐缓存
+    const interval = setInterval(fetchData, 10000);
     return () => clearInterval(interval);
   }, [fetchData]);
 

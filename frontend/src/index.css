@@ -1,5 +1,10 @@
 @import "tailwindcss";
 
+/* Tailwind v4 不会自动加载 v3 格式的 tailwind.config.js；
+   显式 @config 挂载主题（colors/width/boxShadow 等 extend 定义），
+   否则 w-sidebar / text-primary / shadow-card 等类在生产构建中缺失。 */
+@config "../tailwind.config.js";
+
 @layer base {
   body {
     margin: 0;

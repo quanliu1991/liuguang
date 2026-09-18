@@ -47,9 +47,10 @@ def main() -> None:
         raw = raw.strip()
         if not raw:
             continue
-        request = json.loads(raw)
-        req_id = request.get("id")
+        req_id = None
         try:
+            request = json.loads(raw)
+            req_id = request.get("id") if isinstance(request, dict) else None
             result = _handle(request.get("method"), request.get("params") or {})
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": result}) + "\n")
         except Exception as exc:

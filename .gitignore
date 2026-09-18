@@ -39,3 +39,7 @@ backend/config/agent_llm.local.json
 # OS
 .DS_Store
 Thumbs.db
+
+# SQLite WAL
+*.db-shm
+*.db-wal

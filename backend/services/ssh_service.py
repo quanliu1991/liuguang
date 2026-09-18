@@ -114,22 +114,11 @@ class SSHService:
         except Exception as e:
             yield f"[ERROR] 执行命令失败: {str(e)}"
 
-    def get_container_logs(self, service_name, tail=100):
-        """获取容器日志"""
-        try:
-            stdin, stdout, stderr = self.client.exec_command(f"docker logs --tail {tail} {service_name}")
-            exit_code = stdout.channel.recv_exit_status()
-            output = stdout.read().decode("utf-8", errors="replace")
-            error = stderr.read().decode("utf-8", errors="replace")
-            return exit_code, output, error
-        except Exception as e:
-            return -1, "", str(e)
-
     def check_container_status(self, service_name):
         """检查容器运行状态"""
         try:
             stdin, stdout, stderr = self.client.exec_command(
-                f"docker inspect {service_name} --format='{{{{.State.Status}}}}'"
+                f"docker inspect {shlex.quote(service_name)} --format='{{{{.State.Status}}}}'"
             )
             exit_code = stdout.channel.recv_exit_status()
             status = stdout.read().decode("utf-8", errors="replace").strip().strip("'")
@@ -335,11 +324,6 @@ class SSHService:
             return crictl_out.strip() or None
         except Exception:
             return None
-
-    def get_pid_container(self, pid):
-        """通过 PID 查找所属的容器名称 (兼容旧接口)"""
-        info = self.get_pid_container_info(pid)
-        return info["name"] if info else None
 
     def inspect_k8s_container(self, container_id):
         """检查 K8s containerd 容器的配置信息
@@ -1024,7 +1008,7 @@ class SSHService:
     def inspect_container(self, container_name):
         """获取容器完整配置信息 (docker inspect)"""
         try:
-            cmd = f"docker inspect {container_name}"
+            cmd = f"docker inspect {shlex.quote(container_name)}"
             exit_code, output, error = self.exec_command(cmd)
             if exit_code != 0:
                 logger.error(f"docker inspect 执行失败: {error}")

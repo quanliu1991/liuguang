@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import shlex
 from datetime import datetime
 from typing import Any, Callable
 
@@ -13,9 +14,9 @@ from api.deploy import DeployCreate, create_deployment, delete_deployment, get_d
 from api.image import ImageVersionCreate, ImageVersionUpdate, create_image_version, delete_image_version, update_image_version
 from api.model import ModelCreate, ModelUpdate, create_model, delete_model, update_model
 from api.server import ServerCreate, ServerUpdate, create_server, delete_server, get_server, update_server
+from database.models import AgentAction
 from services.agent.constants import UNDEPLOY_RISK_WARNING
 from services.agent.redaction import redact_value
-from services.agent.state_machine import InvalidActionTransition
 from services.deploy_service import run_deployment_async
 from services.ssh_service import SSHService
 
@@ -88,8 +89,9 @@ def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
                 host=server.ip,
                 username=server.ssh_user,
                 key_content=server.ssh_key,
+                port=getattr(server, "ssh_port", None) or 22,
             )
-            exit_code, _output, error = ssh.exec_command(f"docker rm -f {deploy.service_name}")
+            exit_code, _output, error = ssh.exec_command(f"docker rm -f {shlex.quote(deploy.service_name)}")
             ssh.close()
             remote_deleted = exit_code == 0
             if not remote_deleted:
@@ -155,6 +157,7 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
             "vllm_command": params.get("vllm_command") or [],
             "is_vllm_serve_style": bool(params.get("is_vllm_serve_style")),
             "source_model_path": params.get("_source_model_path") or "",
+            "extra_volumes": params.get("extra_volumes") or [],
         },
     )
     try:
@@ -245,6 +248,7 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
             "vllm_command": params.get("vllm_command") or [],
             "is_vllm_serve_style": bool(params.get("is_vllm_serve_style")),
             "source_model_path": params.get("_source_model_path") or "",
+            "extra_volumes": params.get("extra_volumes") or [],
         },
     )
     try:
@@ -352,6 +356,12 @@ def execute_create_model(db: Session, params: dict[str, Any]) -> dict[str, Any]:
                 db.commit()
                 db.refresh(model)
         except Exception as exc:
+            # upsert 失败后 session 可能处于 failed 事务状态，rollback 防止
+            # 后续 mark_action_status 的 commit 抛 PendingRollbackError
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.warning("登记 ModelLocation 失败 model=%s loc=%s: %s", model.id, loc, exc)
     return {
         "id": model.id,
@@ -475,12 +485,23 @@ class ActionExecutor:
             raise ActionExecutorError("action params hash mismatch")
         if action.id in self._locks:
             return action
+        # 原子抢锁：条件 UPDATE（WHERE status='confirmed'）检查 rowcount，
+        # 多 worker / 多线程并发确认时只有一个能进入执行，其余直接返回。
+        # 进程内 _locks 只作同进程快速去重，不再承担跨请求互斥。
+        claimed = (
+            db.query(AgentAction)
+            .filter(AgentAction.id == action.id, AgentAction.status == "confirmed")
+            .update(
+                {AgentAction.status: "running", AgentAction.updated_at: datetime.utcnow()},
+                synchronize_session=False,
+            )
+        )
+        db.commit()
+        if not claimed:
+            # 已被并发请求抢走（或状态已迁移），幂等返回当前记录
+            return get_action(db, action_id) or action
         self._locks.add(action.id)
         try:
-            try:
-                action = mark_action_status(db, action.id, "running")
-            except InvalidActionTransition as exc:
-                raise ActionExecutorError(str(exc)) from exc
             params = json.loads(action.params_json)
             if action.action_type == "deploy":
                 result = self.deploy_fn(db, params)
@@ -519,16 +540,26 @@ class ActionExecutor:
             )
             return action
         except Exception as exc:
-            mark_action_status(db, action_id, "failed", error=str(exc))
-            write_audit(
-                db,
-                event="action.failed",
-                conversation_id=action.conversation_id,
-                action_id=action_id,
-                actor="system",
-                summary={"error": str(exc)},
-                status="failed",
-            )
+            # session 可能已处于 failed 事务状态（flush 期 IntegrityError 等），
+            # 不 rollback 的话下面 mark_action_status 的 commit 会抛 PendingRollbackError，
+            # 导致 action 永久卡 running
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            try:
+                mark_action_status(db, action_id, "failed", error=str(exc))
+                write_audit(
+                    db,
+                    event="action.failed",
+                    conversation_id=action.conversation_id,
+                    action_id=action_id,
+                    actor="system",
+                    summary={"error": str(exc)},
+                    status="failed",
+                )
+            except Exception as mark_exc:
+                logger.error("标记 action %s 失败状态时出错: %s", action_id, mark_exc)
             if isinstance(exc, ActionExecutorError):
                 raise
             raise ActionExecutorError(str(exc)) from exc

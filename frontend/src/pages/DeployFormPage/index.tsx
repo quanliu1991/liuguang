@@ -5,6 +5,7 @@ import { Rocket, FileText, Terminal, Cpu, Server as ServerIcon, Layers, CheckCir
 import { getServers, getModels, getDeployments, createDeployment, getServerGpuStatus, getImageVersions, getDeployProgress, getDeployYaml, getDeployLogsUrl, getTemplates, getDeploymentCurl, triggerHealthCheck, detectConsulAcl, getModelLocations, getModelGpuEstimates } from '../../api';
 import type { Server, Model, GpuInfo, Deployment, TemplateInfo, DeploymentCurlResponse } from '../../types';
 import { quoteAgentFormDraft } from '../../components/agent/useAgentPageContext';
+import { copyToClipboard } from '../../utils/clipboard';
 
 const { Option } = Select;
 
@@ -98,17 +99,29 @@ const DeployFormPage: React.FC = () => {
     return () => stopProgressPolling();
   }, []);
 
+  // 日志 SSE 在组件卸载（切路由）时必须关闭：后端是 SSH docker logs --follow
+  // (timeout=600s)，不关会挂 10 分钟占住 SSH 连接
+  useEffect(() => {
+    return () => {
+      logEventSource.current?.close();
+      logEventSource.current = null;
+    };
+  }, []);
+
   const startProgressPolling = (deployId: number) => {
     setProgressModalOpen(true);
     setDeployProgress(0);
     setDeployStatus('pending');
     setDeployStep('initializing');
     setDeployMessage('正在初始化部署...');
+    // 连续失败计数：部署进程崩溃/后端重启时避免永久轮询
+    let failures = 0;
 
     const poll = async () => {
       try {
         const res = await getDeployProgress(deployId);
         const p = res.data;
+        failures = 0;
         setDeployProgress(p.percent || 0);
         setDeployStatus(p.status as 'pending' | 'running' | 'done' | 'failed');
         setDeployStep(p.step || '');
@@ -128,7 +141,13 @@ const DeployFormPage: React.FC = () => {
           return;
         }
       } catch (e) {
-        // ignore polling errors
+        failures += 1;
+        if (failures >= 10) {
+          setDeployStatus('failed');
+          setDeployMessage('进度查询连续失败，请到部署列表查看最终状态');
+          message.error('部署进度查询失败（后端不可达或部署进程已中断）');
+          return;
+        }
       }
       pollTimerRef.current = setTimeout(poll, 1500);
     };
@@ -227,7 +246,7 @@ const DeployFormPage: React.FC = () => {
         const est = all.find((e) => e.server_ids.includes(selectedServerId)) || all[0];
         const weight = estRes.data.weight_bytes;
         const weightNote = weight
-          ? `权重 ${Math.round(weight / 1e9)}GB${estRes.data.weight_source === 'auto' ? '（自动推断）' : ''}`
+          ? `权重 ${Math.round(weight / 1e9)}GB${estRes.data.weight_source === 'measured' ? '（自动推断）' : ''}`
           : '权重未知';
         parts.push(
           est.cards === null
@@ -298,8 +317,14 @@ const DeployFormPage: React.FC = () => {
   };
 
   const handleDeploy = async () => {
-    const values = await form.validateFields();
-    const selectedGpus = values.gpus;
+    let values: Record<string, unknown>;
+    try {
+      values = await form.validateFields();
+    } catch {
+      // antd 校验失败 reject 的是 error 对象而非 Error；不捕获会产生 unhandledrejection
+      return;
+    }
+    const selectedGpus = values.gpus as string[] | undefined;
 
     if (!selectedGpus || selectedGpus.length === 0) {
       message.error('请选择GPU');
@@ -744,7 +769,10 @@ const DeployFormPage: React.FC = () => {
           </div>
         }
         open={progressModalOpen}
-        onCancel={stopProgressPolling}
+        onCancel={() => {
+          stopProgressPolling();
+          setProgressModalOpen(false);
+        }}
         footer={null}
         width={560}
         closable={deployStatus === 'done' || deployStatus === 'failed'}
@@ -763,7 +791,9 @@ const DeployFormPage: React.FC = () => {
             {Object.entries(deploySteps).filter(([key]) => key !== 'done' && key !== 'failed').map(([key, info]) => {
               const stepKey = deployStep;
               const stepKeys = Object.keys(deploySteps);
-              const currentIndex = stepKeys.indexOf(stepKey);
+              // 未知步骤名（后端新增步骤）时 indexOf 返回 -1，回落到 0
+              // 保证 pending 阶段高亮不整体失效
+              const currentIndex = Math.max(stepKeys.indexOf(stepKey), 0);
               const thisIndex = stepKeys.indexOf(key);
               const isCompleted = currentIndex > thisIndex || (stepKey === key && (deployStatus === 'done'));
               const isCurrent = stepKey === key && deployStatus === 'running';
@@ -886,7 +916,7 @@ const DeployFormPage: React.FC = () => {
         open={curlModalOpen}
         onCancel={() => { setCurlModalOpen(false); setCurlPayload(null); }}
         footer={[
-          <Button key="copy" icon={<Copy size={14} />} onClick={() => { navigator.clipboard.writeText(curlCommand); message.success('已复制到剪贴板'); }}>
+          <Button key="copy" icon={<Copy size={14} />} onClick={async () => { (await copyToClipboard(curlCommand)) ? message.success('已复制到剪贴板') : message.error('复制失败，请手动选择复制'); }}>
             复制
           </Button>,
         ]}

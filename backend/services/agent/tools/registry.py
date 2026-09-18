@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
-from api.deploy import get_deployment, get_deployments
+from api.deploy import get_deployment
 from api.image import get_image_version, get_image_versions
 from api.model import get_model, get_models
 from api.server import get_server, get_servers
-from database.models import Deployment
+from database.models import Deployment, Model
 from services.agent.constants import (
     DELETE_IMAGE_WARNING,
     DELETE_MODEL_WARNING,
@@ -284,28 +284,50 @@ def list_deployments_tool(
     image / port / gpus / status / service_type / created_at（ISO 字符串）。
     其他字段（health_*、consul_*、extra_env、yaml_content、api_key 等）
     不进入摘要——需要时通过 get_deployment / get_logs 单点查询。
+    过滤条件直接下推 SQL，只 load 摘要列，避免全表载入。
     """
-    rows = get_deployments(db)
-    brief_keys = (
-        "id", "service_name", "server_id", "model_id", "model_name",
-        "image", "port", "gpus", "status", "service_type",
+    safe_limit = max(1, min(int(limit), 200))
+    query = (
+        db.query(Deployment, Model.name.label("model_name"))
+        .outerjoin(Model, Deployment.model_id == Model.id)
+        .options(load_only(
+            Deployment.id,
+            Deployment.service_name,
+            Deployment.server_id,
+            Deployment.model_id,
+            Deployment.image,
+            Deployment.port,
+            Deployment.gpus,
+            Deployment.status,
+            Deployment.service_type,
+            Deployment.created_at,
+        ))
     )
+    if server_id is not None:
+        query = query.filter(Deployment.server_id == int(server_id))
+    if status:
+        query = query.filter(Deployment.status == status)
+    if model_id is not None:
+        query = query.filter(Deployment.model_id == int(model_id))
+    total = query.count()
+    rows = query.order_by(Deployment.id.desc()).limit(safe_limit).all()
     result = []
-    for row in rows:
-        if server_id is not None and row.get("server_id") != int(server_id):
-            continue
-        if status and (row.get("status") or "") != status:
-            continue
-        if model_id is not None and row.get("model_id") != int(model_id):
-            continue
-        brief = {k: row.get(k) for k in brief_keys}
-        # datetime → ISO 字符串（MCP / append_event / SSE 链路都不认 datetime）
-        if row.get("created_at") is not None:
-            brief["created_at"] = row["created_at"].isoformat(sep=" ")
+    for deploy, model_name in rows:
+        brief = {
+            "id": deploy.id,
+            "service_name": deploy.service_name,
+            "server_id": deploy.server_id,
+            "model_id": deploy.model_id,
+            "model_name": model_name or deploy.model_name or "",
+            "image": deploy.image,
+            "port": deploy.port,
+            "gpus": deploy.gpus,
+            "status": deploy.status,
+            "service_type": deploy.service_type,
+        }
+        if deploy.created_at is not None:
+            brief["created_at"] = deploy.created_at.isoformat(sep=" ")
         result.append(redact_value(brief))
-    total = len(result)
-    if len(result) > int(limit):
-        result = result[: int(limit)]
     for r in result:
         r["_total"] = total
         r["_truncated"] = total > len(result)
@@ -459,6 +481,12 @@ def prepare_clone_deployment(
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
             "extra_env": payload["extra_env"],
+            # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
+            # 必须用源部署真实启动参数，否则 unrecognized arguments）
+            "vllm_command": payload.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
+            "extra_volumes": payload.get("extra_volumes") or [],
+            "_source_model_path": payload.get("_source_model_path") or "",
         },
         warnings,
     )
@@ -578,6 +606,12 @@ def prepare_deploy_from_snapshot(
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
             "extra_env": payload["extra_env"],
+            # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
+            # 必须用源部署真实启动参数，否则 unrecognized arguments）
+            "vllm_command": payload.get("vllm_command") or [],
+            "is_vllm_serve_style": bool(payload.get("is_vllm_serve_style")),
+            "extra_volumes": payload.get("extra_volumes") or [],
+            "_source_model_path": payload.get("_source_model_path") or "",
         },
         warnings,
     )
@@ -857,6 +891,9 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "prepare_delete_image": prepare_delete_image,
 }
 
+# 只读工具集合：这些工具不产生需要用户确认的副作用。
+# 注意 estimate_model_cards / discover_model_locations 有幂等写
+# （登记 ModelLocation、回写 weight_bytes），不在此列。
 READ_ONLY_TOOLS = {
     "list_servers",
     "list_models",
@@ -864,8 +901,6 @@ READ_ONLY_TOOLS = {
     "list_templates",
     "get_server",
     "get_model",
-    "estimate_model_cards",
-    "discover_model_locations",
     "get_image",
     "get_template",
     "validate_template",
@@ -899,13 +934,6 @@ PROPOSAL_TOOLS = {
 
 def get_tool_names() -> list[str]:
     return sorted(TOOL_HANDLERS)
-
-
-def get_tool_specs() -> list[dict[str, Any]]:
-    return [
-        {"name": name, "read_only": name in READ_ONLY_TOOLS, "proposal": name in PROPOSAL_TOOLS}
-        for name in get_tool_names()
-    ]
 
 
 _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy.orm import Session
@@ -19,6 +21,29 @@ from services.agent.codex_runtime import CodexEvent, CodexRuntime, FakeCodexRunt
 from services.agent.page_context import sanitize_page_context
 from services.agent.redaction import redact_value
 from services.agent.tools.registry import PROPOSAL_TOOLS, ToolError, invoke_tool
+
+logger = logging.getLogger(__name__)
+
+
+def recover_stale_conversations(db: Session) -> int:
+    """进程重启恢复：把残留 running 的会话重置为 error。
+
+    turn 进行中进程挂掉 → DB 停留 running 且 _busy 已空，重启后
+    conversation.status == "running" 检查会永久拒绝新消息。
+    """
+    from database.models import AgentConversation
+
+    rows = (
+        db.query(AgentConversation)
+        .filter(AgentConversation.status == "running")
+        .all()
+    )
+    for conv in rows:
+        conv.status = "error"
+        conv.updated_at = datetime.utcnow()
+    if rows:
+        db.commit()
+    return len(rows)
 
 
 class AgentOrchestrator:
@@ -76,16 +101,26 @@ class AgentOrchestrator:
             append_event(db, conversation_id, "turn.completed", {})
             touch_conversation(db, conversation_id, status="idle")
         except Exception as exc:
-            append_event(db, conversation_id, "turn.failed", {"error": str(exc)})
-            touch_conversation(db, conversation_id, status="error")
-            write_audit(
-                db,
-                event="turn.failed",
-                conversation_id=conversation_id,
-                actor="system",
-                summary={"error": str(exc)},
-                status="error",
-            )
+            # session 可能已处于 failed 事务状态（工具执行 flush 期 IntegrityError 等），
+            # 不 rollback 的话 append_event 内部的 commit 会抛 PendingRollbackError，
+            # 导致 turn.failed 审计写不进、conversation 永久停留 running
+            try:
+                db.rollback()
+            except Exception:
+                pass
+            try:
+                append_event(db, conversation_id, "turn.failed", {"error": str(exc)})
+                touch_conversation(db, conversation_id, status="error")
+                write_audit(
+                    db,
+                    event="turn.failed",
+                    conversation_id=conversation_id,
+                    actor="system",
+                    summary={"error": str(exc)},
+                    status="error",
+                )
+            except Exception as persist_exc:
+                logger.error("记录 turn 失败状态时出错 conversation=%s: %s", conversation_id, persist_exc)
         finally:
             self._busy.discard(conversation_id)
 

@@ -13,7 +13,7 @@
 """
 from typing import Dict, List, Any, Optional
 from sqlalchemy.orm import Session
-from database.models import Server as ServerModel, Deployment, Model
+from database.models import Server as ServerModel, Deployment, Model, SessionLocal
 from services.ssh_service import SSHService
 from api.server import get_servers
 import logging
@@ -176,17 +176,23 @@ def _pid_to_container(ssh: SSHService, pid: int) -> Optional[str]:
 
 # ── Per-server collection ──
 
-def _collect_server(db: Session, server: ServerModel) -> Optional[Dict[str, Any]]:
+def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
+    """采集单台服务器的孪生数据。
+
+    线程内自建 Session：请求级 Session 不能跨线程共享（SQLite 连接非线程安全，
+    8 个并发线程共用一个 Session 会导致崩溃或结果串行）。
+    """
     if not server.ssh_key:
         return None
 
     ssh = None
+    db = SessionLocal()
     try:
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key,
-            port=server.ssh_port,
+            port=server.ssh_port or 22,
         )
 
         # GPU details
@@ -327,6 +333,7 @@ def _collect_server(db: Session, server: ServerModel) -> Optional[Dict[str, Any]
     finally:
         if ssh:
             ssh.close()
+        db.close()
 
 
 # ── Public API (with cache + parallelism) ──
@@ -341,7 +348,7 @@ def get_digital_twin_data(db: Session) -> Dict[str, Any]:
 
     # Parallel collection across servers
     with ThreadPoolExecutor(max_workers=min(len(servers), 8)) as pool:
-        futures = {pool.submit(_collect_server, db, s): s for s in servers}
+        futures = {pool.submit(_collect_server, s): s for s in servers}
         for fut in as_completed(futures):
             try:
                 result = fut.result(timeout=30)

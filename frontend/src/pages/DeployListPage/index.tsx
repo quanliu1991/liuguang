@@ -8,6 +8,7 @@ import type { CloneDeployPreview } from '../../api';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 import { isInteractiveTarget } from '../../components/agent/rowClick';
+import { copyToClipboard } from '../../utils/clipboard';
 
 const statusColorMap: Record<string, { bg: string; text: string }> = {
   running: { bg: 'rgba(16,185,129,0.1)', text: '#059669' },
@@ -87,6 +88,15 @@ const DeployListPage: React.FC = () => {
     fetchData();
   }, []);
 
+  // 日志 SSE 在组件卸载（切路由）时必须关闭：后端是 SSH docker logs --follow
+  // (timeout=600s)，不关会挂 10 分钟占住 SSH 连接
+  useEffect(() => {
+    return () => {
+      logEventSource.current?.close();
+      logEventSource.current = null;
+    };
+  }, []);
+
   const fetchData = async () => {
     setLoading(true);
     try {
@@ -139,6 +149,15 @@ const DeployListPage: React.FC = () => {
     }
   };
 
+  // 组件卸载标记：逐台扫描可达数十秒，期间切页后所有 setState 都是无效应跳过
+  const scanAbortedRef = useRef(false);
+  useEffect(() => {
+    scanAbortedRef.current = false;
+    return () => {
+      scanAbortedRef.current = true;
+    };
+  }, []);
+
   const handleProgressiveScan = async () => {
     if (selectedServerIds.length === 0) {
       message.warning('请至少选择一台服务器');
@@ -159,6 +178,7 @@ const DeployListPage: React.FC = () => {
     let totalSynced = 0;
 
     for (let i = 0; i < progress.length; i++) {
+      if (scanAbortedRef.current) return; // 已切页，停止后续扫描
       setScanProgress((prev) => prev.map((p, idx) => idx === i ? { ...p, status: 'scanning' } : p));
 
       try {
@@ -181,15 +201,17 @@ const DeployListPage: React.FC = () => {
         setScanProgress((prev) => prev.map((p, idx) => idx === i ? { ...p, status: 'error' } : p));
       }
     }
+    if (scanAbortedRef.current) return;
 
     const now = new Date();
     setLastScanTime(now.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }));
     message.success(`扫描完成: 扫描${totalScanned}个, 新增${totalAdded}个, 同步${totalSynced}个`);
     setLoading(false);
 
+    // 5 秒后清进度（保留勾选，用户扫第二批不必重选）
     setTimeout(() => {
+      if (scanAbortedRef.current) return;
       setScanProgress([]);
-      setSelectedServerIds([]);
     }, 5000);
   };
 
@@ -209,14 +231,24 @@ const DeployListPage: React.FC = () => {
     }
   };
 
-  const handleDelete = async (id: number) => {
-    try {
-      await deleteDeployment(id);
-      message.success('删除成功');
-      fetchData();
-    } catch (e) {
-      message.error('删除失败');
-    }
+  const handleDelete = (id: number) => {
+    // 删除不可逆（docker rm -f + 记录删除 + 自动落库方案），必须二次确认
+    Modal.confirm({
+      title: '确认删除部署？',
+      content: '将执行 docker rm -f 删除容器并移除平台记录（部署方式会自动保存为方案）。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        try {
+          await deleteDeployment(id);
+          message.success('删除成功');
+          fetchData();
+        } catch (e) {
+          message.error('删除失败');
+        }
+      },
+    });
   };
 
   // ====== 克隆部署 ======
@@ -226,6 +258,7 @@ const DeployListPage: React.FC = () => {
   const [cloneSubmitting, setCloneSubmitting] = useState(false);
   const [clonePreview, setClonePreview] = useState<CloneDeployPreview | null>(null);
   const [cloneForm] = Form.useForm();
+  const clonePreviewSeq = useRef(0);
 
   const handleOpenClone = (record: Deployment) => {
     setCloneSource(record);
@@ -241,6 +274,8 @@ const DeployListPage: React.FC = () => {
   };
 
   const handlePreviewClone = async (deploymentId: number, targetServerId: number) => {
+    // 请求序号守卫：慢响应晚到不能覆盖新请求的结果；卸载后不再 setState
+    const seq = ++clonePreviewSeq.current;
     setCloneLoading(true);
     try {
       const values = cloneForm.getFieldsValue();
@@ -250,13 +285,15 @@ const DeployListPage: React.FC = () => {
         gpus: values.gpus || undefined,
         port: values.port ?? undefined,
       });
+      if (seq !== clonePreviewSeq.current || scanAbortedRef.current) return;
       setClonePreview(res.data);
     } catch (e: any) {
+      if (seq !== clonePreviewSeq.current || scanAbortedRef.current) return;
       const detail = e?.response?.data?.detail || '克隆参数组装失败';
       message.error(String(detail));
       setClonePreview(null);
     } finally {
-      setCloneLoading(false);
+      if (seq === clonePreviewSeq.current) setCloneLoading(false);
     }
   };
 
@@ -282,11 +319,16 @@ const DeployListPage: React.FC = () => {
     }
   };
 
+  const cloneDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handleCloneFormChange = () => {
-    const values = cloneForm.getFieldsValue();
-    if (values.target_server_id && cloneSource) {
-      handlePreviewClone(cloneSource.id, values.target_server_id);
-    }
+    // 300ms 防抖：每个键入字符都触发一次 preview 请求会打爆后端（组装含 DB 查询）
+    if (cloneDebounceRef.current) clearTimeout(cloneDebounceRef.current);
+    cloneDebounceRef.current = setTimeout(() => {
+      const values = cloneForm.getFieldsValue();
+      if (values.target_server_id && cloneSource) {
+        handlePreviewClone(cloneSource.id, values.target_server_id);
+      }
+    }, 300);
   };
 
   const handleViewYaml = async (id: number) => {
@@ -895,7 +937,7 @@ const DeployListPage: React.FC = () => {
         open={curlModalOpen}
         onCancel={() => { setCurlModalOpen(false); setCurlPayload(null); }}
         footer={[
-          <Button key="copy" onClick={() => { navigator.clipboard.writeText(curlCommand); message.success('已复制到剪贴板'); }}>
+          <Button key="copy" onClick={async () => { (await copyToClipboard(curlCommand)) ? message.success('已复制到剪贴板') : message.error('复制失败，请手动选择复制'); }}>
             复制
           </Button>,
         ]}
