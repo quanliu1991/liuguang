@@ -70,7 +70,7 @@ const StatusPage: React.FC = () => {
     { label: '点击部署', status: 'done' },
     { label: '自动同步模型', status: 'done' },
     { label: '自动生成 YAML', status: 'done' },
-    { label: '自动执行 das-start', status: 'done' },
+    { label: '启动容器', status: 'done' },
     { label: '服务启动成功', status: 'success' },
     { label: 'Consul 注册成功', status: 'success' },
   ];

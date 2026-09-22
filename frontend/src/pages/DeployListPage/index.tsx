@@ -311,6 +311,9 @@ const DeployListPage: React.FC = () => {
       message.success(`克隆部署已启动: ${clonePreview.service_name}`);
       setCloneOpen(false);
       fetchData();
+      // 接口返回时后台线程还没写完状态，立刻刷新会停在 pending
+      window.setTimeout(() => { if (!scanAbortedRef.current) fetchData(); }, 2000);
+      window.setTimeout(() => { if (!scanAbortedRef.current) fetchData(); }, 8000);
     } catch (e: any) {
       const detail = e?.response?.data?.detail || '克隆部署失败';
       message.error(String(detail));

@@ -28,7 +28,8 @@ class ScanScheduler:
             return
         self._running = True
         logger.info(f"ScanScheduler 启动, 扫描间隔: {self.interval} 秒")
-        self._run_scan()
+        # 全机 SSH 扫描要一两分钟。放在启动回调里会堵住端口，页面在这段时间一直转圈。
+        threading.Thread(target=self._run_scan, name="container-scan", daemon=True).start()
 
     def stop(self):
         """停止定时扫描调度器"""

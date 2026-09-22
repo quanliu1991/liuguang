@@ -109,6 +109,20 @@ def get_conversation(db: Session, conversation_id: int) -> AgentConversation | N
     return db.query(AgentConversation).filter(AgentConversation.id == conversation_id).first()
 
 
+def delete_conversation(db: Session, conversation_id: int) -> bool:
+    """删除一条对话及其消息、事件、提案和审计。进行中的对话不删。"""
+    conversation = get_conversation(db, conversation_id)
+    if not conversation:
+        return False
+    if conversation.status == "running":
+        raise ValueError("对话正在进行，结束后再删除")
+    for model in (AgentEvent, AgentMessage, AgentAction, AgentAuditLog):
+        db.query(model).filter(model.conversation_id == conversation_id).delete(synchronize_session=False)
+    db.delete(conversation)
+    db.commit()
+    return True
+
+
 def touch_conversation(db: Session, conversation_id: int, status: str | None = None) -> None:
     conversation = get_conversation(db, conversation_id)
     if not conversation:

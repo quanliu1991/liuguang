@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef } from 'react';
-import { Bot, Plus, X } from 'lucide-react';
-import { Button, Drawer, Select, Spin } from 'antd';
+import { Bot, Plus, Trash2, X } from 'lucide-react';
+import { Button, Drawer, Popconfirm, Select, Spin } from 'antd';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import {
   createAgentConversation,
+  deleteAgentConversation,
   getAgentConversations,
   getAgentConversation,
   getAgentEvents,
@@ -84,20 +85,6 @@ export default function AgentPanel() {
     };
   }, [conversationId, setConversationId, setConversations, setError]);
 
-  useEffect(() => {
-    if (!conversationId) return;
-    let cancelled = false;
-    void getAgentConversation(conversationId)
-      .then((res) => {
-        // 会话切换竞态守卫：慢响应晚到不能覆盖已切走的事件列表
-        if (!cancelled) resetEvents(res.data.events || []);
-      })
-      .catch(() => undefined);
-    return () => {
-      cancelled = true;
-    };
-  }, [conversationId, resetEvents]);
-
   const lastEventIdRef = useRef(0);
   lastEventIdRef.current = lastEventId;
 
@@ -106,9 +93,27 @@ export default function AgentPanel() {
     let cancelled = false;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
+    let flushTimer: number | undefined;
+    const queued: AgentEvent[] = [];
     // 指数退避重连：固定 1.2s 重连在服务端长时间不可用时产生连接风暴
     let backoffMs = 1200;
     const maxBackoffMs = 30000;
+
+    const flushQueued = () => {
+      flushTimer = undefined;
+      if (cancelled || queued.length === 0) return;
+      appendEvents(queued.splice(0));
+    };
+
+    const enqueue = (event: AgentEvent) => {
+      if (typeof event.id === 'number') {
+        lastEventIdRef.current = Math.max(lastEventIdRef.current, event.id);
+      }
+      queued.push(event);
+      if (flushTimer == null) {
+        flushTimer = window.setTimeout(flushQueued, 80);
+      }
+    };
 
     const pollOnce = () => {
       void getAgentEvents(conversationId, lastEventIdRef.current)
@@ -123,12 +128,11 @@ export default function AgentPanel() {
       source?.close();
       source = new EventSource(getAgentStreamUrl(conversationId, lastEventIdRef.current));
       source.onopen = () => {
-        backoffMs = 1200; // 连接成功后重置退避
+        backoffMs = 1200;
       };
       source.onmessage = (message) => {
         try {
-          const parsed = JSON.parse(message.data) as AgentEvent;
-          appendEvents([parsed]);
+          enqueue(JSON.parse(message.data) as AgentEvent);
         } catch {
           setError('智能体事件解析失败');
         }
@@ -144,13 +148,28 @@ export default function AgentPanel() {
       };
     };
 
-    connect();
+    // 先拉完整历史再开 SSE。若 after_id 还是 0，服务端会把几百条事件逐条推过来，
+    // 每条都触发一次整表重绘，页面会弹出“无响应”。
+    void getAgentConversation(conversationId)
+      .then((res) => {
+        if (cancelled) return;
+        const history = (res.data.events || []) as AgentEvent[];
+        resetEvents(history);
+        const lastId = history.length ? history[history.length - 1].id : 0;
+        lastEventIdRef.current = lastId;
+        connect();
+      })
+      .catch(() => {
+        if (!cancelled) setError('无法加载对话记录');
+      });
+
     return () => {
       cancelled = true;
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      if (flushTimer) window.clearTimeout(flushTimer);
       source?.close();
     };
-  }, [appendEvents, conversationId, setError]);
+  }, [appendEvents, conversationId, resetEvents, setError]);
 
   const handleNewConversation = async () => {
     try {
@@ -163,6 +182,27 @@ export default function AgentPanel() {
     }
   };
 
+  const handleDeleteConversation = async () => {
+    if (!conversationId || sending) return;
+    const currentId = conversationId;
+    try {
+      await deleteAgentConversation(currentId);
+      const remaining = conversations.filter((item) => item.id !== currentId);
+      if (remaining.length) {
+        setConversations(remaining);
+        setConversationId(remaining[0].id);
+      } else {
+        const created = await createAgentConversation('新对话');
+        setConversations([created.data]);
+        setConversationId(created.data.id);
+      }
+      setError(null);
+    } catch (err) {
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setError(typeof detail === 'string' && detail ? detail : '删除对话失败');
+    }
+  };
+
   const panel = (
     <div className="flex h-full flex-col bg-white/95 backdrop-blur-xl">
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
@@ -171,7 +211,24 @@ export default function AgentPanel() {
           <span className="font-medium">智能体</span>
         </div>
         <div className="flex items-center gap-2">
-          <Button size="small" icon={<Plus size={14} />} onClick={() => void handleNewConversation()} />
+          <Button size="small" icon={<Plus size={14} />} onClick={() => void handleNewConversation()} title="新对话" />
+          <Popconfirm
+            title="删除当前对话？"
+            description="这条对话里的消息和操作记录会一并删除。"
+            okText="删除"
+            cancelText="取消"
+            okButtonProps={{ danger: true }}
+            onConfirm={() => void handleDeleteConversation()}
+            disabled={!conversationId || sending}
+          >
+            <Button
+              size="small"
+              danger
+              icon={<Trash2 size={14} />}
+              disabled={!conversationId || sending}
+              title="删除当前对话"
+            />
+          </Popconfirm>
           <Button size="small" type="text" icon={<X size={16} />} onClick={() => setOpen(false)} />
         </div>
       </div>

@@ -24,6 +24,8 @@ class TemplateMetadata:
     default_env: dict[str, Any] = field(default_factory=dict)
     gpu_min: int = 1
     tags: list[str] = field(default_factory=list)
+    # 未显式标记的模板不能用于新建部署，避免占位模板把容器拉起来后立刻退出
+    deployable: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -38,6 +40,7 @@ class TemplateMetadata:
             "default_env": self.default_env,
             "gpu_min": self.gpu_min,
             "tags": self.tags,
+            "deployable": self.deployable,
         }
 
 
@@ -117,6 +120,7 @@ class TemplateService:
                                 default_env=raw.get("default_env", {}),
                                 gpu_min=raw.get("gpu_min", 1),
                                 tags=raw.get("tags", []),
+                                deployable=bool(raw.get("deployable", False)),
                             )
                     elif cat_meta:
                         metadata = TemplateMetadata(
@@ -141,9 +145,13 @@ class TemplateService:
                             default_port=34001,
                         )
 
+                    public_name = metadata.name or template_name
+                    if any(item.name == public_name for item in self._templates):
+                        logger.warning("模板名重复，跳过 %s", yaml_path)
+                        continue
                     self._templates.append(TemplateInfo(
                         category=category,
-                        name=template_name,
+                        name=public_name,
                         yaml_path=yaml_path,
                         metadata=metadata,
                     ))
@@ -155,11 +163,39 @@ class TemplateService:
         return self._templates
 
     def get_template(self, name: str) -> Optional[TemplateInfo]:
-        """Get template by name."""
+        """按公开名查找。文件名 chat 有三份，不能再用文件名，否则会套错模板。"""
         for t in self._templates:
             if t.name == name or t.metadata.name == name:
                 return t
         return None
+
+    def list_deployable(self) -> list[TemplateInfo]:
+        return [item for item in self._templates if item.metadata.deployable]
+
+    def infer_template_name(self, image: str, service_type: str = "") -> str:
+        """未指定模板时，按镜像名选择一套能启动的模板。"""
+        text = (image or "").lower()
+        kind = (service_type or "").lower()
+        if "vllm" in text and (kind == "embedding" or "embedding" in text):
+            return "vllm-embedding"
+        if "hb-serve" in text or "hb-embedding" in text or "embeddding" in text:
+            return "hb-serve-chat"
+        if "vllm" in text:
+            return "vllm-chat"
+        raise ValueError(
+            "未选择部署模板，且无法从镜像判断。"
+            "请选择 vllm-chat、vllm-embedding 或 hb-serve-chat"
+        )
+
+    def resolve_deploy_template(self, template_name: str, image: str, service_type: str = "") -> TemplateInfo:
+        """解析本次部署要用的模板。不可部署的模板直接拒绝。"""
+        name = (template_name or "").strip() or self.infer_template_name(image, service_type)
+        template = self.get_template(name)
+        if not template:
+            raise ValueError(f"模板不存在: {name}")
+        if not template.metadata.deployable:
+            raise ValueError(f"模板 {template.name} 不能用于部署")
+        return template
 
     def validate_params(self, template_name: str, params: dict) -> list[str]:
         """Validate deployment parameters against template requirements."""

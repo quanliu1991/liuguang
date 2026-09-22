@@ -17,6 +17,7 @@ from api.agent import (
     MessageCreate,
     cancel_action,
     create_conversation,
+    delete_conversation,
     expire_stale_actions,
     get_action,
     get_conversation,
@@ -68,6 +69,16 @@ def create_agent_router() -> APIRouter:
     def api_create_conversation(data: ConversationCreate, db: Session = Depends(get_db)):
         conversation = create_conversation(db, title=data.title)
         return to_conversation_response(conversation)
+
+    @router.delete("/conversations/{conversation_id}")
+    def api_delete_conversation(conversation_id: int, db: Session = Depends(get_db)):
+        try:
+            deleted = delete_conversation(db, conversation_id)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not deleted:
+            raise HTTPException(404, "conversation not found")
+        return {"id": conversation_id, "status": "deleted"}
 
     @router.get("/conversations/{conversation_id}")
     def api_get_conversation(conversation_id: int, db: Session = Depends(get_db)):

@@ -30,7 +30,7 @@ _history_lock = threading.Lock()
 _service_history: Dict[str, Dict[str, list]] = {}
 
 HISTORY_SIZE = 30
-CACHE_TTL = 10  # seconds
+CACHE_TTL = 60  # seconds. 六台机器采集大约要 50 秒，10 秒过期会让页面一直停在采集上
 
 _cache_lock = threading.Lock()
 _cache: Dict[str, Any] = {"data": None, "ts": 0}
@@ -182,16 +182,14 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
     线程内自建 Session：请求级 Session 不能跨线程共享（SQLite 连接非线程安全，
     8 个并发线程共用一个 Session 会导致崩溃或结果串行）。
     """
-    if not server.ssh_key:
-        return None
-
     ssh = None
     db = SessionLocal()
     try:
+        # 库里经常不存私钥，连接走本机默认密钥（与容器扫描同一条认证链）
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
-            key_content=server.ssh_key,
+            key_content=server.ssh_key or None,
             port=server.ssh_port or 22,
         )
 

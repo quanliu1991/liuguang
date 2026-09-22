@@ -147,7 +147,7 @@ def list_templates(db: Session, **_kwargs) -> list[dict[str, Any]]:
     del db
     service = get_template_service()
     templates = []
-    for item in service.list_templates():
+    for item in service.list_deployable():
         templates.append(
             {
                 "name": item.name,
@@ -1223,7 +1223,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "list_servers": "列出平台已登记的 GPU 服务器（不含 SSH 密钥）",
     "list_models": "列出可部署模型",
     "list_images": "列出镜像版本",
-    "list_templates": "列出部署模板",
+    "list_templates": "列出可部署模板。新建部署只能用 vllm-chat、vllm-embedding、hb-serve-chat",
     "get_server": "查询单台服务器详情（不含 SSH 密钥）",
     "get_model": "查询单个模型详情",
     "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",

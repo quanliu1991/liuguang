@@ -2,6 +2,7 @@ import logging
 import os
 import shlex
 import threading
+import time
 import uuid
 from datetime import datetime
 from database.models import Deployment
@@ -275,10 +276,12 @@ def _run_deployment_impl(
         model_name_for_render = model.name
         try:
             ts = get_template_service()
-            if template_name:
-                tpl = ts.get_template(template_name)
-                if tpl:
-                    params = {
+            tpl = ts.resolve_deploy_template(template_name, image, service_type)
+            template_name = tpl.name
+            # 现网 vLLM 镜像 ENTRYPOINT 是 vllm serve。克隆会显式传入真实写法；
+            # 新建部署默认走 serve，避免 python3 -m 把容器打退出。
+            serve_style_default = template_name in ("vllm-chat", "vllm-embedding")
+            params = {
                         "image": image,
                         "gpus": gpus,
                         "model_path": remote_model_path,
@@ -297,127 +300,95 @@ def _run_deployment_impl(
                         "allow_consul": str(allow_consul).lower(),
                         "api_key": api_key,
                         "protocol": protocol,
-                        # vLLM 启动方式适配：克隆/方案部署时优先用源部署的真实启动参数；
-                        # 普通新建部署走模板默认（旧版 python3 -m 写法 / vllm serve 写法）
                         "vllm_command": [],
-                        "is_vllm_serve_style": False,
+                        "is_vllm_serve_style": serve_style_default,
                         # 额外挂载 / 额外环境变量（来自源部署 yaml_content 解析；
                         # 普通新建部署为空，模板 {% if %} 跳过）
                         "extra_volumes": [],
                         "extra_env_list": [],
-                    }
-                    # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 等时优先使用
-                    # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot 组装的 payload）
-                    if extra_env and isinstance(extra_env, dict):
-                        vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
-                        iss = extra_env.pop("is_vllm_serve_style", None)
-                        # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
-                        # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
-                        src_model_path = extra_env.pop("source_model_path", None) or ""
-                        extra_vol = extra_env.pop("extra_volumes", None) or []
-                        if isinstance(extra_vol, list):
-                            params["extra_volumes"] = [str(v) for v in extra_vol if v]
-                        # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
-                        # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
-                        template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
-                                                  "GPU_MEMORY_UTILIZATION", "MAX_MODEL_LEN",
-                                                  "DTYPE", "ENFORCE_EAGER", "VLLM_API_KEY",
-                                                  # 内部透传字段（非真实容器 env）
-                                                  "vllm_command", "is_vllm_serve_style",
-                                                  "source_model_path", "extra_volumes",
-                                                  "VLLM_COMMAND"}
-                        kv_lines = [
-                            f"{k}={v}" for k, v in extra_env.items()
-                            if k not in template_rendered_keys and v is not None
-                        ]
-                        if kv_lines:
-                            params["extra_env_list"] = kv_lines
-                        if isinstance(vc, list) and vc:
-                            # 把源容器内的绝对路径重写为新容器内的等价路径。
-                            # 涉及：vllm serve 第一个位置参数（模型路径）、--model 值、
-                            #      --chat-template 等路径型 flag 值
-                            container_model = f"/workspace/{model_name_for_render}"
-                            # 源容器内路径 = 源宿主路径（vllm 镜像通常直接挂宿主路径，无 /workspace 重映射）
-                            src_container_prefix = src_model_path or remote_model_path
-                            rewritten = []
-                            i = 0
-                            _PATH_FLAGS = {"--model", "--chat-template"}
-                            while i < len(vc):
-                                tok = vc[i]
-                                if (
-                                    isinstance(tok, str)
-                                    and tok in _PATH_FLAGS
-                                    and i + 1 < len(vc)
-                                    and isinstance(vc[i + 1], str)
-                                    and vc[i + 1].startswith("/")
-                                ):
-                                    rewritten.append(tok)
-                                    rewritten.append(
-                                        _rewrite_container_path(
-                                            vc[i + 1], src_container_prefix, container_model
-                                        )
-                                    )
-                                    i += 2
-                                    continue
-                                # vllm serve 风格：第一个位置参数是模型路径
-                                if i == 0 and isinstance(tok, str) and tok.startswith("/") and not tok.startswith("--"):
-                                    rewritten.append(container_model)
-                                    i += 1
-                                    continue
-                                rewritten.append(tok)
-                                i += 1
-                            params["vllm_command"] = rewritten
-                        if isinstance(iss, bool):
-                            params["is_vllm_serve_style"] = iss
-                        elif isinstance(iss, str):
-                            params["is_vllm_serve_style"] = iss.lower() in ("1", "true", "yes")
-                    if extra_env:
-                        params.update(extra_env)
-
-                    errors = ts.validate_params(template_name, params)
-                    if errors:
-                        raise ValueError(f"模板参数校验失败: {'; '.join(errors)}")
-                    yaml_content = ts.render_template(template_name, params)
-                else:
-                    yaml_content = _render_legacy_yaml(
-                        image, gpus, remote_model_path, port, tp_size,
-                        consul_host, consul_token, service_name, model.key_path,
-                        remote_key_dir, allow_consul, consul_port,
+            }
+            # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 等时优先使用
+            # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot 组装的 payload）
+            if extra_env and isinstance(extra_env, dict):
+                vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
+                iss = extra_env.pop("is_vllm_serve_style", None)
+                # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
+                # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
+                src_model_path = extra_env.pop("source_model_path", None) or ""
+                extra_vol = extra_env.pop("extra_volumes", None) or []
+                if isinstance(extra_vol, list):
+                    params["extra_volumes"] = [str(v) for v in extra_vol if v]
+                # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
+                # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
+                template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
+                                          "GPU_MEMORY_UTILIZATION", "MAX_MODEL_LEN",
+                                          "DTYPE", "ENFORCE_EAGER", "VLLM_API_KEY",
+                                          # 内部透传字段（非真实容器 env）
+                                          "vllm_command", "is_vllm_serve_style",
+                                          "source_model_path", "extra_volumes",
+                                          "VLLM_COMMAND"}
+                kv_lines = [
+                    f"{k}={v}" for k, v in extra_env.items()
+                    if k not in template_rendered_keys and v is not None
+                ]
+                if kv_lines:
+                    params["extra_env_list"] = kv_lines
+                if isinstance(vc, list) and vc:
+                    container_model = f"/workspace/{model_name_for_render}"
+                    src_container_prefix = src_model_path or remote_model_path
+                    params["vllm_command"] = _rewrite_vllm_command(
+                        vc, src_container_prefix, container_model, port
                     )
-            else:
-                yaml_content = _render_legacy_yaml(
-                    image, gpus, remote_model_path, port, tp_size,
-                    consul_host, consul_token, service_name, model.key_path,
-                    remote_key_dir, allow_consul, consul_port,
-                )
+                if isinstance(iss, bool):
+                    params["is_vllm_serve_style"] = iss
+                elif isinstance(iss, str):
+                    params["is_vllm_serve_style"] = iss.lower() in ("1", "true", "yes")
+            if extra_env:
+                params.update(extra_env)
+
+            errors = ts.validate_params(template_name, params)
+            if errors:
+                raise ValueError(f"模板参数校验失败: {'; '.join(errors)}")
+            yaml_content = ts.render_template(template_name, params)
+            # 渲染结果必须能变成 docker run，否则不要上传到服务器
+            build_docker_run_command(yaml_content)
         except ValueError:
             raise
-        except Exception:
-            yaml_content = _render_legacy_yaml(
-                image, gpus, remote_model_path, port, tp_size,
-                consul_host, consul_token, service_name, model.key_path,
-                remote_key_dir, allow_consul, consul_port,
-            )
 
         # 5. 上传 YAML
         set_deploy_progress(deploy_id, "upload_yaml", "正在上传配置文件...", 85)
         logger.info(f"[部署 {deploy_id}] 步骤5: 上传 YAML 到远程服务器")
         ssh.upload_content(yaml_content, REMOTE_YAML_PATH)
 
-        # 6. 执行 das-start
-        set_deploy_progress(deploy_id, "start_service", "正在启动服务...", 90)
-        logger.info(f"[部署 {deploy_id}] 步骤6: 执行 das-start")
-        exit_code, output, error = ssh.exec_command(
-            f"das-start start {REMOTE_YAML_PATH}", timeout=300
-        )
+        # 6. 直接 docker run。不调用 das-start（它会注入非法 extra host，导致容器起不来）
+        set_deploy_progress(deploy_id, "start_service", "正在启动容器...", 90)
+        logger.info("[部署 %s] 步骤6: docker run", deploy_id)
+        docker_cmd = build_docker_run_command(yaml_content)
+        exit_code, output, error = ssh.exec_command(docker_cmd, timeout=1800)
         if exit_code != 0:
-            # das-start 常把原因打在 stdout，stderr 为空时进度里只剩「执行失败:」
             detail = (error or output or "").strip() or f"exit_code={exit_code}"
             detail = detail[-800:]
-            logger.error("[部署 %s] das-start 失败 exit=%s: %s", deploy_id, exit_code, detail)
-            set_deploy_progress(deploy_id, "failed", f"das-start 执行失败: {detail}", 100, "failed")
+            logger.error("[部署 %s] 容器启动失败 exit=%s: %s", deploy_id, exit_code, detail)
+            set_deploy_progress(deploy_id, "failed", f"容器启动失败: {detail}", 100, "failed")
             update_deployment_status(db, deploy_id, "failed", yaml_content)
-            raise RuntimeError(f"das-start 执行失败: {detail}")
+            raise RuntimeError(f"容器启动失败: {detail}")
+
+        # 命令写错时 docker run 仍可能返回 0，容器随即退出。确认它还在跑。
+        time.sleep(3)
+        quoted_name = shlex.quote(service_name)
+        status_code, status_out, status_err = ssh.exec_command(
+            f"docker inspect -f '{{{{.State.Status}}}}' {quoted_name}",
+            timeout=30,
+        )
+        container_status = (status_out or "").strip()
+        if status_code != 0 or container_status != "running":
+            _, logs, _ = ssh.exec_command(f"docker logs --tail 80 {quoted_name}", timeout=30)
+            ssh.exec_command(f"docker rm -f {quoted_name}", timeout=60)
+            detail = (logs or status_err or container_status or "容器未保持运行").strip()[-800:]
+            logger.error("[部署 %s] 容器状态 %s: %s", deploy_id, container_status, detail)
+            set_deploy_progress(deploy_id, "failed", f"容器未保持运行: {detail}", 100, "failed")
+            update_deployment_status(db, deploy_id, "failed", yaml_content)
+            raise RuntimeError(f"容器未保持运行: {detail}")
 
         # 7. 更新数据库状态
         health_url = generate_health_check_url(server.ip, port, service_type, protocol)
@@ -454,6 +425,113 @@ def _run_deployment_impl(
     finally:
         if ssh:
             ssh.close()
+
+
+def build_docker_run_command(yaml_content: str) -> str:
+    """把容器 YAML 转成 docker run，不经过 das-start。
+
+    das-start 会自行注入 extra_hosts，IP 不合法时容器根本起不来。
+    这里只使用 YAML 里的镜像、挂载、环境变量、GPU 和 command。
+    """
+    import yaml
+
+    spec = yaml.safe_load(yaml_content) or {}
+    if not isinstance(spec, dict):
+        raise RuntimeError("部署配置无法解析")
+    name = str(spec.get("name") or "").strip()
+    image = str(spec.get("image") or "").strip()
+    if not name or not image:
+        raise RuntimeError("部署配置缺少容器名或镜像")
+
+    require = spec.get("require") if isinstance(spec.get("require"), dict) else {}
+    gpu_spec = require.get("gpus") if isinstance(require.get("gpus"), dict) else {}
+    devices = gpu_spec.get("device") or []
+    if isinstance(devices, str):
+        devices = [part.strip() for part in devices.split(",") if part.strip()]
+    elif isinstance(devices, (int, float)):
+        devices = [str(int(devices))]
+    else:
+        devices = [str(item).strip() for item in devices if str(item).strip()]
+
+    run_args = ["docker", "run", "-d", "--name", name]
+    network = str(spec.get("network") or "host").strip()
+    if network:
+        run_args += ["--network", network]
+    restart = str(spec.get("restart") or "always").strip()
+    if restart:
+        run_args += ["--restart", restart]
+    shm = spec.get("shm_size")
+    if shm:
+        run_args += ["--shm-size", str(shm)]
+    # 这批 GPU 机器的 Docker 只有 nvidia runtime，没有 --gpus 的 device driver。
+    # 与现有容器一致：--runtime=nvidia + NVIDIA_VISIBLE_DEVICES。
+    env_items = [str(item).strip() for item in (spec.get("environment") or []) if str(item).strip()]
+    if devices:
+        run_args += ["--runtime", "nvidia"]
+        if not any(item.startswith("NVIDIA_VISIBLE_DEVICES=") for item in env_items):
+            env_items.append("NVIDIA_VISIBLE_DEVICES=" + ",".join(devices))
+    for volume in spec.get("volumes") or []:
+        text = str(volume).strip()
+        if text:
+            run_args += ["-v", text]
+    for text in env_items:
+        run_args += ["-e", text]
+    entrypoint = spec.get("entrypoint")
+    if isinstance(entrypoint, list) and entrypoint:
+        run_args += ["--entrypoint", str(entrypoint[0])]
+        # 其余 entrypoint 片段并入 command 前面
+        extra_entry = [str(part) for part in entrypoint[1:]]
+    else:
+        extra_entry = []
+    run_args.append(image)
+    command = spec.get("command") or []
+    if isinstance(command, str):
+        command = shlex.split(command)
+    run_args.extend(extra_entry)
+    run_args.extend(str(part) for part in command)
+
+    # 同名残留容器（上次启动失败留下的）先清掉；不存在时 rm 非 0，不阻断启动
+    remove = " ".join(shlex.quote(part) for part in ["docker", "rm", "-f", name])
+    run = " ".join(shlex.quote(part) for part in run_args)
+    return f"{remove} >/dev/null 2>&1 || true; {run}"
+
+
+def _rewrite_vllm_command(
+    tokens: list,
+    src_container_prefix: str,
+    container_model: str,
+    port: int,
+) -> list:
+    """重写克隆过来的 vLLM 参数：模型路径对齐新挂载，监听端口用本次分配的端口。"""
+    rewritten = []
+    path_flags = {"--model", "--chat-template"}
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--port" and index + 1 < len(tokens):
+            rewritten.extend(["--port", str(port)])
+            index += 2
+            continue
+        if (
+            isinstance(token, str)
+            and token in path_flags
+            and index + 1 < len(tokens)
+            and isinstance(tokens[index + 1], str)
+            and tokens[index + 1].startswith("/")
+        ):
+            rewritten.append(token)
+            rewritten.append(
+                _rewrite_container_path(tokens[index + 1], src_container_prefix, container_model)
+            )
+            index += 2
+            continue
+        if index == 0 and isinstance(token, str) and token.startswith("/") and not token.startswith("--"):
+            rewritten.append(container_model)
+            index += 1
+            continue
+        rewritten.append(token)
+        index += 1
+    return rewritten
 
 
 def _rewrite_container_path(

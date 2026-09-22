@@ -6,7 +6,7 @@ mounts / gpu_ids），克隆流程：
 2. 在目标服务器上挑 GPU（自动选空闲；用户可显式覆盖）
 3. 决定端口（复用源端口；占用则向 +1 探测空闲端口）
 4. 模型在目标不存在时 rsync 同步（复用 deploy_service 的 sync_model_rsync）
-5. 渲染 vllm-chat 模板 + das-start 启动（与正常部署共用 _run_deployment_impl）
+5. 渲染 vllm-chat 模板 + docker run 启动（与正常部署共用 _run_deployment_impl）
 """
 import json
 import logging
@@ -232,8 +232,13 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
             continue
         if dst == "/opt/runtime_data":  # key 目录，由模板 key_path 单独处理
             continue
-        if dst.startswith("/workspace/") and dst == f"/workspace/{(src or '/').rstrip('/').split('/')[-1]}":
-            continue  # 模型挂载的容器内标准化形式
+        # 模板会按「模型目录 → /workspace/<模型名>」再挂一次。
+        # 只跳过与这一挂载完全相同的项。父目录挂载（/data/models → /workspace/models）
+        # 必须保留，否则命令里的 /workspace/models/<模型名> 在容器内不存在。
+        model_dir_name = seen_model_src.split("/")[-1] if seen_model_src else ""
+        template_dest = f"/workspace/{model_dir_name}" if model_dir_name else ""
+        if template_dest and dst == template_dest and src == seen_model_src:
+            continue
         # 还原 :ro / :rw 等修饰符（mounts 里是分开字段）
         mode = mount.get("Mode") or ""
         extra_volumes.append(f"{src}:{dst}:{mode}" if mode else f"{src}:{dst}")

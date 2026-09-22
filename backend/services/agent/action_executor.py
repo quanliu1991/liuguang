@@ -42,7 +42,7 @@ def bind_agent_deploy_progress(conversation_id: int, deploy_id: int, session_fac
     """把部署线程的进度写回智能体会话。
 
     动作状态 succeeded 只表示「已发起部署」，不是部署成功。
-    真实进度（含 das-start 失败）由 set_deploy_progress 推送。
+    真实进度（含 docker run 失败）由 set_deploy_progress 推送。
     """
     from database.models import SessionLocal
 

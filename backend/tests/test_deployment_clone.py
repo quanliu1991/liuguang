@@ -351,6 +351,25 @@ class ExtraVolumesAndEnvTest(unittest.TestCase):
         self.assertEqual(spec["extra_volumes"], [])
         self.assertEqual(spec["env"], {})
 
+    def test_keeps_parent_model_mount(self):
+        """源容器把模型父目录挂到 /workspace/models 时，这条挂载必须留下。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.20.2",
+            "entrypoint": ["vllm", "serve"],
+            "command": ["--model", "/workspace/models/Qwen3.6-35B-A3B", "--port", "34001"],
+            "argv": ["vllm", "serve", "--model", "/workspace/models/Qwen3.6-35B-A3B", "--port", "34001"],
+            "env": [],
+            "mounts": [
+                {"Source": "/data/models", "Destination": "/workspace/models", "Mode": ""},
+                {"Source": "/opt/models/chat_template.jinja", "Destination": "/chat_template.jinja", "Mode": "ro"},
+            ],
+            "gpu_ids": [6, 7],
+            "_port": 35004,
+        }
+        spec = self._run(info)
+        self.assertIn("/data/models:/workspace/models", spec["extra_volumes"])
+        self.assertIn("/opt/models/chat_template.jinja:/chat_template.jinja:ro", spec["extra_volumes"])
+
 
 if __name__ == "__main__":
     unittest.main()

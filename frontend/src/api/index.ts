@@ -179,7 +179,7 @@ export const detectConsulAcl = (consulHost: string, consulPort: number = 8500) =
   API.post('/consul/detect-acl', null, { params: { consul_host: consulHost, consul_port: consulPort } });
 
 // Digital Twin
-export const getDigitalTwin = () => API.get('/digital-twin');
+export const getDigitalTwin = () => API.get('/digital-twin', { timeout: 90000 });
 
 // Code Audit Monitor
 export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
@@ -187,6 +187,7 @@ export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
 // Agent
 export const getAgentConversations = () => API.get('/agent/conversations');
 export const createAgentConversation = (title = '新对话') => API.post('/agent/conversations', { title });
+export const deleteAgentConversation = (id: number) => API.delete(`/agent/conversations/${id}`);
 export const getAgentConversation = (id: number) => API.get(`/agent/conversations/${id}`);
 export const getAgentEvents = (id: number, afterId = 0) =>
   API.get(`/agent/conversations/${id}/events`, { params: { after_id: afterId } });

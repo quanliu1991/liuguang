@@ -1,8 +1,9 @@
 {
   "name": "hb-serve-chat",
-  "docker": "harbor.xxx.com/hb-serve:R26C10",
+  "docker": "docker.das-security.cn/hb/hb-serve-chat-gpu:cid-git-R26C20-v4.2.0-x86-o4",
   "type": "chat",
-  "description": "hb-serve Chat 推理服务模板, 基于 vLLM 支持 OpenAI 兼容接口",
+  "description": "hb-serve 对话服务。容器内执行 bash /workspace/hb-serve/run.sh",
+  "deployable": true,
   "support_models": ["Qwen", "Llama", "HengNao"],
   "default_port": 34001,
   "required_env": ["MODEL", "PORT", "TENSOR_PARALLEL_SIZE"],

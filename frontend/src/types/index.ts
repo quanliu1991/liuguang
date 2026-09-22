@@ -72,6 +72,7 @@ export type TemplateInfo = {
     default_env: Record<string, any>;
     gpu_min: number;
     tags: string[];
+    deployable?: boolean;
   };
 }
 

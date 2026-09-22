@@ -46,7 +46,7 @@ export default function DigitalTwinPage() {
 
   useEffect(() => {
     fetchData();
-    // 后端缓存 TTL=10s；3s 轮询在 SSH 采集慢时堆叠请求，改 10s 对齐缓存
+    // 采集要几十秒，后端缓存 60 秒；这里 10 秒拉一次，命中缓存时马上返回
     const interval = setInterval(fetchData, 10000);
     return () => clearInterval(interval);
   }, [fetchData]);

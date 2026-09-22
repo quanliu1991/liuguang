@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import ActionCard from './ActionCard';
 import MarkdownMessage from './MarkdownMessage';
 import ProgressCard from './ProgressCard';
 import QueryResultCard from './QueryResultCard';
 import type { AgentAction, AgentEvent } from '../../types';
+
+const VISIBLE_EVENT_COUNT = 40;
 
 function asAction(payload: Record<string, unknown>): AgentAction | null {
   if (typeof payload.id !== 'number' || typeof payload.action_type !== 'string') {
@@ -67,10 +70,28 @@ function latestProgressOnly(events: AgentEvent[]): AgentEvent[] {
 }
 
 export default function EventStream({ events }: { events: AgentEvent[] }) {
+  const anchorId = events[0]?.id ?? 0;
+  const [shownAnchor, setShownAnchor] = useState(anchorId);
+  const [showAll, setShowAll] = useState(false);
+  if (shownAnchor !== anchorId) {
+    setShownAnchor(anchorId);
+    setShowAll(false);
+  }
   const collapsed = latestProgressOnly(collapseDeltas(events));
+  const hiddenCount = showAll ? 0 : Math.max(0, collapsed.length - VISIBLE_EVENT_COUNT);
+  const visible = hiddenCount > 0 ? collapsed.slice(-VISIBLE_EVENT_COUNT) : collapsed;
   return (
     <div className="flex flex-col gap-3">
-      {collapsed.map((event) => {
+      {hiddenCount > 0 && (
+        <button
+          type="button"
+          className="self-center rounded-full border border-border px-3 py-1 text-xs text-text-secondary"
+          onClick={() => setShowAll(true)}
+        >
+          更早的 {hiddenCount} 条
+        </button>
+      )}
+      {visible.map((event) => {
         if (event.event_type === 'message.delta') {
           const text = String(event.payload.text || '');
           if (!text) return null;

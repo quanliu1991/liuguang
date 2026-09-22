@@ -407,7 +407,7 @@ const DeployFormPage: React.FC = () => {
   const latestImage = imageVersions.find((img) => img.is_latest === 1);
 
   // Group templates by category
-  const templatesByCategory = templates.reduce<Record<string, TemplateInfo[]>>((acc, tpl) => {
+  const templatesByCategory = templates.filter((tpl) => tpl.metadata.deployable).reduce<Record<string, TemplateInfo[]>>((acc, tpl) => {
     if (!acc[tpl.category]) acc[tpl.category] = [];
     acc[tpl.category].push(tpl);
     return acc;
@@ -586,8 +586,8 @@ const DeployFormPage: React.FC = () => {
                   {Object.entries(templatesByCategory).map(([category, tpls]) => (
                     <Select.OptGroup key={category} label={category}>
                       {tpls.map((t) => (
-                        <Option key={t.name} value={t.name}>
-                          {t.metadata.name} ({t.metadata.type})
+                        <Option key={t.name} value={t.name} title={t.metadata.description}>
+                          {t.metadata.name}
                         </Option>
                       ))}
                     </Select.OptGroup>

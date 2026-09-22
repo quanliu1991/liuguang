@@ -933,6 +933,8 @@ def get_deployment_progress(deploy_id: int):
         deploy = get_deployment(db, deploy_id)
         if deploy and deploy.status == "running":
             return {"step": "done", "message": "部署完成", "percent": 100, "status": "done"}
+        if deploy and deploy.status == "failed":
+            return {"step": "failed", "message": "部署失败", "percent": 100, "status": "failed"}
     finally:
         db.close()
     return {"step": "none", "message": "", "percent": 0, "status": "pending"}

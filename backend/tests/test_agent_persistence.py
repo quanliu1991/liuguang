@@ -7,13 +7,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from database.models import Base, AgentAction, AgentAuditLog, AgentConversation, AgentMessage
+from database.models import Base, AgentAction, AgentAuditLog, AgentConversation, AgentEvent, AgentMessage
 from api.agent import (
     ActionConfirmError,
     cancel_action,
     confirm_action,
     create_conversation,
     create_message,
+    delete_conversation,
     expire_stale_actions,
     get_action,
     get_conversation,
@@ -159,6 +160,41 @@ class AgentPersistenceTest(unittest.TestCase):
         self.assertIn("action.proposed", events)
         self.assertIn("action.confirmed", events)
         self.assertTrue(all("secret" not in (row.summary or "") for row in logs))
+
+    def test_delete_conversation_removes_its_records_only(self):
+        target = create_conversation(self.db, title="要删的")
+        kept = create_conversation(self.db, title="留下的")
+        target_id = target.id
+        kept_id = kept.id
+        create_message(self.db, target_id, role="user", content="你好")
+        self.db.add(AgentEvent(conversation_id=target_id, event_type="turn.completed", payload="{}"))
+        self.db.commit()
+        action, _token = propose_action(
+            self.db,
+            conversation_id=target_id,
+            action_type="deploy",
+            params={"server_id": 1},
+        )
+        action_id = action.id
+
+        self.assertTrue(delete_conversation(self.db, target_id))
+
+        self.assertIsNone(get_conversation(self.db, target_id))
+        self.assertEqual(list_messages(self.db, target_id), [])
+        self.assertEqual(self.db.query(AgentEvent).filter(AgentEvent.conversation_id == target_id).count(), 0)
+        self.assertIsNone(get_action(self.db, action_id))
+        self.assertEqual(self.db.query(AgentAuditLog).filter(AgentAuditLog.conversation_id == target_id).count(), 0)
+        self.assertEqual(get_conversation(self.db, kept_id).title, "留下的")
+
+    def test_running_conversation_cannot_be_deleted(self):
+        conversation = create_conversation(self.db)
+        conversation.status = "running"
+        self.db.commit()
+
+        with self.assertRaises(ValueError):
+            delete_conversation(self.db, conversation.id)
+
+        self.assertEqual(get_conversation(self.db, conversation.id).status, "running")
 
 
 if __name__ == "__main__":
