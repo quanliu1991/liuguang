@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from api.agent import confirm_action, create_conversation, propose_action
+from api.agent import confirm_action, create_conversation, list_events, propose_action
 from database.models import Base, Deployment, Model, Server
 from services.agent.action_executor import ActionExecutor, ActionExecutorError
 from services.agent.constants import UNDEPLOY_RISK_WARNING
@@ -83,6 +83,30 @@ class AgentExecutorTest(unittest.TestCase):
         self.assertEqual(result.status, "succeeded")
         self.assertEqual(result.deployment_id, 77)
         self.assertEqual(again.id, result.id)
+
+    def test_deploy_progress_failure_is_written_to_conversation(self):
+        """动作 succeeded 只表示已发起。进度事件必须带真实 percent/message，失败要推回会话。"""
+        from services.agent.action_executor import bind_agent_deploy_progress
+        from services.deploy_service import clear_deploy_progress, set_deploy_progress
+
+        deploy_id = 48
+        set_deploy_progress(deploy_id, "initializing", "正在初始化部署...", 0, "running")
+        factory = sessionmaker(bind=self.db.get_bind())
+        bind_agent_deploy_progress(self.conversation.id, deploy_id, session_factory=factory)
+        set_deploy_progress(deploy_id, "failed", "das-start 执行失败: boom", 100, "failed")
+
+        progress_events = [
+            event for event in list_events(self.db, self.conversation.id)
+            if event.event_type == "deployment.progress"
+        ]
+        self.assertGreaterEqual(len(progress_events), 2)
+        last = json.loads(progress_events[-1].payload)
+        self.assertEqual(last["deployment_id"], deploy_id)
+        self.assertEqual(last["percent"], 100)
+        self.assertEqual(last["status"], "failed")
+        self.assertIn("das-start", last["message"])
+        self.assertNotEqual(last["status"], "succeeded")
+        clear_deploy_progress(deploy_id)
 
     def test_execute_undeploy_keeps_risk_warning(self):
         deploy = Deployment(

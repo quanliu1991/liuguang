@@ -50,8 +50,24 @@ function collapseDeltas(events: AgentEvent[]): AgentEvent[] {
   return out;
 }
 
+/** 同一部署只保留最新一条进度，避免每一步一张卡片，也避免 0% 的旧事件盖住失败结果。 */
+function latestProgressOnly(events: AgentEvent[]): AgentEvent[] {
+  const lastIndex = new Map<string, number>();
+  events.forEach((event, index) => {
+    if (event.event_type !== 'deployment.progress') return;
+    const deployId = event.payload.deployment_id;
+    lastIndex.set(deployId == null ? `event-${event.id}` : String(deployId), index);
+  });
+  return events.filter((event, index) => {
+    if (event.event_type !== 'deployment.progress') return true;
+    const deployId = event.payload.deployment_id;
+    const key = deployId == null ? `event-${event.id}` : String(deployId);
+    return lastIndex.get(key) === index;
+  });
+}
+
 export default function EventStream({ events }: { events: AgentEvent[] }) {
-  const collapsed = collapseDeltas(events);
+  const collapsed = latestProgressOnly(collapseDeltas(events));
   return (
     <div className="flex flex-col gap-3">
       {collapsed.map((event) => {

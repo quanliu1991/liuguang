@@ -36,27 +36,55 @@ REMOTE_MODEL_FIND_MAXDEPTH = int(os.environ.get("LIUGUANG_MODEL_FIND_MAXDEPTH", 
 # In-memory progress store: {deploy_id: {"step": str, "message": str, "percent": int, "status": str}}
 # 注意：进程内 dict，多 worker / 重启会丢失；前端发现拿不到时会回退到查询 Deployment.status
 _deploy_progress: dict[int, dict] = {}
+_progress_watchers: dict[int, list] = {}
 _progress_lock = threading.Lock()
 
 
 def set_deploy_progress(deploy_id: int, step: str, message: str, percent: int, status: str = "running"):
+    payload = {
+        "step": step,
+        "message": message,
+        "percent": percent,
+        "status": status,
+    }
     with _progress_lock:
-        _deploy_progress[deploy_id] = {
-            "step": step,
-            "message": message,
-            "percent": percent,
-            "status": status,
-        }
+        _deploy_progress[deploy_id] = payload
+        watchers = list(_progress_watchers.get(deploy_id, []))
+        if status in ("done", "failed"):
+            _progress_watchers.pop(deploy_id, None)
+    for callback in watchers:
+        try:
+            callback(dict(payload))
+        except Exception:
+            logger.exception("部署进度回调失败 deploy=%s step=%s", deploy_id, step)
+
+
+def watch_deploy_progress(deploy_id: int, callback):
+    """部署线程每次 set_deploy_progress 时回调。终态（done/failed）后自动摘除。"""
+    with _progress_lock:
+        _progress_watchers.setdefault(deploy_id, []).append(callback)
+
+
+def unwatch_deploy_progress(deploy_id: int, callback):
+    with _progress_lock:
+        watchers = _progress_watchers.get(deploy_id)
+        if not watchers:
+            return
+        _progress_watchers[deploy_id] = [item for item in watchers if item is not callback]
+        if not _progress_watchers[deploy_id]:
+            _progress_watchers.pop(deploy_id, None)
 
 
 def get_deploy_progress(deploy_id: int) -> dict | None:
     with _progress_lock:
-        return _deploy_progress.get(deploy_id)
+        progress = _deploy_progress.get(deploy_id)
+        return dict(progress) if progress else None
 
 
 def clear_deploy_progress(deploy_id: int):
     with _progress_lock:
         _deploy_progress.pop(deploy_id, None)
+        _progress_watchers.pop(deploy_id, None)
 
 
 def _search_model_on_server(ssh: SSHService, model_name: str) -> str | None:
@@ -383,9 +411,13 @@ def _run_deployment_impl(
             f"das-start start {REMOTE_YAML_PATH}", timeout=300
         )
         if exit_code != 0:
-            set_deploy_progress(deploy_id, "failed", f"das-start 执行失败: {error}", 100, "failed")
+            # das-start 常把原因打在 stdout，stderr 为空时进度里只剩「执行失败:」
+            detail = (error or output or "").strip() or f"exit_code={exit_code}"
+            detail = detail[-800:]
+            logger.error("[部署 %s] das-start 失败 exit=%s: %s", deploy_id, exit_code, detail)
+            set_deploy_progress(deploy_id, "failed", f"das-start 执行失败: {detail}", 100, "failed")
             update_deployment_status(db, deploy_id, "failed", yaml_content)
-            raise RuntimeError(f"das-start 执行失败: {error}")
+            raise RuntimeError(f"das-start 执行失败: {detail}")
 
         # 7. 更新数据库状态
         health_url = generate_health_check_url(server.ip, port, service_type, protocol)

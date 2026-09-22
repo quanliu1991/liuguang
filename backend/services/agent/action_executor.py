@@ -17,7 +17,12 @@ from api.server import ServerCreate, ServerUpdate, create_server, delete_server,
 from database.models import AgentAction
 from services.agent.constants import UNDEPLOY_RISK_WARNING
 from services.agent.redaction import redact_value
-from services.deploy_service import run_deployment_async
+from services.deploy_service import (
+    get_deploy_progress,
+    run_deployment_async,
+    unwatch_deploy_progress,
+    watch_deploy_progress,
+)
 from services.ssh_service import SSHService
 
 logger = logging.getLogger(__name__)
@@ -26,10 +31,54 @@ DeployFn = Callable[[Session, dict[str, Any]], dict[str, Any]]
 UndeployFn = Callable[[Session, dict[str, Any]], dict[str, Any]]
 
 UNDEPLOY_RESULT_MESSAGE = "删除请求已执行，不代表实例已确认释放资源。"
+_PROGRESS_ACTION_TYPES = {"deploy", "clone_deployment", "deploy_from_snapshot"}
 
 
 class ActionExecutorError(ValueError):
     pass
+
+
+def bind_agent_deploy_progress(conversation_id: int, deploy_id: int, session_factory=None) -> None:
+    """把部署线程的进度写回智能体会话。
+
+    动作状态 succeeded 只表示「已发起部署」，不是部署成功。
+    真实进度（含 das-start 失败）由 set_deploy_progress 推送。
+    """
+    from database.models import SessionLocal
+
+    factory = session_factory or SessionLocal
+
+    def _on_progress(progress: dict) -> None:
+        db = factory()
+        try:
+            from api.agent import append_event
+
+            append_event(
+                db,
+                conversation_id,
+                "deployment.progress",
+                {"deployment_id": deploy_id, **progress},
+            )
+        except Exception:
+            logger.exception("写入部署进度事件失败 deploy=%s", deploy_id)
+            try:
+                db.rollback()
+            except Exception:
+                pass
+        finally:
+            db.close()
+
+    current = get_deploy_progress(deploy_id)
+    if current and current.get("status") in ("done", "failed"):
+        _on_progress(current)
+        return
+    watch_deploy_progress(deploy_id, _on_progress)
+    current = get_deploy_progress(deploy_id)
+    if not current:
+        return
+    _on_progress(current)
+    if current.get("status") in ("done", "failed"):
+        unwatch_deploy_progress(deploy_id, _on_progress)
 
 
 def _hash_text(value: str) -> str:
@@ -538,6 +587,8 @@ class ActionExecutor:
                 summary={"action_type": action.action_type, "result": result},
                 status="succeeded",
             )
+            if action.action_type in _PROGRESS_ACTION_TYPES and action.deployment_id:
+                bind_agent_deploy_progress(action.conversation_id, action.deployment_id)
             return action
         except Exception as exc:
             # session 可能已处于 failed 事务状态（flush 期 IntegrityError 等），

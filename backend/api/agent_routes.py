@@ -204,13 +204,6 @@ def create_agent_router() -> APIRouter:
             raise HTTPException(409, str(exc)) from exc
         payload = to_action_response(executed)
         append_event(db, executed.conversation_id, "action.status", payload)
-        if executed.deployment_id:
-            append_event(
-                db,
-                executed.conversation_id,
-                "deployment.progress",
-                {"deployment_id": executed.deployment_id, "status": executed.status},
-            )
         return payload
 
     @router.post("/actions/{action_id}/cancel")
