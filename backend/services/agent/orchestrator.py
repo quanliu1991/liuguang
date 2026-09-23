@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import datetime
@@ -20,6 +21,7 @@ from api.agent import (
 from services.agent.codex_runtime import CodexEvent, CodexRuntime, FakeCodexRuntime
 from services.agent.page_context import sanitize_page_context
 from services.agent.redaction import redact_value
+from database.models import SessionLocal
 from services.agent.tools.registry import PROPOSAL_TOOLS, ToolError, invoke_tool
 
 logger = logging.getLogger(__name__)
@@ -81,7 +83,16 @@ class AgentOrchestrator:
             assistant_chunks: list[str] = []
 
             async def execute_tool(name: str, arguments: dict) -> Any:
-                return self._run_allowlisted_tool(db, conversation_id, name, arguments)
+                # 工具里的 SSH（例如全机搜模型）是同步的。放在事件循环里会堵住
+                # 唯一的 uvicorn worker，前端 15 秒轮询就会报 timeout of 15000ms exceeded。
+                def run() -> Any:
+                    tool_db = SessionLocal()
+                    try:
+                        return self._run_allowlisted_tool(tool_db, conversation_id, name, arguments)
+                    finally:
+                        tool_db.close()
+
+                return await asyncio.to_thread(run)
 
             async for event in self.runtime.run_turn(
                 thread_id,
@@ -150,7 +161,11 @@ class AgentOrchestrator:
         try:
             result = invoke_tool(db, name, arguments)
         except ToolError as exc:
-            raise ValueError(str(exc)) from exc
+            message = str(exc)
+            # 未授权工具仍整轮失败；查不到部署这类错误回给模型继续答。
+            if "is not allowed" in message:
+                raise ValueError(message) from exc
+            return {"ok": False, "error": message}
         if name in PROPOSAL_TOOLS and isinstance(result, dict) and "action_type" in result:
             action, raw_token = propose_action(
                 db,

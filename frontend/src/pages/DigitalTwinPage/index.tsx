@@ -62,19 +62,19 @@ export default function DigitalTwinPage() {
       initial={{ opacity: 0, y: 12 }}
       animate={{ opacity: 1, y: 0 }}
       className="min-h-screen"
-      style={{ background: 'linear-gradient(180deg, #F5F7FB 0%, #EEF1F8 100%)' }}
+      style={{ background: 'var(--bg)', color: 'var(--text)' }}
     >
       {/* Header */}
       <div className="px-6 pt-5 pb-3">
         <div className="flex items-center justify-between mb-4">
           <div>
-            <h1 className="text-xl font-bold text-gray-800 flex items-center gap-2">
+            <h1 className="text-xl font-bold text-[var(--text)] flex items-center gap-2">
               <div className="w-9 h-9 rounded-xl flex items-center justify-center" style={{ background: 'linear-gradient(135deg, #5B8CFF, #8B5CF6)' }}>
                 <Cpu size={18} className="text-white" />
               </div>
               算力数字孪生
             </h1>
-            <p className="text-xs text-gray-400 mt-1 ml-11">实时感知模型、请求与算力的流动</p>
+            <p className="text-xs text-[var(--text-muted)] mt-1 ml-11">实时感知模型、请求与算力的流动</p>
           </div>
           <div className="flex items-center gap-2">
             <button

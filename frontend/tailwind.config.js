@@ -13,17 +13,17 @@ export default {
           dark: '#3B6BDD',
         },
         bg: {
-          DEFAULT: '#F5F7FB',
-          card: '#FFFFFF',
+          DEFAULT: 'var(--bg)',
+          card: 'var(--bg-card)',
         },
         text: {
-          primary: '#111827',
-          secondary: '#6B7280',
-          muted: '#9CA3AF',
+          primary: 'var(--text)',
+          secondary: 'var(--text-secondary)',
+          muted: 'var(--text-muted)',
         },
         border: {
-          DEFAULT: 'rgba(0,0,0,0.06)',
-          light: 'rgba(0,0,0,0.04)',
+          DEFAULT: 'var(--border)',
+          light: 'var(--border)',
         },
       },
       fontFamily: {
@@ -46,7 +46,7 @@ export default {
         header: '72px',
       },
       width: {
-        sidebar: '280px',
+        sidebar: '260px',
       },
     },
   },

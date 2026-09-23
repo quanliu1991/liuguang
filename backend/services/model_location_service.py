@@ -263,6 +263,12 @@ def cascade_delete_server(db: Session, server_id: int) -> bool:
     if not server:
         return False
     db.query(ModelLocation).filter(ModelLocation.server_id == server_id).delete()
+    try:
+        from database.models import ImageLocation
+
+        db.query(ImageLocation).filter(ImageLocation.server_id == server_id).delete()
+    except Exception:
+        pass
     db.query(Deployment).filter(
         Deployment.server_id == server_id,
         Deployment.status.in_(("pending", "running")),

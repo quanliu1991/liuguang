@@ -118,7 +118,7 @@ const ServerPage: React.FC = () => {
       render: (text: string) => (
         <span className="flex items-center gap-2">
           <Server size={16} className="text-text-muted" />
-          <span className="font-medium" style={{ color: '#111827' }}>{text}</span>
+          <span className="font-medium" style={{ color: 'var(--text)' }}>{text}</span>
         </span>
       ),
     },
@@ -194,7 +194,7 @@ const ServerPage: React.FC = () => {
             <Server size={20} className="text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-semibold" style={{ color: '#111827' }}>
+            <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               服务器管理
             </h1>
             <p className="text-sm" style={{ color: '#9CA3AF' }}>
@@ -226,8 +226,8 @@ const ServerPage: React.FC = () => {
         className="overflow-hidden"
         style={{
           borderRadius: '20px',
-          background: 'rgba(255,255,255,0.9)',
-          border: '1px solid rgba(0,0,0,0.06)',
+          background: 'var(--bg-card)',
+          border: '1px solid rgba(255,255,255,0.08)',
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >

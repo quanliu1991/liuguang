@@ -29,7 +29,7 @@ shm_size: 10g
 {% if vllm_command %}
 command: [{% for c in vllm_command %}{% if not loop.first %}, {% endif %}{{ c | tojson }}{% endfor %}]
 {% elif is_vllm_serve_style %}
-command: ["/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}", "--task", "embedding"]
+command: ["/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}", "--runner", "pooling"]
 {% else %}
 command: ["python3", "-m", "vllm.entrypoints.openai.api_server", "--model", "/workspace/{{ model_name }}", "--tensor-parallel-size", "{{ tp_size }}", "--port", "{{ port }}", "--task", "embedding"]
 {% endif %}

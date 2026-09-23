@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shlex
@@ -88,24 +89,141 @@ def clear_deploy_progress(deploy_id: int):
         _progress_watchers.pop(deploy_id, None)
 
 
-def _search_model_on_server(ssh: SSHService, model_name: str) -> str | None:
-    """在目标服务器上搜索模型目录, 按优先级遍历常见路径
+def _remote_dir_has_weights(ssh: SSHService, path: str) -> bool:
+    """目录里要有权重文件才算模型在。空目录（例如只建了文件夹）不能当已存在。"""
+    quoted = shlex.quote(path)
+    code, _, _ = ssh.exec_command(
+        f"test -d {quoted} && "
+        f"find {quoted} -maxdepth 1 \\( -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' \\) "
+        f"| head -1 | grep -q ."
+    )
+    return code == 0
 
-    Returns:
-        找到的模型绝对路径, 或 None
-    """
+
+def image_ref_key(ref: str) -> str:
+    """去掉仓库前缀，只留 org/name:tag，用来判断目标机是否已有同一镜像。"""
+    text = (ref or "").strip()
+    if not text or "<none>" in text:
+        return ""
+    last = text.rsplit("/", 1)[-1]
+    if ":" in last:
+        name, tag = text.rsplit(":", 1)
+    else:
+        name, tag = text, "latest"
+    parts = [part for part in name.split("/") if part]
+    while parts and ("." in parts[0] or ":" in parts[0] or parts[0] in {"localhost", "docker.io"}):
+        parts = parts[1:]
+    tail = "/".join(parts[-2:]) if len(parts) >= 2 else (parts[0] if parts else name)
+    return f"{tail}:{tag}".lower()
+
+
+def image_is_present(requested: str, local_refs: list[str]) -> bool:
+    wanted = (requested or "").strip()
+    wanted_key = image_ref_key(wanted)
+    if not wanted or not wanted_key:
+        return False
+    for ref in local_refs:
+        if ref.strip() == wanted or image_ref_key(ref) == wanted_key:
+            return True
+    return False
+
+
+def filter_runtime_images(docker_images_output: str) -> list[str]:
+    """只留 vLLM 和 hb-serve，供用户改选已在目标机上的镜像。"""
+    found: list[str] = []
+    seen: set[str] = set()
+    for line in (docker_images_output or "").splitlines():
+        ref = line.strip()
+        low = ref.lower()
+        if not ref or "<none>" in low:
+            continue
+        if "vllm" not in low and "hb-serve" not in low:
+            continue
+        if ref in seen:
+            continue
+        seen.add(ref)
+        found.append(ref)
+    return found
+
+
+def missing_image_warning(server_name: str, image: str, local_refs: list[str], error: str | None = None) -> str | None:
+    """目标机没有本次镜像时，说明拉取耗时并列出可替换的本地镜像。已有则不提示。"""
+    if error:
+        return (
+            f"没能查看 {server_name} 上的镜像（{error}）。"
+            f"如果这台机器没有 {image}，确认后会现场拉取，需要较长时间。"
+        )
+    if image_is_present(image, local_refs):
+        return None
+    lines = [
+        f"{server_name} 上没有镜像 {image}。确认部署后会现场拉取，需要较长时间。",
+    ]
+    if local_refs:
+        lines.append("这台机器上已有的 vLLM / hb-serve 镜像，可以改用其中之一：")
+        lines.extend(f"- {ref}" for ref in local_refs)
+    else:
+        lines.append("这台机器上没有已有的 vLLM 或 hb-serve 镜像。")
+    return "\n".join(lines)
+
+
+def list_server_runtime_images(server) -> tuple[list[str], str | None]:
+    """SSH 到目标机执行 docker images。失败时返回错误说明，不抛给提案。"""
+    ssh = None
+    try:
+        ssh = SSHService(
+            host=server.ip,
+            username=server.ssh_user,
+            key_content=getattr(server, "ssh_key", None) or None,
+            port=getattr(server, "ssh_port", None) or 22,
+        )
+        code, out, err = ssh.exec_command("docker images --format '{{.Repository}}:{{.Tag}}'", timeout=30)
+    except Exception as exc:
+        return [], str(exc)
+    finally:
+        if ssh:
+            ssh.close()
+    if code != 0:
+        detail = (err or out or "docker images 失败").strip()
+        return [], detail[:200]
+    return filter_runtime_images(out), None
+
+
+def _normalize_model_path(path: str) -> str:
+    """横线和下划线视为同一路径，用来认出 qw3-5 和 qw3_5 这种登记笔误。"""
+    return (path or "").rstrip("/").replace("-", "_")
+
+
+def pick_weighted_model_dir(candidates: list[str], preferred: str | None = None) -> str | None:
+    """在已经确认有权重的目录里选一个。登记路径的横线/下划线写法优先。"""
+    found = [path for path in candidates if path]
+    if not found:
+        return None
+    if preferred:
+        target = _normalize_model_path(preferred)
+        for path in found:
+            if _normalize_model_path(path) == target:
+                return path
+    return found[0]
+
+
+def _search_model_on_server(ssh: SSHService, model_name: str, preferred: str | None = None) -> str | None:
+    """在目标服务器上搜索模型目录。同名目录都要看，空目录不能挡住后面的真路径。"""
+    weighted: list[str] = []
     for search_dir in REMOTE_MODEL_SEARCH_DIRS:
         cmd = (
             f"find {shlex.quote(search_dir)} -maxdepth {REMOTE_MODEL_FIND_MAXDEPTH} "
-            f"-type d -name {shlex.quote(model_name)} 2>/dev/null | head -1"
+            f"-type d -name {shlex.quote(model_name)} 2>/dev/null"
         )
-        exit_code, output, _ = ssh.exec_command(cmd, timeout=60)
-        if exit_code == 0:
-            found_path = output.strip()
-            if found_path:
-                logger.info(f"在目标服务器找到模型: {found_path}")
-                return found_path
-    return None
+        _, output, _ = ssh.exec_command(cmd, timeout=60)
+        for found_path in [line.strip() for line in (output or "").splitlines() if line.strip()]:
+            if _remote_dir_has_weights(ssh, found_path):
+                weighted.append(found_path)
+            else:
+                logger.info(f"跳过空模型目录: {found_path}")
+    chosen = pick_weighted_model_dir(weighted, preferred)
+    if chosen:
+        logger.info(f"在目标服务器找到模型: {chosen}")
+    return chosen
 
 
 def _run_deployment_impl(
@@ -178,34 +296,24 @@ def _run_deployment_impl(
             .filter(ModelLocation.model_id == model.id, ModelLocation.server_id == server.id)
             .first()
         )
-        if registered_loc:
-            # 检测"目录存在但为空"：曾发现过的空目录（rsync 中断、误登记等）会导致
-            # 部署把空目录挂进容器，vLLM 报 chat_template 不存在等难懂错误。
-            # 必须看到至少一个 safetensors / bin / pt 文件才算有效模型目录。
-            exit_code, _, _ = ssh.exec_command(
-                f"test -d {shlex.quote(registered_loc.path)} && "
-                f"find {shlex.quote(registered_loc.path)} -maxdepth 1 -name '*.safetensors' -o -name '*.bin' -o -name '*.pt' 2>/dev/null | head -1 | grep -q ."
+        registered_path = registered_loc.path if registered_loc else ""
+        if registered_loc and _remote_dir_has_weights(ssh, registered_loc.path):
+            remote_model_path = registered_loc.path
+            logger.info(f"[部署 {deploy_id}] 使用登记路径: {remote_model_path}")
+            registered_loc.last_seen_at = datetime.utcnow()
+            registered_loc.verified = 1
+            db.commit()
+        elif registered_loc:
+            logger.warning(
+                f"[部署 {deploy_id}] 登记路径 {registered_loc.path} 不存在或为空目录, 改为搜索"
             )
-            if exit_code == 0:
-                remote_model_path = registered_loc.path
-                logger.info(f"[部署 {deploy_id}] 使用登记路径: {remote_model_path}")
-                # 部署成功使用后刷新 last_seen_at
-                registered_loc.last_seen_at = datetime.utcnow()
-                registered_loc.verified = 1
+            if registered_loc.verified:
+                registered_loc.verified = 0
                 db.commit()
-            else:
-                logger.warning(
-                    f"[部署 {deploy_id}] 登记路径 {registered_loc.path} 不存在或为空目录, 改为搜索"
-                )
-                # 标记 verified=0：下次扫描会重新核实，避免持续引用一个空目录
-                if registered_loc.verified:
-                    registered_loc.verified = 0
-                    db.commit()
 
         if not remote_model_path:
-            remote_model_path = _search_model_on_server(ssh, model.name)
+            remote_model_path = _search_model_on_server(ssh, model.name, preferred=registered_path or None)
             if remote_model_path:
-                # 命中即登记（统一走 upsert_location，避免与手动登记产生重复行）
                 from services.model_location_service import upsert_location
                 upsert_location(
                     db,
@@ -215,6 +323,9 @@ def _run_deployment_impl(
                     source="discovered",
                     verified=True,
                 )
+                if model.path and registered_path and model.path == registered_path:
+                    model.path = remote_model_path
+                    db.commit()
 
         remote_key_dir = f"{REMOTE_KEY_DIR}/{model.name}"
 
@@ -223,8 +334,18 @@ def _run_deployment_impl(
             logger.info(f"[部署 {deploy_id}] 目标服务器已有模型: {remote_model_path}")
         else:
             logger.info(f"[部署 {deploy_id}] 模型未找到, 开始同步到 {REMOTE_MODEL_DIR}")
-            if not os.path.exists(model.path):
-                raise RuntimeError(f"本地模型路径不存在: {model.path}")
+            if registered_path:
+                raise RuntimeError(
+                    f"服务器 {server.name} 上登记的路径没有权重文件: {registered_path}。"
+                    "同名目录里也没有找到 safetensors、bin 或 pt。"
+                    "请把模型分布改成这台机器上真正的权重目录后再部署。"
+                )
+            if not model.path or not os.path.exists(model.path):
+                raise RuntimeError(
+                    f"目标服务器上没有找到模型 {model.name} 的权重。"
+                    f"控制机上也没有可同步的目录（记录的路径是 {model.path or '空'}）。"
+                    "请先在模型分布里登记这台服务器上的真实路径。"
+                )
 
             remote_model_path = f"{REMOTE_MODEL_DIR}/{model.name}"
 
@@ -351,7 +472,7 @@ def _run_deployment_impl(
                 raise ValueError(f"模板参数校验失败: {'; '.join(errors)}")
             yaml_content = ts.render_template(template_name, params)
             # 渲染结果必须能变成 docker run，否则不要上传到服务器
-            build_docker_run_command(yaml_content)
+            build_docker_run_command(yaml_content, gpu_mode=detect_gpu_launch_mode(ssh))
         except ValueError:
             raise
 
@@ -363,7 +484,7 @@ def _run_deployment_impl(
         # 6. 直接 docker run。不调用 das-start（它会注入非法 extra host，导致容器起不来）
         set_deploy_progress(deploy_id, "start_service", "正在启动容器...", 90)
         logger.info("[部署 %s] 步骤6: docker run", deploy_id)
-        docker_cmd = build_docker_run_command(yaml_content)
+        docker_cmd = build_docker_run_command(yaml_content, gpu_mode=detect_gpu_launch_mode(ssh))
         exit_code, output, error = ssh.exec_command(docker_cmd, timeout=1800)
         if exit_code != 0:
             detail = (error or output or "").strip() or f"exit_code={exit_code}"
@@ -373,22 +494,18 @@ def _run_deployment_impl(
             update_deployment_status(db, deploy_id, "failed", yaml_content)
             raise RuntimeError(f"容器启动失败: {detail}")
 
-        # 命令写错时 docker run 仍可能返回 0，容器随即退出。确认它还在跑。
-        time.sleep(3)
-        quoted_name = shlex.quote(service_name)
-        status_code, status_out, status_err = ssh.exec_command(
-            f"docker inspect -f '{{{{.State.Status}}}}' {quoted_name}",
-            timeout=30,
+        # docker run 返回 0 只说明容器被创建。--restart always 时进程已崩溃也会短暂显示 running。
+        # 必须看到一次真实请求成功，才算部署完成。
+        set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 92)
+        wait_until_service_ready(
+            ssh,
+            deploy_id=deploy_id,
+            service_name=service_name,
+            port=port,
+            service_type=service_type,
+            model_name=model_name_for_render,
+            api_key=api_key,
         )
-        container_status = (status_out or "").strip()
-        if status_code != 0 or container_status != "running":
-            _, logs, _ = ssh.exec_command(f"docker logs --tail 80 {quoted_name}", timeout=30)
-            ssh.exec_command(f"docker rm -f {quoted_name}", timeout=60)
-            detail = (logs or status_err or container_status or "容器未保持运行").strip()[-800:]
-            logger.error("[部署 %s] 容器状态 %s: %s", deploy_id, container_status, detail)
-            set_deploy_progress(deploy_id, "failed", f"容器未保持运行: {detail}", 100, "failed")
-            update_deployment_status(db, deploy_id, "failed", yaml_content)
-            raise RuntimeError(f"容器未保持运行: {detail}")
 
         # 7. 更新数据库状态
         health_url = generate_health_check_url(server.ip, port, service_type, protocol)
@@ -405,7 +522,7 @@ def _run_deployment_impl(
             deploy_record.probe_endpoint = health_url
 
         # 8. 更新状态
-        set_deploy_progress(deploy_id, "done", "部署成功!", 100, "done")
+        set_deploy_progress(deploy_id, "done", "请求测试通过，服务已就绪", 100, "done")
         update_deployment_status(db, deploy_id, "running", yaml_content)
         db.commit()
         # 协同：部署成功使用过登记路径 → Model.path 若为空，从 ModelLocation 回填
@@ -427,7 +544,206 @@ def _run_deployment_impl(
             ssh.close()
 
 
-def build_docker_run_command(yaml_content: str) -> str:
+_STARTUP_HINTS = (
+    ("Address already in use", "端口已被占用。请换一个端口后重新部署。Kubernetes 节点上，42002 这类端口可能被 kube-apiserver 当作连接 etcd 的源端口，不一定显示成正在监听。"),
+    ("Errno 98", "端口已被占用。请换一个端口后重新部署。Kubernetes 节点上，42002 这类端口可能被 kube-apiserver 当作连接 etcd 的源端口，不一定显示成正在监听。"),
+    ("unrecognized arguments", "当前镜像不支持这条启动参数。请按该镜像的版本修改启动命令，或换用匹配的镜像。"),
+    ("unknown or invalid runtime name", "这台机器没有登记 nvidia runtime。应使用 --gpus，而不是 --runtime nvidia。"),
+    ("could not select device driver", "这台机器的 Docker 不支持 --gpus。应使用 --runtime nvidia。"),
+    ("CUDA out of memory", "显存不足。请换一张空闲 GPU，或先停掉占用这张卡的其他容器。"),
+    ("OutOfMemoryError", "显存不足。请换一张空闲 GPU，或先停掉占用这张卡的其他容器。"),
+)
+
+
+_PROBLEM_LINE_NEEDLES = (
+    "Address already in use",
+    "Errno 98",
+    "unrecognized arguments",
+    "unknown or invalid runtime name",
+    "could not select device driver",
+    "CUDA out of memory",
+    "OutOfMemoryError",
+    "Traceback",
+    "OSError",
+    "RuntimeError",
+    "ValueError",
+    "Error:",
+    "[ERROR]",
+    "[ALERT]",
+    "sock.bind",
+)
+
+
+def startup_failure_advice(log_text: str, port: int | None = None) -> str:
+    """从容器日志里挑出第一条能指导改方案的说明。没有命中时返回空字符串。"""
+    text = log_text or ""
+    port_prefix = f"当前端口是 {int(port)}。" if port else ""
+    for marker, advice in _STARTUP_HINTS:
+        if marker in text:
+            if marker in ("Address already in use", "Errno 98"):
+                return port_prefix + advice
+            return advice
+    return ""
+
+
+def _startup_log_is_fatal(log_text: str) -> bool:
+    return bool(startup_failure_advice(log_text))
+
+
+def extract_problem_log(log_text: str, limit: int = 1200) -> str:
+    """抽出能看出启动失败原因的日志，丢掉 vLLM 横幅。"""
+    lines = [line.rstrip() for line in (log_text or "").splitlines()]
+    chosen: list[str] = []
+    seen: set[str] = set()
+    for index, line in enumerate(lines):
+        if not any(needle in line for needle in _PROBLEM_LINE_NEEDLES):
+            continue
+        window = lines[max(0, index - 2): index + 3]
+        for item in window:
+            stripped = item.strip()
+            if not stripped or any(ch in item for ch in "▄▀█"):
+                continue
+            if stripped in seen:
+                continue
+            seen.add(stripped)
+            chosen.append(stripped)
+    text = "\n".join(chosen).strip()
+    if text:
+        return text[-limit:]
+    plain = [line.strip() for line in lines if line.strip() and not any(ch in line for ch in "▄▀█")]
+    return "\n".join(plain[-12:]).strip()[-limit:]
+
+
+def format_startup_failure(log_text: str, *, port: int | None = None) -> str:
+    """失败说明把修改建议放在前面，后面附上能定位问题的日志。"""
+    advice = startup_failure_advice(log_text, port=port)
+    if not advice and port:
+        advice = (
+            f"容器没有启动成功。当前端口是 {int(port)}。"
+            "请换一个端口后重新部署。"
+            "Kubernetes 节点上，这个端口可能被 kube-apiserver 当作连接 etcd 的源端口，"
+            "不一定显示成正在监听。"
+        )
+    if not advice:
+        advice = "请根据问题日志修改端口、启动参数、镜像或 GPU 后再重新部署。"
+    excerpt = extract_problem_log(log_text) or "（没有抓到容器日志）"
+    return f"修改建议:\n{advice}\n\n问题日志:\n{excerpt}"
+
+
+def _read_container_logs(ssh, quoted_name: str, tail: int = 400) -> str:
+    _, logs, err = ssh.exec_command(f"docker logs --tail {int(tail)} {quoted_name}", timeout=30)
+    return "\n".join(part.strip() for part in ((logs or ""), (err or "")) if part and part.strip())
+
+
+def _probe_service_request(ssh, port: int, service_type: str, model_name: str, api_key: str) -> bool:
+    """在目标机器本机打一次真实请求。模型还在加载时连接失败，返回 False。"""
+    model_ids = [f"/workspace/{model_name}", model_name]
+    kind = (service_type or "chat").strip().lower()
+    headers = "-H 'Content-Type: application/json'"
+    if api_key:
+        headers += " -H " + shlex.quote(f"Authorization: Bearer {api_key}")
+    for model_id in model_ids:
+        if kind == "embedding":
+            path = "/v1/embeddings"
+            body = json.dumps({"model": model_id, "input": "hi"}, ensure_ascii=False)
+        elif kind == "rerank":
+            path = "/v1/rerank"
+            body = json.dumps({"model": model_id, "query": "hi", "documents": ["hi"]}, ensure_ascii=False)
+        else:
+            path = "/v1/chat/completions"
+            body = json.dumps(
+                {"model": model_id, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1},
+                ensure_ascii=False,
+            )
+        cmd = (
+            f"curl -sS -m 20 -o /dev/null -w '%{{http_code}}' "
+            f"http://127.0.0.1:{int(port)}{path} {headers} -d {shlex.quote(body)}"
+        )
+        try:
+            code, out, _ = ssh.exec_command(cmd, timeout=30)
+        except Exception:
+            return False
+        if code == 0 and (out or "").strip() == "200":
+            return True
+    return False
+
+
+def wait_until_service_ready(
+    ssh,
+    *,
+    deploy_id: int,
+    service_name: str,
+    port: int,
+    service_type: str,
+    model_name: str,
+    api_key: str = "",
+    timeout_seconds: int = 600,
+) -> None:
+    """轮询容器日志和一次请求，直到服务真的可用，或日志里已经是启动失败。"""
+    quoted_name = shlex.quote(service_name)
+    deadline = time.time() + timeout_seconds
+    restarting_polls = 0
+    fatal_log = ""
+    while time.time() < deadline:
+        status_code, status_out, status_err = ssh.exec_command(
+            f"docker inspect -f '{{{{.State.Status}}}}' {quoted_name}",
+            timeout=30,
+        )
+        container_status = (status_out or "").strip()
+        log_text = _read_container_logs(ssh, quoted_name)
+        if _startup_log_is_fatal(log_text):
+            fatal_log = log_text
+        if fatal_log or container_status in ("exited", "dead"):
+            if not fatal_log:
+                fatal_log = _read_container_logs(ssh, quoted_name, tail=800)
+            _fail_unready_container(
+                ssh, quoted_name, deploy_id, fatal_log or log_text or status_err or container_status, port=port
+            )
+        if container_status == "restarting":
+            restarting_polls += 1
+            if restarting_polls >= 3:
+                if not fatal_log:
+                    fatal_log = _read_container_logs(ssh, quoted_name, tail=800)
+                _fail_unready_container(
+                    ssh, quoted_name, deploy_id, fatal_log or log_text or "容器反复重启", port=port
+                )
+        else:
+            restarting_polls = 0
+        if status_code == 0 and container_status == "running" and _probe_service_request(
+            ssh, port, service_type, model_name, api_key
+        ):
+            return
+        set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 95)
+        time.sleep(5)
+    fatal_log = fatal_log or _read_container_logs(ssh, quoted_name, tail=800)
+    _fail_unready_container(ssh, quoted_name, deploy_id, fatal_log or "等待超时，请求测试没有成功", port=port)
+
+
+def _fail_unready_container(ssh, quoted_name: str, deploy_id: int, log_text: str, port: int | None = None) -> None:
+    ssh.exec_command(f"docker rm -f {quoted_name}", timeout=60)
+    detail = format_startup_failure(log_text, port=port)
+    logger.error("[部署 %s] 模型未就绪: %s", deploy_id, detail)
+    raise RuntimeError(detail)
+
+
+def detect_gpu_launch_mode(ssh) -> str:
+    """按这台机器的 Docker 选择 GPU 注入方式。
+
+    75 这类机器把 nvidia 登记成 runtime，--gpus 会报 could not select device driver。
+    90 只装了 nvidia-container-runtime 二进制、没有登记 runtime，--runtime nvidia
+    会报 unknown or invalid runtime name，要用 --gpus。
+    """
+    try:
+        code, out, _ = ssh.exec_command("docker info --format '{{json .Runtimes}}'", timeout=20)
+    except Exception:
+        logger.warning("读取 Docker runtime 失败，改用 --gpus")
+        return "gpus"
+    if code == 0 and '"nvidia"' in (out or ""):
+        return "runtime"
+    return "gpus"
+
+
+def build_docker_run_command(yaml_content: str, gpu_mode: str = "runtime") -> str:
     """把容器 YAML 转成 docker run，不经过 das-start。
 
     das-start 会自行注入 extra_hosts，IP 不合法时容器根本起不来。
@@ -463,13 +779,16 @@ def build_docker_run_command(yaml_content: str) -> str:
     shm = spec.get("shm_size")
     if shm:
         run_args += ["--shm-size", str(shm)]
-    # 这批 GPU 机器的 Docker 只有 nvidia runtime，没有 --gpus 的 device driver。
-    # 与现有容器一致：--runtime=nvidia + NVIDIA_VISIBLE_DEVICES。
+    # runtime：--runtime nvidia + NVIDIA_VISIBLE_DEVICES（75）。
+    # gpus：--gpus device=...（90，runtime 名 nvidia 未登记）。
     env_items = [str(item).strip() for item in (spec.get("environment") or []) if str(item).strip()]
     if devices:
-        run_args += ["--runtime", "nvidia"]
-        if not any(item.startswith("NVIDIA_VISIBLE_DEVICES=") for item in env_items):
-            env_items.append("NVIDIA_VISIBLE_DEVICES=" + ",".join(devices))
+        if gpu_mode == "gpus":
+            run_args += ["--gpus", "device=" + ",".join(devices)]
+        else:
+            run_args += ["--runtime", "nvidia"]
+            if not any(item.startswith("NVIDIA_VISIBLE_DEVICES=") for item in env_items):
+                env_items.append("NVIDIA_VISIBLE_DEVICES=" + ",".join(devices))
     for volume in spec.get("volumes") or []:
         text = str(volume).strip()
         if text:

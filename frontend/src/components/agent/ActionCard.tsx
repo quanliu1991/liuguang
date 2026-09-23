@@ -1,8 +1,45 @@
-import { Alert, Button, Tag } from 'antd';
+import { Alert, Button } from 'antd';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { cancelAgentAction, confirmAgentAction } from '../../api';
 import { shouldBlockRepeatConfirm } from './sanitize';
 import type { AgentAction, AgentActionStatus, AgentActionType } from '../../types';
+import { splitStartupFailure } from './startupFailure';
+
+function StartupFailure({ error }: { error: string }) {
+  const failure = splitStartupFailure(error);
+  if (!failure) {
+    return (
+      <Alert
+        type="error"
+        showIcon
+        className="mb-3 whitespace-pre-wrap"
+        message="启动失败"
+        description={error}
+      />
+    );
+  }
+  return (
+    <Alert
+      type="error"
+      showIcon
+      className="mb-3 whitespace-pre-wrap"
+      message="修改建议"
+      description={
+        <div>
+          <div>{failure.advice}</div>
+          {failure.log && (
+            <pre
+              className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-xl p-3 text-xs"
+              style={{ background: 'var(--bg)', color: 'var(--text-secondary)' }}
+            >
+              {failure.log}
+            </pre>
+          )}
+        </div>
+      }
+    />
+  );
+}
 
 const UNDEPLOY_FALLBACK =
   '下线将执行 docker rm -f 并删除数据库记录。结果仅表示删除请求已执行，不代表实例已确认释放资源。';
@@ -112,18 +149,39 @@ export default function ActionCard({ action }: { action: AgentAction }) {
     || (action.action_type === 'undeploy' ? UNDEPLOY_FALLBACK : null);
 
   return (
-    <div className="rounded-2xl border border-border bg-white p-4 shadow-card">
-      <div className="mb-2 flex items-center justify-between">
-        <div className="font-medium text-text-primary">{actionTitle(action.action_type)}</div>
-        <Tag>{statusLabel(action.status)}</Tag>
+    <div
+      className="rounded-2xl border p-4"
+      style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', color: 'var(--text)' }}
+    >
+      <div className="mb-2 flex items-center justify-between gap-3">
+        <div className="font-medium" style={{ color: 'var(--text)' }}>{actionTitle(action.action_type)}</div>
+        <span
+          className="shrink-0 rounded-full px-2 py-0.5 text-xs"
+          style={{
+            background: 'var(--hover-strong)',
+            color: 'var(--text-secondary)',
+            border: '1px solid var(--border)',
+          }}
+        >
+          {statusLabel(action.status)}
+        </span>
       </div>
       {isDeleteAction(action.action_type) && warningMessage && (
         <Alert type="warning" showIcon className="mb-3" message={warningMessage} />
       )}
       {!isDeleteAction(action.action_type) && action.warnings.length > 0 && (
-        <Alert type="info" showIcon className="mb-3" message={action.warnings.join(' ')} />
+        <Alert
+          type="info"
+          showIcon
+          className="mb-3 whitespace-pre-wrap"
+          message="部署提示"
+          description={action.warnings.join('\n\n')}
+        />
       )}
-      <pre className="mb-3 overflow-auto rounded-xl bg-bg p-3 text-xs text-text-secondary">
+      <pre
+        className="mb-3 overflow-auto rounded-xl p-3 text-xs"
+        style={{ background: 'var(--bg)', color: 'var(--text-secondary)' }}
+      >
         {JSON.stringify(action.params, null, 2)}
       </pre>
       {action.status === 'proposed' && (
@@ -134,8 +192,11 @@ export default function ActionCard({ action }: { action: AgentAction }) {
           <Button onClick={handleCancel}>取消</Button>
         </div>
       )}
+      {action.status === 'failed' && action.error && (
+        <StartupFailure error={action.error} />
+      )}
       {action.status === 'succeeded' && action.action_type === 'undeploy' && (
-        <div className="text-xs text-text-secondary">删除请求已执行，不代表实例已确认释放资源。</div>
+        <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>删除请求已执行，不代表实例已确认释放资源。</div>
       )}
     </div>
   );

@@ -41,12 +41,37 @@ class ActionExecutorError(ValueError):
 def bind_agent_deploy_progress(conversation_id: int, deploy_id: int, session_factory=None) -> None:
     """把部署线程的进度写回智能体会话。
 
-    动作状态 succeeded 只表示「已发起部署」，不是部署成功。
-    真实进度（含 docker run 失败）由 set_deploy_progress 推送。
+    部署类动作在请求测试通过前保持 running。进度变成 done 才标 succeeded，
+    failed 时把日志和修改建议写进动作错误。
     """
-    from database.models import SessionLocal
+    from database.models import AgentAction, SessionLocal
 
     factory = session_factory or SessionLocal
+
+    def _finish_action(db, progress: dict) -> None:
+        status = progress.get("status")
+        if status not in ("done", "failed"):
+            return
+        action = (
+            db.query(AgentAction)
+            .filter(AgentAction.deployment_id == deploy_id, AgentAction.status == "running")
+            .order_by(AgentAction.id.desc())
+            .first()
+        )
+        if not action:
+            return
+        from api.agent import append_event, mark_action_status, to_action_response
+
+        if status == "done":
+            action = mark_action_status(
+                db,
+                action.id,
+                "succeeded",
+                result={"deployment_id": deploy_id, "message": progress.get("message") or "请求测试通过"},
+            )
+        else:
+            action = mark_action_status(db, action.id, "failed", error=str(progress.get("message") or "部署失败"))
+        append_event(db, conversation_id, "action.status", to_action_response(action))
 
     def _on_progress(progress: dict) -> None:
         db = factory()
@@ -59,6 +84,7 @@ def bind_agent_deploy_progress(conversation_id: int, deploy_id: int, session_fac
                 "deployment.progress",
                 {"deployment_id": deploy_id, **progress},
             )
+            _finish_action(db, progress)
         except Exception:
             logger.exception("写入部署进度事件失败 deploy=%s", deploy_id)
             try:
@@ -121,7 +147,7 @@ def default_deploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
         allow_consul=data.allow_consul,
         extra_env=data.extra_env,
     )
-    return {"id": deployment.id, "status": deployment.status}
+    return {"id": deployment.id, "status": "pending", "await_ready": True}
 
 
 def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
@@ -240,6 +266,7 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         "port": create_req.port,
         "gpus": create_req.gpus,
         "note": "克隆部署已启动，进度可通过部署详情 / 部署列表查看",
+        "await_ready": True,
     }
 
 
@@ -333,6 +360,7 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
         "port": create_req.port,
         "gpus": create_req.gpus,
         "note": "从方案实例化的部署已启动，进度可通过部署列表查看",
+        "await_ready": True,
     }
 
 
@@ -512,6 +540,27 @@ _ACTION_EXECUTORS: dict[str, Callable[[Session, dict[str, Any]], dict[str, Any]]
 }
 
 
+def _settle_deploy_action(db: Session, action: AgentAction, result: dict[str, Any]) -> AgentAction:
+    """部署要等请求测试通过才算成功。其他动作确认执行完就结束。"""
+    db.refresh(action)
+    deploy_id = result.get("id") or result.get("deployment_id")
+    if result.get("await_ready") and deploy_id:
+        action.deployment_id = int(deploy_id)
+        action.result_json = json.dumps(redact_value(result), ensure_ascii=False, default=str)
+        action.updated_at = datetime.utcnow()
+        db.commit()
+        db.refresh(action)
+        bind_agent_deploy_progress(action.conversation_id, int(deploy_id))
+        return action
+    return mark_action_status(
+        db,
+        action.id,
+        "succeeded",
+        result=redact_value(result),
+        deployment_id=int(deploy_id) if deploy_id else None,
+    )
+
+
 class ActionExecutor:
     def __init__(
         self,
@@ -554,13 +603,7 @@ class ActionExecutor:
             params = json.loads(action.params_json)
             if action.action_type == "deploy":
                 result = self.deploy_fn(db, params)
-                action = mark_action_status(
-                    db,
-                    action.id,
-                    "succeeded",
-                    result=redact_value(result),
-                    deployment_id=result.get("id"),
-                )
+                action = _settle_deploy_action(db, action, result)
             elif action.action_type == "undeploy":
                 result = self.undeploy_fn(db, params)
                 if "warnings" not in result:
@@ -569,25 +612,24 @@ class ActionExecutor:
                 action = mark_action_status(db, action.id, "succeeded", result=result)
             elif action.action_type in _ACTION_EXECUTORS:
                 result = _ACTION_EXECUTORS[action.action_type](db, params)
-                action = mark_action_status(
-                    db,
-                    action.id,
-                    "succeeded",
-                    result=redact_value(result),
-                    deployment_id=result.get("deployment_id"),
-                )
+                action = _settle_deploy_action(db, action, result)
             else:
                 raise ActionExecutorError(f"unsupported action type {action.action_type}")
-            write_audit(
-                db,
-                event="action.executed",
-                conversation_id=action.conversation_id,
-                action_id=action.id,
-                actor="system",
-                summary={"action_type": action.action_type, "result": result},
-                status="succeeded",
-            )
-            if action.action_type in _PROGRESS_ACTION_TYPES and action.deployment_id:
+            if not result.get("await_ready"):
+                write_audit(
+                    db,
+                    event="action.executed",
+                    conversation_id=action.conversation_id,
+                    action_id=action.id,
+                    actor="system",
+                    summary={"action_type": action.action_type, "result": result},
+                    status="succeeded",
+                )
+            if (
+                not result.get("await_ready")
+                and action.action_type in _PROGRESS_ACTION_TYPES
+                and action.deployment_id
+            ):
                 bind_agent_deploy_progress(action.conversation_id, action.deployment_id)
             return action
         except Exception as exc:

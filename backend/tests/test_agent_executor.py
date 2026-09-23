@@ -84,6 +84,53 @@ class AgentExecutorTest(unittest.TestCase):
         self.assertEqual(result.deployment_id, 77)
         self.assertEqual(again.id, result.id)
 
+    def test_deploy_stays_running_until_request_test_finishes(self):
+        from unittest.mock import patch
+
+        from services.agent.action_executor import bind_agent_deploy_progress
+        from services.deploy_service import clear_deploy_progress, set_deploy_progress
+
+        factory = sessionmaker(bind=self.db.get_bind())
+
+        def bind(conversation_id, deploy_id, session_factory=None):
+            bind_agent_deploy_progress(conversation_id, deploy_id, session_factory=factory)
+
+        def deploy_fn(db, params):
+            set_deploy_progress(88, "start_service", "正在启动容器...", 90, "running")
+            return {"id": 88, "status": "pending", "await_ready": True}
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="deploy",
+            params={
+                "service_name": "svc",
+                "server_id": self.server.id,
+                "model_id": self.model.id,
+                "image": "vllm",
+                "port": 34001,
+                "gpus": "0",
+            },
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="k-ready")
+        executor = ActionExecutor(deploy_fn=deploy_fn, undeploy_fn=lambda db, params: {})
+        with patch("services.agent.action_executor.bind_agent_deploy_progress", bind):
+            result = executor.execute(self.db, action.id)
+        self.assertEqual(result.status, "running")
+        self.assertEqual(result.deployment_id, 88)
+
+        set_deploy_progress(
+            88,
+            "failed",
+            "OSError: [Errno 98] Address already in use\n建议: 请换一个端口后重新部署。",
+            100,
+            "failed",
+        )
+        self.db.refresh(result)
+        self.assertEqual(result.status, "failed")
+        self.assertIn("换一个端口", result.error or "")
+        clear_deploy_progress(88)
+
     def test_deploy_progress_failure_is_written_to_conversation(self):
         """动作 succeeded 只表示已发起。进度事件必须带真实 percent/message，失败要推回会话。"""
         from services.agent.action_executor import bind_agent_deploy_progress

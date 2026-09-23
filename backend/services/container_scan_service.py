@@ -303,11 +303,41 @@ def _cleanup_missing_deployments(
                 f"[autoclean] 清理残留部署 {dep.service_name} (#{dep.id}, "
                 f"missing={dep.missing_count}, from={dep.from_source})"
             )
+            _fail_running_agent_actions_for_deploy(
+                db,
+                dep.id,
+                f"部署 {dep.service_name} (#{dep.id}) 已被自动清理，容器不在或已退出。",
+            )
             db.delete(dep)
             out["removed"] += 1
 
     db.commit()
     return out
+
+
+def _fail_running_agent_actions_for_deploy(db: Session, deploy_id: int, error: str) -> None:
+    """部署记录被删掉时，把还在 running 的智能体动作收成 failed。"""
+    try:
+        from database.models import AgentAction
+        from api.agent import append_event, mark_action_status, to_action_response
+    except Exception:
+        return
+    actions = (
+        db.query(AgentAction)
+        .filter(AgentAction.deployment_id == deploy_id, AgentAction.status == "running")
+        .all()
+    )
+    for action in actions:
+        try:
+            updated = mark_action_status(db, action.id, "failed", error=error)
+            append_event(db, action.conversation_id, "action.status", to_action_response(updated))
+        except Exception as exc:
+            logger.warning(
+                "[autoclean] 收尾智能体动作失败 action=%s deploy=%s: %s",
+                action.id,
+                deploy_id,
+                exc,
+            )
 
 
 def _get_nvidia_smi_full(ssh):
@@ -609,7 +639,7 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     deployment.yaml_content = json.dumps(container_info, indent=2, ensure_ascii=False)
 
     # 已存在部署的镜像若未登记，也补一份（覆盖部署后换镜像的场景）
-    _register_image_version(db, container_info.get("image", ""))
+    _register_image_version(db, container_info.get("image", ""), server.id)
 
     db.commit()
 
@@ -815,52 +845,14 @@ def _maybe_refresh_runtime_meta(db: Session, deployment: Deployment, server, con
         logger.debug(f"运行时元数据刷新跳过 {deployment.service_name}: {e}")
 
 
-def _register_image_version(db: Session, image_ref: str) -> None:
-    """扫描时自动登记新镜像到 image_versions（幂等，已存在或解析失败则跳过）。
+def _register_image_version(db: Session, image_ref: str, server_id: int | None = None) -> None:
+    """扫描时自动登记镜像版本，并记到该服务器的镜像分布。"""
+    from services.image_location_service import ensure_image_version, register_ref_on_server
 
-    镜像 ref 形如:
-      - registry/repo/name:tag       → name=registry/repo/name, version=tag
-      - registry/repo/name@sha256:xx → version=sha256:xx（截断显示）
-      - name:tag                     → name=name, version=tag
-      - name（无 tag，本地构建）      → version="latest"
-    """
-    from database.models import ImageVersion
-    from sqlalchemy.exc import IntegrityError
-
-    if not image_ref or image_ref in ("unknown", ""):
+    if server_id is not None and image_ref:
+        register_ref_on_server(db, server_id, image_ref, source="scan")
         return
-    ref = image_ref.strip()
-    # 排除 docker ps 输出里偶见的纯 hash（无 tag 信息，登记无意义）
-    if len(ref) == 12 and all(c in "0123456789abcdef" for c in ref.lower()):
-        return
-
-    if "@" in ref:
-        base, digest = ref.split("@", 1)
-        name, version = base, digest[:50]
-    elif ":" in ref.rsplit("/", 1)[-1]:
-        # 只在最后一段（tag 位置）切，避免误切 registry:port
-        name, _, version = ref.rpartition(":")
-    else:
-        name, version = ref, "latest"
-    if not name:
-        return
-
-    existing = db.query(ImageVersion).filter(
-        ImageVersion.name == name, ImageVersion.version == version
-    ).first()
-    if existing:
-        return
-
-    try:
-        db.add(ImageVersion(name=name, version=version, image_url=ref, is_latest=0))
-        db.commit()
-        logger.info(f"扫描自动登记镜像: {name}:{version}")
-    except IntegrityError:
-        # 并发场景下其他事务已写入
-        db.rollback()
-    except Exception as exc:
-        db.rollback()
-        logger.warning(f"登记镜像失败 {ref}: {exc}")
+    ensure_image_version(db, image_ref)
 
 
 def _create_deployment_from_container(
@@ -877,8 +869,8 @@ def _create_deployment_from_container(
     # Detected model name from host mount path or startup config
     detected_name = container_info.get("model_name_from_host") or container_info.get("model_name", "")
 
-    # 新镜像自动登记到 image_versions（幂等）
-    _register_image_version(db, container_info.get("image", ""))
+    # 新镜像自动登记到 image_versions，并记到该服务器的镜像分布
+    _register_image_version(db, container_info.get("image", ""), server.id)
 
     deploy = Deployment(
         service_name=container_info["name"],

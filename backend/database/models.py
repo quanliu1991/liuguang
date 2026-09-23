@@ -251,6 +251,26 @@ class ImageVersion(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
+class ImageLocation(Base):
+    """镜像在各服务器上的分布，对应 ModelLocation。"""
+
+    __tablename__ = "image_locations"
+    __table_args__ = (
+        UniqueConstraint("image_id", "server_id", name="uq_image_location"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    image_id = Column(Integer, nullable=False, index=True)
+    server_id = Column(Integer, nullable=False, index=True)
+    # 该服务器上看到的完整镜像引用（仓库前缀可能与登记 image_url 不同）
+    image_ref = Column(String(500), nullable=False)
+    source = Column(String(20), default="manual")
+    size_bytes = Column(BigInteger, nullable=True)
+    verified = Column(Integer, default=0)
+    last_seen_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 def init_db():
     import os as _os
     from datetime import datetime as _dt
@@ -430,6 +450,16 @@ def init_db():
             logger.warning(f"创建 uq_image_name_version 失败（可能存在重复行，需先清理）: {e}")
             conn.rollback()
 
+        # ImageLocation 复合唯一：同一 (image, server) 只允许一条
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_image_location ON image_locations(image_id, server_id)"
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"创建 uq_image_location 失败（可能存在重复行，需先清理）: {e}")
+            conn.rollback()
+
         # === 孤儿数据清理（外键约束缺失的补偿） ===
         # 删 Server 后遗留的 ModelLocation
         try:
@@ -444,6 +474,22 @@ def init_db():
         try:
             conn.execute(text(
                 "DELETE FROM model_locations WHERE model_id NOT IN (SELECT id FROM models)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
+        # 删 Server / ImageVersion 后遗留的 ImageLocation
+        try:
+            conn.execute(text(
+                "DELETE FROM image_locations WHERE server_id NOT IN (SELECT id FROM servers)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        try:
+            conn.execute(text(
+                "DELETE FROM image_locations WHERE image_id NOT IN (SELECT id FROM image_versions)"
             ))
             conn.commit()
         except Exception:
@@ -477,6 +523,11 @@ def init_db():
             conn.rollback()
         try:
             conn.execute(text("ALTER TABLE model_locations ALTER COLUMN size_bytes TYPE BIGINT"))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+        try:
+            conn.execute(text("ALTER TABLE image_locations ALTER COLUMN size_bytes TYPE BIGINT"))
             conn.commit()
         except Exception:
             conn.rollback()

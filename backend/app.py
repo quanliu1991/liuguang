@@ -861,6 +861,71 @@ def remove_image(image_id: int, db: Session = Depends(get_db)):
     return {"status": "deleted"}
 
 
+class ImageLocationCreate(BaseModel):
+    server_id: int
+    image_ref: str
+    source: str = "manual"
+    size_bytes: _Optional[int] = None
+
+
+@app.post("/api/images/discover-runtime")
+def image_discover_runtime(server_id: _Optional[int] = None, db: Session = Depends(get_db)):
+    """扫描服务器上的 vLLM / hb-serve 镜像并登记分布。"""
+    from services.image_location_service import discover_all_runtime_images
+
+    return discover_all_runtime_images(db, server_id=server_id)
+
+
+@app.get("/api/images/{image_id}/locations")
+def image_list_locations(image_id: int, db: Session = Depends(get_db)):
+    from services.image_location_service import list_locations_with_servers
+
+    if not get_image_version(db, image_id):
+        raise HTTPException(404, "Image version not found")
+    return list_locations_with_servers(db, image_id)
+
+
+@app.post("/api/images/{image_id}/locations")
+def image_add_location(image_id: int, data: ImageLocationCreate, db: Session = Depends(get_db)):
+    from services.image_location_service import upsert_location
+
+    if not get_image_version(db, image_id):
+        raise HTTPException(404, "Image version not found")
+    loc = upsert_location(
+        db,
+        image_id=image_id,
+        server_id=data.server_id,
+        image_ref=data.image_ref,
+        source=data.source,
+        size_bytes=data.size_bytes,
+        verified=True,
+    )
+    return {
+        "id": loc.id,
+        "image_id": loc.image_id,
+        "server_id": loc.server_id,
+        "image_ref": loc.image_ref,
+    }
+
+
+@app.delete("/api/images/{image_id}/locations/{location_id}")
+def image_remove_location(image_id: int, location_id: int, db: Session = Depends(get_db)):
+    from services.image_location_service import delete_location
+
+    if not delete_location(db, image_id, location_id):
+        raise HTTPException(404, "Image location not found")
+    return {"status": "deleted"}
+
+
+@app.post("/api/images/{image_id}/discover")
+def image_discover_locations(image_id: int, db: Session = Depends(get_db)):
+    from services.image_location_service import discover_image_on_servers
+
+    if not get_image_version(db, image_id):
+        raise HTTPException(404, "Image version not found")
+    return discover_image_on_servers(db, image_id=image_id)
+
+
 # ====== Deploy Log Streaming API ======
 def generate_deploy_log(deploy_id: int):
     from api.deploy import get_deployment

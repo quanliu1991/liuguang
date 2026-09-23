@@ -64,6 +64,32 @@ class AgentPersistenceTest(unittest.TestCase):
         self.assertEqual(messages[1].id, assistant_msg.id)
         self.assertEqual(listed[0].id, conversation.id)
 
+    def test_user_message_renames_placeholder_title(self):
+        conversation = create_conversation(self.db)
+        create_message(self.db, conversation.id, role="user", content="帮我在空闲 GPU 上部署一个对话模型")
+        stored = get_conversation(self.db, conversation.id)
+        self.assertEqual(stored.title, "帮我在空闲 GPU 上部署一个对话模型")
+
+        long_text = "查" * 40
+        another = create_conversation(self.db, title="智能体会话")
+        create_message(self.db, another.id, role="user", content=long_text)
+        renamed = get_conversation(self.db, another.id)
+        self.assertEqual(renamed.title, ("查" * 28) + "…")
+        self.assertEqual(len(renamed.title), 29)
+
+    def test_later_message_keeps_auto_title(self):
+        conversation = create_conversation(self.db)
+        create_message(self.db, conversation.id, role="user", content="哪台服务器还有空闲显卡")
+        create_message(self.db, conversation.id, role="user", content="再看一下 75 的显存")
+        self.assertEqual(get_conversation(self.db, conversation.id).title, "哪台服务器还有空闲显卡")
+
+    def test_list_backfills_placeholder_title_from_first_message(self):
+        conversation = create_conversation(self.db, title="新对话")
+        self.db.add(AgentMessage(conversation_id=conversation.id, role="user", content="汇总已接入的服务器"))
+        self.db.commit()
+        listed = list_conversations(self.db)
+        self.assertEqual(listed[0].title, "汇总已接入的服务器")
+
     def test_propose_action_stores_hash_token_and_redacted_response(self):
         conversation = create_conversation(self.db)
         action, raw_token = propose_action(

@@ -201,7 +201,7 @@ const DeploymentPlansPage: React.FC = () => {
     { title: '方案名', dataIndex: 'name', key: 'name',
       render: (text: string, r: DeploymentPlan) => (
         <div className="flex flex-col">
-          <span className="font-medium" style={{ color: '#111827' }}>{text}</span>
+          <span className="font-medium" style={{ color: 'var(--text)' }}>{text}</span>
           {r.description && (
             <span className="text-xs" style={{ color: '#9CA3AF' }}>{r.description}</span>
           )}
@@ -272,7 +272,7 @@ const DeploymentPlansPage: React.FC = () => {
             <BookMarked size={20} className="text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-semibold" style={{ color: '#111827' }}>
+            <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               部署方案库
             </h1>
             <p className="text-sm" style={{ color: '#9CA3AF' }}>
@@ -293,7 +293,7 @@ const DeploymentPlansPage: React.FC = () => {
             <Search size={12} className="ml-2" />
             <input
               className="px-2 py-1 rounded-lg text-sm border focus:outline-none focus:ring-1 focus:ring-primary"
-              style={{ background: '#fff', borderColor: 'rgba(0,0,0,0.08)', width: 200 }}
+              style={{ background: 'var(--bg-card)', color: 'var(--text)', borderColor: 'var(--border)', width: 200 }}
               placeholder="按名称/镜像/模型过滤"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}

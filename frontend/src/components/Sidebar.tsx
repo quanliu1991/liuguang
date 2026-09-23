@@ -1,137 +1,249 @@
-import React from 'react';
-import { motion } from 'framer-motion';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import LiuGuangLogo from './LiuGuangLogo';
+import { deleteAgentConversationById, startNewAgentConversation } from './agent/conversation';
+import { useAgentPanelStore } from '../stores/agentPanelStore';
+import { Popconfirm } from 'antd';
 import {
-  Rocket,
-  ListChecks,
-  Server,
-  Brain,
-  Network,
-  LayoutDashboard,
-  Cpu,
-  ShieldCheck,
   BookMarked,
+  Brain,
+  ChevronRight,
+  Cpu,
+  ListChecks,
+  MessageSquarePlus,
+  Moon,
+  Network,
+  Rocket,
+  Search,
+  Server,
+  ShieldCheck,
+  Sun,
+  X,
 } from 'lucide-react';
+import { getTheme, subscribeTheme, toggleTheme, type ThemeMode } from '../theme';
 
-interface SidebarProps {
-  collapsed?: boolean;
-}
+type NavItem = {
+  key: string;
+  icon: React.ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
+  label: string;
+};
 
-const menuItems = [
-  { key: '/dashboard', icon: LayoutDashboard, label: '总览' },
-  { key: '/twin', icon: Cpu, label: '算力数字孪生' },
-  { key: '/code-audit', icon: ShieldCheck, label: '代码审计监控' },
+const primaryItems: NavItem[] = [
   { key: '/deploy', icon: Rocket, label: '创建部署' },
   { key: '/status', icon: ListChecks, label: '部署列表' },
-  { key: '/plans', icon: BookMarked, label: '部署方案库', badge: 'NEW' },
-  { key: '/servers', icon: Server, label: '服务器管理' },
-  { key: '/models', icon: Brain, label: '模型管理' },
-  { key: '/images', icon: Network, label: '镜像版本' },
+  { key: '/twin', icon: Cpu, label: '算力孪生' },
 ];
 
-const Sidebar: React.FC<SidebarProps> = ({ }) => {
+const resourceItems: NavItem[] = [
+  { key: '/servers', icon: Server, label: '服务器' },
+  { key: '/models', icon: Brain, label: '模型' },
+  { key: '/plans', icon: BookMarked, label: '部署方案' },
+];
+
+const moreItems: NavItem[] = [
+  { key: '/images', icon: Network, label: '镜像版本' },
+  { key: '/code-audit', icon: ShieldCheck, label: '代码审计' },
+];
+
+function matches(label: string, query: string) {
+  return !query || label.toLowerCase().includes(query.toLowerCase());
+}
+
+const Sidebar: React.FC = () => {
   const location = useLocation();
   const navigate = useNavigate();
+  const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(
+    () => moreItems.some((item) => item.key === location.pathname),
+  );
+  const showMore = moreOpen
+    || moreItems.some((item) => item.key === location.pathname)
+    || (Boolean(query) && moreItems.some((item) => matches(item.label, query)));
+  const conversations = useAgentPanelStore((state) => state.conversations);
+  const conversationId = useAgentPanelStore((state) => state.conversationId);
+  const setConversationId = useAgentPanelStore((state) => state.setConversationId);
+  const sending = useAgentPanelStore((state) => state.sending);
+  const open = useAgentPanelStore((state) => state.open);
+  const toggle = useAgentPanelStore((state) => state.toggle);
+  const onWorkspace = location.pathname === '/dashboard';
+  const [themeMode, setThemeMode] = useState<ThemeMode>(getTheme);
+  useEffect(() => subscribeTheme(() => setThemeMode(getTheme())), []);
+
+  const recent = useMemo(
+    () => conversations.filter((item) => matches(item.title || '未命名对话', query)).slice(0, 12),
+    [conversations, query],
+  );
+
+  const openConversation = (id: number) => {
+    setConversationId(id);
+    navigate('/dashboard');
+  };
+
+  const handleNewChat = async () => {
+    await startNewAgentConversation();
+    navigate('/dashboard');
+  };
+
+  const renderItem = (item: NavItem) => {
+    if (!matches(item.label, query)) return null;
+    const isActive = location.pathname === item.key;
+    const Icon = item.icon;
+    return (
+      <li key={item.key}>
+        <button
+          type="button"
+          onClick={() => navigate(item.key)}
+          className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] transition-colors ${
+            isActive
+              ? 'bg-[var(--hover-strong)] text-[var(--text)]'
+              : 'text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]'
+          }`}
+        >
+          <Icon size={16} strokeWidth={1.6} className="shrink-0 opacity-80" />
+          <span className="truncate">{item.label}</span>
+        </button>
+      </li>
+    );
+  };
 
   return (
-    <motion.div
-      initial={{ x: -20, opacity: 0 }}
-      animate={{ x: 0, opacity: 1 }}
-      transition={{ duration: 0.4, ease: 'easeOut' }}
-      className="fixed left-0 top-0 h-full w-sidebar bg-white/[0.85] backdrop-blur-xl border-r border-border z-50 flex flex-col"
-      style={{
-        boxShadow: '2px 0 12px rgba(0,0,0,0.02)',
-      }}
+    <aside
+      className="fixed left-0 top-0 z-50 flex h-full w-sidebar flex-col border-r"
+      style={{ background: 'var(--bg-sidebar)', borderColor: 'var(--border)' }}
     >
-      {/* Mountain/Cloud decorative background */}
-      <div className="absolute inset-0 pointer-events-none overflow-hidden rounded-r-3xl">
-        {/* Subtle cloud layer */}
-        <svg className="absolute bottom-0 left-0 right-0" viewBox="0 0 280 200" fill="none">
-          <path d="M0 180 Q70 140 140 160 Q210 180 280 150 V200 H0Z" fill="rgba(91,140,255,0.03)" />
-          <path d="M0 170 Q50 150 100 165 Q160 180 220 155 Q260 145 280 160 V200 H0Z" fill="rgba(91,140,255,0.02)" />
-          <path d="M0 190 Q100 170 180 185 Q240 195 280 175 V200 H0Z" fill="rgba(122,162,255,0.02)" />
-        </svg>
-        {/* Subtle star orbit lines */}
-        <svg className="absolute inset-0 w-full h-full opacity-[0.03]" viewBox="0 0 280 800">
-          <ellipse cx="140" cy="400" rx="120" ry="300" stroke="#5B8CFF" strokeWidth="0.5" fill="none" />
-          <ellipse cx="140" cy="400" rx="80" ry="200" stroke="#5B8CFF" strokeWidth="0.5" fill="none" />
-        </svg>
+      <div className="flex items-center gap-2 px-4 pb-2 pt-5">
+        <button type="button" onClick={() => navigate('/dashboard')} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          <LiuGuangLogo size={28} />
+          <div className="truncate text-[15px] font-medium text-[var(--text)]">流光</div>
+        </button>
+        <button
+          type="button"
+          aria-label="搜索"
+          onClick={() => setSearching((value) => !value)}
+          className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+        >
+          <Search size={16} />
+        </button>
       </div>
 
-      {/* Logo Section */}
-      <div className="relative px-6 pt-7 pb-5 border-b border-border">
-        <div className="flex items-center gap-3">
-          <LiuGuangLogo size={44} />
-          <div>
-            <div className="text-lg font-semibold tracking-[0.15em]" style={{ color: '#111827' }}>
-              流光
-            </div>
-            <div className="text-[10px] font-medium tracking-[0.2em] uppercase" style={{ color: '#9CA3AF' }}>
-              LIUGUANG
-            </div>
-          </div>
+      {searching && (
+        <div className="px-3 pb-2">
+          <input
+            autoFocus
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder="搜索导航或对话"
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--hover)] px-3 py-1.5 text-sm text-[var(--text)] outline-none placeholder:text-[var(--text-muted)]"
+          />
         </div>
-        <div className="mt-3 text-[11px]" style={{ color: '#9CA3AF', letterSpacing: '0.05em' }}>
-          AI 算力 · 模型 · 服务 中枢
-        </div>
-      </div>
+      )}
 
-      {/* Menu Items */}
-      <nav className="relative flex-1 px-3 py-4 overflow-y-auto">
-        <ul className="space-y-1">
-          {menuItems.map((item) => {
-            const isActive = location.pathname === item.key;
-            const Icon = item.icon;
+      <nav className="flex-1 overflow-y-auto px-2 pb-3">
+        <ul className="space-y-0.5">
+          <li>
+            <button
+              type="button"
+              onClick={() => void handleNewChat()}
+              className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)]"
+            >
+              <MessageSquarePlus size={16} strokeWidth={1.6} className="shrink-0 opacity-80" />
+              <span>新对话</span>
+            </button>
+          </li>
+          {primaryItems.map(renderItem)}
+        </ul>
+
+        <div className="px-3 pb-1 pt-5 text-[11px] text-[var(--text-muted)]">资源</div>
+        <ul className="space-y-0.5">{resourceItems.map(renderItem)}</ul>
+
+        <button
+          type="button"
+          onClick={() => setMoreOpen((value) => !value)}
+          className="mt-1 flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] text-[var(--text-secondary)] hover:bg-[var(--hover)]"
+        >
+          <ChevronRight size={16} className={`shrink-0 transition-transform ${showMore ? 'rotate-90' : ''}`} />
+          <span>更多</span>
+        </button>
+        {showMore && <ul className="space-y-0.5 pl-2">{moreItems.map(renderItem)}</ul>}
+
+        <div className="px-3 pb-1 pt-5 text-[11px] text-[var(--text-muted)]">最近</div>
+        <ul className="space-y-0.5">
+          {recent.length === 0 && (
+            <li className="px-3 py-1.5 text-xs text-[var(--text-muted)]">还没有对话</li>
+          )}
+          {recent.map((item) => {
+            const active = onWorkspace && item.id === conversationId;
+            const deletingBlocked = sending && item.id === conversationId;
             return (
-              <motion.li
-                key={item.key}
-                whileHover={{ x: 4 }}
-                transition={{ duration: 0.15 }}
-              >
-                <button
-                  onClick={() => navigate(item.key)}
-                  className={`relative w-full flex items-center gap-3 px-4 py-3 rounded-xl text-sm font-medium transition-all duration-200 ${
-                    isActive
-                      ? 'bg-primary/[0.10] text-primary'
-                      : 'text-text-secondary hover:bg-primary/[0.04] hover:text-text-primary'
+              <li key={item.id}>
+                <div
+                  className={`flex items-center rounded-lg text-[13px] ${
+                    active ? 'bg-[var(--hover-strong)] text-[var(--text)]' : 'text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]'
                   }`}
                 >
-                  <Icon
-                    size={18}
-                    strokeWidth={isActive ? 2 : 1.5}
-                    className="flex-shrink-0"
-                  />
-                  <span>{item.label}</span>
-                  {item.badge && (
-                    <span
-                      className="ml-auto flex-shrink-0 rounded-full px-2 py-[2px] text-[10px] font-bold tracking-wider text-white shadow-sm"
-                      style={{
-                        background: 'linear-gradient(135deg, #FF6B6B 0%, #FF4D8D 100%)',
-                        boxShadow: '0 2px 6px rgba(255, 77, 141, 0.4)',
-                        letterSpacing: '0.08em',
-                      }}
+                  <button
+                    type="button"
+                    onClick={() => openConversation(item.id)}
+                    className="flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[#5B8CFF]/80" />
+                    <span className="truncate">{item.title || '未命名对话'}</span>
+                  </button>
+                  <Popconfirm
+                    title="删除这条对话？"
+                    description="消息和操作记录会一并删除。"
+                    okText="删除"
+                    cancelText="取消"
+                    okButtonProps={{ danger: true }}
+                    onConfirm={() => void deleteAgentConversationById(item.id)}
+                    disabled={deletingBlocked}
+                  >
+                    <button
+                      type="button"
+                      aria-label="删除对话"
+                      title="删除对话"
+                      disabled={deletingBlocked}
+                      className="mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded text-[var(--text-muted)] hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-30"
                     >
-                      {item.badge}
-                    </span>
-                  )}
-                </button>
-              </motion.li>
+                      <X size={12} />
+                    </button>
+                  </Popconfirm>
+                </div>
+              </li>
             );
           })}
         </ul>
       </nav>
 
-      {/* Bottom branding */}
-      <div className="relative px-6 py-5 border-t border-border-light">
-        <div className="text-[10px]" style={{ color: '#C4C9D4', letterSpacing: '0.05em' }}>
-          让模型如流光般抵达每一处算力
+      <div className="flex items-center gap-3 border-t px-3 py-3" style={{ borderColor: 'var(--border)' }}>
+        <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#3B82F6] text-xs font-medium text-white">
+          流
         </div>
-        <div className="mt-1 text-[10px] font-mono" style={{ color: '#D1D5DB', letterSpacing: '0.05em' }}>
-          v0.0.3
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm text-[var(--text)]">流光</div>
+          <div className="truncate text-[11px] text-[var(--text-muted)]">算力 · 模型 · 服务</div>
         </div>
+        <button
+          type="button"
+          aria-label={themeMode === 'dark' ? '切换浅色背景' : '切换深色背景'}
+          title={themeMode === 'dark' ? '浅色背景' : '深色背景'}
+          onClick={() => toggleTheme()}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--hover)] hover:text-[var(--text)]"
+        >
+          {themeMode === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+        </button>
+        {!onWorkspace && (
+          <button
+            type="button"
+            onClick={toggle}
+            className="shrink-0 rounded-full bg-primary px-2.5 py-1 text-[11px] font-medium text-white"
+          >
+            {open ? '收起' : '对话'}
+          </button>
+        )}
       </div>
-    </motion.div>
+    </aside>
   );
 };
 

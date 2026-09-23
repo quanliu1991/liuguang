@@ -2,7 +2,9 @@ import { useState } from 'react';
 import ActionCard from './ActionCard';
 import MarkdownMessage from './MarkdownMessage';
 import ProgressCard from './ProgressCard';
-import QueryResultCard from './QueryResultCard';
+import ToolRunGroup from './ToolRunGroup';
+import { collapseActionEvents } from './collapseActionEvents';
+import { groupToolRuns } from './groupToolRuns';
 import type { AgentAction, AgentEvent } from '../../types';
 
 const VISIBLE_EVENT_COUNT = 40;
@@ -77,7 +79,7 @@ export default function EventStream({ events }: { events: AgentEvent[] }) {
     setShownAnchor(anchorId);
     setShowAll(false);
   }
-  const collapsed = latestProgressOnly(collapseDeltas(events));
+  const collapsed = groupToolRuns(latestProgressOnly(collapseDeltas(collapseActionEvents(events))));
   const hiddenCount = showAll ? 0 : Math.max(0, collapsed.length - VISIBLE_EVENT_COUNT);
   const visible = hiddenCount > 0 ? collapsed.slice(-VISIBLE_EVENT_COUNT) : collapsed;
   return (
@@ -91,7 +93,11 @@ export default function EventStream({ events }: { events: AgentEvent[] }) {
           更早的 {hiddenCount} 条
         </button>
       )}
-      {visible.map((event) => {
+      {visible.map((item) => {
+        if (item.kind === 'tools') {
+          return <ToolRunGroup key={item.key} runs={item.runs} />;
+        }
+        const event = item.event;
         if (event.event_type === 'message.delta') {
           const text = String(event.payload.text || '');
           if (!text) return null;
@@ -114,18 +120,9 @@ export default function EventStream({ events }: { events: AgentEvent[] }) {
           const text = String(event.payload.content || '');
           if (!text) return null;
           return (
-            <div key={event.id} className="self-end rounded-2xl bg-white px-4 py-3 text-sm text-text-primary shadow-card">
+            <div key={event.id} className="self-end max-w-[80%] rounded-2xl bg-[var(--bg-muted)] px-4 py-3 text-sm text-text-primary">
               {text}
             </div>
-          );
-        }
-        if (event.event_type === 'tool.completed') {
-          return (
-            <QueryResultCard
-              key={event.id}
-              toolName={String(event.payload.tool_name || 'tool')}
-              result={event.payload.result}
-            />
           );
         }
         if (event.event_type === 'action.proposed' || event.event_type === 'action.status') {

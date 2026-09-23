@@ -168,6 +168,36 @@ export const createImageVersion = (data: any) => API.post('/images', data);
 export const updateImageVersion = (id: number, data: any) => API.put(`/images/${id}`, data);
 export const deleteImageVersion = (id: number) => API.delete(`/images/${id}`);
 
+export interface ImageLocationPayload {
+  id: number;
+  image_id: number;
+  server_id: number;
+  image_ref: string;
+  source: string;
+  size_bytes?: number | null;
+  verified?: boolean;
+  server_name?: string;
+  server_ip?: string;
+  last_seen_at?: string | null;
+  updated_at?: string | null;
+}
+
+export const getImageLocations = (imageId: number) =>
+  API.get<ImageLocationPayload[]>(`/images/${imageId}/locations`);
+export const createImageLocation = (
+  imageId: number,
+  data: { server_id: number; image_ref: string; source?: string; size_bytes?: number },
+) => API.post(`/images/${imageId}/locations`, data);
+export const deleteImageLocation = (imageId: number, locationId: number) =>
+  API.delete(`/images/${imageId}/locations/${locationId}`);
+export const discoverImageLocations = (imageId: number) =>
+  API.post(`/images/${imageId}/discover`, null, { timeout: 180000 });
+export const discoverRuntimeImages = (serverId?: number) =>
+  API.post('/images/discover-runtime', null, {
+    params: serverId ? { server_id: serverId } : {},
+    timeout: 180000,
+  });
+
 // Deploy logs SSE
 export const getDeployLogsUrl = (id: number) => `/api/deployments/${id}/logs`;
 
@@ -185,12 +215,14 @@ export const getDigitalTwin = () => API.get('/digital-twin', { timeout: 90000 })
 export const getCodeAuditMonitor = () => API.get('/code-audit/monitor');
 
 // Agent
-export const getAgentConversations = () => API.get('/agent/conversations');
+const agentTimeout = { timeout: 60000 };
+
+export const getAgentConversations = () => API.get('/agent/conversations', agentTimeout);
 export const createAgentConversation = (title = '新对话') => API.post('/agent/conversations', { title });
 export const deleteAgentConversation = (id: number) => API.delete(`/agent/conversations/${id}`);
-export const getAgentConversation = (id: number) => API.get(`/agent/conversations/${id}`);
+export const getAgentConversation = (id: number) => API.get(`/agent/conversations/${id}`, agentTimeout);
 export const getAgentEvents = (id: number, afterId = 0) =>
-  API.get(`/agent/conversations/${id}/events`, { params: { after_id: afterId } });
+  API.get(`/agent/conversations/${id}/events`, { params: { after_id: afterId }, timeout: 60000 });
 export const sendAgentMessage = (
   id: number,
   content: string,

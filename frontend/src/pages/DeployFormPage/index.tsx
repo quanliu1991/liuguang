@@ -418,7 +418,7 @@ const DeployFormPage: React.FC = () => {
       title: '服务名',
       dataIndex: 'service_name',
       key: 'service_name',
-      render: (text: string) => <span className="font-medium" style={{ color: '#111827' }}>{text}</span>,
+      render: (text: string) => <span className="font-medium" style={{ color: 'var(--text)' }}>{text}</span>,
     },
     {
       title: '服务器',
@@ -511,7 +511,7 @@ const DeployFormPage: React.FC = () => {
             <Rocket size={20} className="text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-semibold" style={{ color: '#111827' }}>
+            <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               创建部署
             </h1>
             <p className="text-sm" style={{ color: '#9CA3AF' }}>
@@ -531,7 +531,7 @@ const DeployFormPage: React.FC = () => {
           className="border border-border"
           style={{
             borderRadius: '24px',
-            background: 'rgba(255,255,255,0.9)',
+            background: 'var(--bg-card)',
             boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
           }}
         >
@@ -636,9 +636,9 @@ const DeployFormPage: React.FC = () => {
             </Form.Item>
 
             {/* v0.0.3: Consul Config */}
-            <div className="p-4 rounded-xl mb-4" style={{ background: '#F5F7FB' }}>
+            <div className="p-4 rounded-xl mb-4" style={{ background: 'var(--bg)' }}>
               <div className="flex items-center justify-between mb-3">
-                <span className="text-sm font-medium" style={{ color: '#374151' }}>Consul 注册</span>
+                <span className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>Consul 注册</span>
                 <Switch checked={allowConsul} onChange={setAllowConsul} />
               </div>
               {allowConsul && (
@@ -723,7 +723,7 @@ const DeployFormPage: React.FC = () => {
         <div className="flex items-center justify-between mb-5">
           <div className="flex items-center gap-2.5">
             <Layers size={18} className="text-text-muted" />
-            <h2 className="text-lg font-semibold" style={{ color: '#111827' }}>
+            <h2 className="text-lg font-semibold" style={{ color: 'var(--text)' }}>
               最近部署
             </h2>
             <span className="text-xs px-2 py-0.5 rounded-full bg-primary/[0.08] text-primary font-medium">
@@ -744,8 +744,8 @@ const DeployFormPage: React.FC = () => {
           className="overflow-hidden"
           style={{
             borderRadius: '20px',
-            background: 'rgba(255,255,255,0.9)',
-            border: '1px solid rgba(0,0,0,0.06)',
+            background: 'var(--bg-card)',
+            border: '1px solid rgba(255,255,255,0.08)',
             boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
           }}
         >
@@ -858,11 +858,11 @@ const DeployFormPage: React.FC = () => {
         <pre
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#F5F7FB',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',
-            color: '#374151',
+            color: 'var(--code-text)',
             maxHeight: '500px',
           }}
         >
@@ -886,7 +886,7 @@ const DeployFormPage: React.FC = () => {
         <div
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#1E1E2E',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',
@@ -963,7 +963,7 @@ const DeployFormPage: React.FC = () => {
         <pre
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#1E1E2E',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',

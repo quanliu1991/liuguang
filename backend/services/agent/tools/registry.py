@@ -8,7 +8,7 @@ from api.deploy import get_deployment
 from api.image import get_image_version, get_image_versions
 from api.model import get_model, get_models
 from api.server import get_server, get_servers
-from database.models import Deployment, Model
+from database.models import Deployment, Model, ModelLocation, Server
 from services.agent.constants import (
     DELETE_IMAGE_WARNING,
     DELETE_MODEL_WARNING,
@@ -18,7 +18,7 @@ from services.agent.constants import (
     UNDEPLOY_RISK_WARNING,
 )
 from services.agent.redaction import redact_value
-from services.deploy_service import get_deploy_progress
+from services.deploy_service import get_deploy_progress, list_server_runtime_images, missing_image_warning
 from services.gpu_service import get_gpu_status
 from services.template_service import get_template_service
 
@@ -121,14 +121,27 @@ def _model_public(model) -> dict[str, Any]:
     }
 
 
-def _image_public(image) -> dict[str, Any]:
-    return {
+def _image_public(image, locations: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    payload = {
         "id": image.id,
         "name": image.name,
         "version": image.version,
         "image_url": image.image_url,
         "is_latest": bool(image.is_latest),
     }
+    if locations is not None:
+        payload["locations"] = locations
+        payload["server_ids"] = [loc["server_id"] for loc in locations]
+    return payload
+
+
+def list_images(db: Session, **_kwargs) -> list[dict[str, Any]]:
+    from services.image_location_service import list_locations_with_servers
+
+    return [
+        _image_public(image, list_locations_with_servers(db, image.id))
+        for image in get_image_versions(db)
+    ]
 
 
 def list_servers(db: Session, **_kwargs) -> list[dict[str, Any]]:
@@ -137,10 +150,6 @@ def list_servers(db: Session, **_kwargs) -> list[dict[str, Any]]:
 
 def list_models(db: Session, **_kwargs) -> list[dict[str, Any]]:
     return [_model_public(model) for model in get_models(db)]
-
-
-def list_images(db: Session, **_kwargs) -> list[dict[str, Any]]:
-    return [_image_public(image) for image in get_image_versions(db)]
 
 
 def list_templates(db: Session, **_kwargs) -> list[dict[str, Any]]:
@@ -169,7 +178,23 @@ def get_model_tool(db: Session, model_id: int, **_kwargs) -> dict[str, Any]:
     model = get_model(db, int(model_id))
     if not model:
         raise ToolError(f"model {model_id} not found")
-    return _model_public(model)
+    payload = _model_public(model)
+    rows = (
+        db.query(ModelLocation, Server)
+        .join(Server, Server.id == ModelLocation.server_id)
+        .filter(ModelLocation.model_id == model.id)
+        .all()
+    )
+    payload["locations"] = [
+        {
+            "server_id": server.id,
+            "server_name": server.name,
+            "path": loc.path,
+            "size_bytes": loc.size_bytes,
+        }
+        for loc, server in rows
+    ]
+    return payload
 
 
 def discover_model_locations(db: Session, name: str, **_kwargs) -> dict[str, Any]:
@@ -228,10 +253,33 @@ def discover_model_locations(db: Session, name: str, **_kwargs) -> dict[str, Any
 
 
 def get_image_tool(db: Session, image_id: int, **_kwargs) -> dict[str, Any]:
+    from services.image_location_service import list_locations_with_servers
+
     image = get_image_version(db, int(image_id))
     if not image:
         raise ToolError(f"image {image_id} not found")
-    return _image_public(image)
+    return _image_public(image, list_locations_with_servers(db, image.id))
+
+
+def discover_image_locations(
+    db: Session,
+    image_id: int | None = None,
+    image_url: str = "",
+    **_kwargs,
+) -> dict[str, Any]:
+    """在所有服务器上查找某镜像并登记分布。"""
+    from services.image_location_service import discover_image_on_servers
+
+    if image_id is None and not image_url:
+        raise ToolError("image_id or image_url is required")
+    return discover_image_on_servers(db, image_id=image_id, image_url=image_url)
+
+
+def discover_runtime_images(db: Session, server_id: int | None = None, **_kwargs) -> dict[str, Any]:
+    """扫描服务器上的 vLLM / hb-serve 镜像并登记到镜像库与分布表。"""
+    from services.image_location_service import discover_all_runtime_images
+
+    return discover_all_runtime_images(db, server_id=server_id)
 
 
 def get_template_tool(db: Session, template_name: str, **_kwargs) -> dict[str, Any]:
@@ -335,20 +383,47 @@ def list_deployments_tool(
 
 
 def get_deploy_progress_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
-    del db
+    """查询部署进度。进程内没有进度时，看库里是否还有这条部署。"""
     progress = get_deploy_progress(int(deployment_id))
-    if not progress:
-        return {"deployment_id": int(deployment_id), "status": "unknown"}
-    return progress
+    if progress:
+        return progress
+    deploy = get_deployment(db, int(deployment_id))
+    if not deploy:
+        return {
+            "deployment_id": int(deployment_id),
+            "found": False,
+            "status": "removed",
+            "message": (
+                f"部署 {deployment_id} 已不在库里。"
+                "失败或停掉的实例会被自动清理，进度也一并丢了。"
+                "请用 list_deployments 看当前记录。"
+            ),
+        }
+    return {
+        "deployment_id": int(deployment_id),
+        "found": True,
+        "status": deploy.status,
+        "message": f"当前状态是 {deploy.status}，没有进行中的部署进度。",
+    }
 
 
 def get_logs_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
     deploy = get_deployment(db, int(deployment_id))
     if not deploy:
-        raise ToolError(f"deployment {deployment_id} not found")
+        return {
+            "deployment_id": int(deployment_id),
+            "found": False,
+            "status": "removed",
+            "error": (
+                f"部署 {deployment_id} 已不在库里。"
+                "失败或停掉的实例会被自动清理。"
+                "请用 list_deployments 看当前记录，不要继续用这个 ID。"
+            ),
+        }
     yaml_preview = (deploy.yaml_content or "")[:MAX_LOG_CHARS]
     return {
         "deployment_id": deploy.id,
+        "found": True,
         "service_name": deploy.service_name,
         "status": deploy.status,
         "yaml_preview": yaml_preview,
@@ -360,9 +435,19 @@ def get_logs_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
 def get_health_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
     deploy = get_deployment(db, int(deployment_id))
     if not deploy:
-        raise ToolError(f"deployment {deployment_id} not found")
+        return {
+            "deployment_id": int(deployment_id),
+            "found": False,
+            "status": "removed",
+            "error": (
+                f"部署 {deployment_id} 已不在库里。"
+                "失败或停掉的实例会被自动清理。"
+                "请用 list_deployments 看当前记录。"
+            ),
+        }
     return {
         "deployment_id": deploy.id,
+        "found": True,
         "health_status": deploy.health_status,
         "health_reachability": deploy.health_reachability,
         "health_url": deploy.health_url,
@@ -399,7 +484,55 @@ def prepare_deployment(db: Session, **kwargs) -> dict[str, Any]:
         "allow_consul": bool(kwargs.get("allow_consul") or False),
         "api_key": str(kwargs.get("api_key") or ""),
     }
-    return {"action_type": "deploy", "params": params, "warnings": []}
+    loc = (
+        db.query(ModelLocation)
+        .filter(ModelLocation.model_id == model.id, ModelLocation.server_id == server.id)
+        .first()
+    )
+    warnings: list[str] = []
+    if loc:
+        warnings.append(
+            f"部署会使用 {server.name} 上的模型目录 {loc.path}。"
+            "这个目录如果没有权重文件，会改用同机同名且含权重的目录，不会用别的机器上的路径。"
+        )
+    else:
+        warnings.append(
+            f"{server.name} 还没有登记 {model.name} 的目录，部署时会在这台机器上搜索。"
+            f"模型记录里的路径 {model.path or '空'} 不一定在这台机器上。"
+        )
+    _append_image_warning(warnings, server, params["image"], db)
+    return {"action_type": "deploy", "params": params, "warnings": warnings}
+
+
+def _append_image_warning(warnings: list[str], server, image: str, db: Session | None = None) -> None:
+    if db is not None:
+        from services.image_location_service import list_locations_with_servers, server_has_image
+
+        known = server_has_image(db, server.id, image)
+        if known:
+            return
+        # 提案里附上该镜像已登记的其他服务器，方便用户改机或换镜像
+    refs, error = list_server_runtime_images(server)
+    warning = missing_image_warning(server.name, image, refs, error)
+    if warning and db is not None:
+        from services.image_location_service import find_image_for_ref, list_locations_with_servers
+
+        catalog = find_image_for_ref(db, image)
+        if catalog:
+            locs = list_locations_with_servers(db, catalog.id)
+            if locs:
+                names = ", ".join(
+                    f"{loc.get('server_name') or loc['server_id']}({loc['image_ref']})" for loc in locs
+                )
+                warning += f"\n该镜像已登记在: {names}"
+        # 现场探测到的本地镜像也写回分布表
+        if not error:
+            from services.image_location_service import register_ref_on_server
+
+            for ref in refs:
+                register_ref_on_server(db, server.id, ref, source="discovered")
+    if warning:
+        warnings.append(warning)
 
 
 def prepare_undeploy(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
@@ -466,6 +599,7 @@ def prepare_clone_deployment(
             f"目标服务器 {target.name} 上尚未登记该模型；部署时若远端路径不存在，"
             f"会尝试从 Model.path={payload.get('_source_model_path')} rsync 同步到 /opt/models/<name>"
         )
+    _append_image_warning(warnings, target, payload["image"], db)
 
     return _proposal(
         "clone_deployment",
@@ -591,6 +725,7 @@ def prepare_deploy_from_snapshot(
             "方案未关联模型 ID（保存时模型可能已被删）；部署时会按 source_model_path 路径反查，"
             "反查失败则需先在模型页重新登记"
         )
+    _append_image_warning(warnings, target, payload["image"], db)
 
     return _proposal(
         "deploy_from_snapshot",
@@ -865,6 +1000,8 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "estimate_model_cards": estimate_model_cards,
     "discover_model_locations": discover_model_locations,
     "get_image": get_image_tool,
+    "discover_image_locations": discover_image_locations,
+    "discover_runtime_images": discover_runtime_images,
     "get_template": get_template_tool,
     "validate_template": validate_template_tool,
     "get_gpu_status": get_gpu_status_tool,
@@ -980,6 +1117,24 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"image_id": {"type": "integer"}},
         "required": ["image_id"],
+        "additionalProperties": False,
+    },
+    "discover_image_locations": {
+        "type": "object",
+        "properties": {
+            "image_id": {"type": "integer", "description": "镜像版本 ID"},
+            "image_url": {"type": "string", "description": "镜像完整地址，与 image_id 二选一"},
+        },
+        "additionalProperties": False,
+    },
+    "discover_runtime_images": {
+        "type": "object",
+        "properties": {
+            "server_id": {
+                "type": "integer",
+                "description": "只扫这一台；不传则扫全部服务器上的 vLLM / hb-serve 镜像",
+            },
+        },
         "additionalProperties": False,
     },
     "get_template": {
@@ -1222,13 +1377,15 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
 _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "list_servers": "列出平台已登记的 GPU 服务器（不含 SSH 密钥）",
     "list_models": "列出可部署模型",
-    "list_images": "列出镜像版本",
+    "list_images": "列出镜像版本，并带上各服务器上的分布（locations / server_ids）",
     "list_templates": "列出可部署模板。新建部署只能用 vllm-chat、vllm-embedding、hb-serve-chat",
     "get_server": "查询单台服务器详情（不含 SSH 密钥）",
-    "get_model": "查询单个模型详情",
+    "get_model": "查询单个模型详情，含各服务器上的模型路径 locations",
     "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",
     "discover_model_locations": "按模型名在所有服务器上搜索模型位置（SSH find + du 实测），命中即登记 ModelLocation 并写入 weight_bytes。用户说'添加/新增模型 X'时必须先调用此工具获取真实位置与权重，再生成 prepare_create_model 提案",
-    "get_image": "查询单个镜像版本详情",
+    "get_image": "查询单个镜像版本详情，含各服务器上的镜像分布 locations",
+    "discover_image_locations": "在所有服务器上查找某镜像是否已有，命中即登记 ImageLocation。部署前想知道某镜像在哪些机器上时调用",
+    "discover_runtime_images": "扫描服务器上的 vLLM / hb-serve 镜像并登记到镜像库与分布表。用户问'某台机器有哪些镜像'或要刷新镜像分布时调用",
     "get_template": "查询部署模板详情与 YAML 预览",
     "validate_template": "校验部署参数是否满足模板要求",
     "get_gpu_status": "查询指定服务器 GPU 显存占用",

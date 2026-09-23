@@ -16,6 +16,7 @@ from api.agent import (
     ConversationCreate,
     MessageCreate,
     cancel_action,
+    apply_conversation_title,
     create_conversation,
     delete_conversation,
     expire_stale_actions,
@@ -126,6 +127,8 @@ def create_agent_router() -> APIRouter:
         conversation = get_conversation(db, conversation_id)
         if not conversation:
             raise HTTPException(404, "conversation not found")
+        if apply_conversation_title(conversation, data.content):
+            db.commit()
         orch = _orchestrator(request)
         try:
             if getattr(request.app.state, "run_inline", False):

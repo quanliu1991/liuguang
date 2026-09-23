@@ -1,8 +1,8 @@
 {
   "name": "vllm-embedding",
-  "docker": "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/vllm/vllm-openai:v0.20.2",
+  "docker": "swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/vllm/vllm-openai:v0.17.0",
   "type": "embedding",
-  "description": "vLLM 向量服务。镜像 ENTRYPOINT 为 vllm serve，命令带 --task embedding",
+  "description": "vLLM 向量服务。镜像 ENTRYPOINT 为 vllm serve，v0.17 用 --runner pooling",
   "deployable": true,
   "support_models": ["bge", "text-embedding", "gte"],
   "default_port": 42002,

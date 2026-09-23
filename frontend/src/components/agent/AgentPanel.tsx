@@ -1,15 +1,16 @@
-import { useEffect, useMemo, useRef } from 'react';
-import { Bot, Plus, Trash2, X } from 'lucide-react';
-import { Button, Drawer, Popconfirm, Select, Spin } from 'antd';
+import { useEffect, useRef } from 'react';
+import { useLocation } from 'react-router-dom';
+import { Bot, Plus, X } from 'lucide-react';
+import { Button, Drawer, Select, Spin } from 'antd';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import {
   createAgentConversation,
-  deleteAgentConversation,
   getAgentConversations,
   getAgentConversation,
   getAgentEvents,
   getAgentStreamUrl,
 } from '../../api';
+import { startNewAgentConversation } from './conversation';
 import { getAgentLayoutMode } from './sanitize';
 import { useAgentRouteContext } from './useAgentPageContext';
 import Composer from './Composer';
@@ -17,22 +18,10 @@ import EventStream from './EventStream';
 import PanelResizeHandle from './PanelResizeHandle';
 import type { AgentEvent } from '../../types';
 
-function latestActionEvents(events: AgentEvent[]): AgentEvent[] {
-  const latestAction = new Map<number, AgentEvent>();
-  const output: AgentEvent[] = [];
-  for (const event of events) {
-    if (event.event_type === 'action.proposed' || event.event_type === 'action.status') {
-      const actionId = Number(event.payload.id);
-      latestAction.set(actionId, event);
-      continue;
-    }
-    output.push(event);
-  }
-  return [...output, ...latestAction.values()].sort((a, b) => a.id - b.id);
-}
-
 export default function AgentPanel() {
   useAgentRouteContext();
+  const location = useLocation();
+  const isWorkspace = location.pathname === '/dashboard';
   const open = useAgentPanelStore((state) => state.open);
   const viewportWidth = useAgentPanelStore((state) => state.viewportWidth);
   const panelWidth = useAgentPanelStore((state) => state.panelWidth);
@@ -50,7 +39,6 @@ export default function AgentPanel() {
   const appendEvents = useAgentPanelStore((state) => state.appendEvents);
   const setError = useAgentPanelStore((state) => state.setError);
   const mode = getAgentLayoutMode(open, viewportWidth);
-  const visibleEvents = useMemo(() => latestActionEvents(events), [events]);
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
@@ -171,40 +159,12 @@ export default function AgentPanel() {
     };
   }, [appendEvents, conversationId, resetEvents, setError]);
 
-  const handleNewConversation = async () => {
-    try {
-      const created = await createAgentConversation('新对话');
-      setConversations([created.data, ...conversations]);
-      setConversationId(created.data.id);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '创建对话失败');
-    }
-  };
+  const handleNewConversation = () => startNewAgentConversation();
 
-  const handleDeleteConversation = async () => {
-    if (!conversationId || sending) return;
-    const currentId = conversationId;
-    try {
-      await deleteAgentConversation(currentId);
-      const remaining = conversations.filter((item) => item.id !== currentId);
-      if (remaining.length) {
-        setConversations(remaining);
-        setConversationId(remaining[0].id);
-      } else {
-        const created = await createAgentConversation('新对话');
-        setConversations([created.data]);
-        setConversationId(created.data.id);
-      }
-      setError(null);
-    } catch (err) {
-      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
-      setError(typeof detail === 'string' && detail ? detail : '删除对话失败');
-    }
-  };
+  if (isWorkspace) return null;
 
   const panel = (
-    <div className="flex h-full flex-col bg-white/95 backdrop-blur-xl">
+    <div className="flex h-full flex-col" style={{ background: 'var(--bg)' }}>
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <div className="flex items-center gap-2 text-text-primary">
           <Bot size={18} />
@@ -212,23 +172,6 @@ export default function AgentPanel() {
         </div>
         <div className="flex items-center gap-2">
           <Button size="small" icon={<Plus size={14} />} onClick={() => void handleNewConversation()} title="新对话" />
-          <Popconfirm
-            title="删除当前对话？"
-            description="这条对话里的消息和操作记录会一并删除。"
-            okText="删除"
-            cancelText="取消"
-            okButtonProps={{ danger: true }}
-            onConfirm={() => void handleDeleteConversation()}
-            disabled={!conversationId || sending}
-          >
-            <Button
-              size="small"
-              danger
-              icon={<Trash2 size={14} />}
-              disabled={!conversationId || sending}
-              title="删除当前对话"
-            />
-          </Popconfirm>
           <Button size="small" type="text" icon={<X size={16} />} onClick={() => setOpen(false)} />
         </div>
       </div>
@@ -244,7 +187,7 @@ export default function AgentPanel() {
       <div className="flex-1 overflow-auto p-4">
         {sending && <Spin className="mb-3" />}
         {error && <div className="mb-3 text-xs text-red-500">{error}</div>}
-        <EventStream events={visibleEvents} />
+        <EventStream events={events} />
       </div>
       <Composer />
     </div>
@@ -267,46 +210,20 @@ export default function AgentPanel() {
 
   return (
     <aside
-      className="fixed right-0 z-30 border-l border-border bg-white shadow-sidebar"
+      className="fixed right-0 z-30 border-l border-border shadow-sidebar"
       style={{
         width: panelWidth,
-        top: 72,
-        height: 'calc(100% - 72px)',
+        top: 0,
+        height: '100%',
+        background: 'var(--bg)',
         transform: mode === 'split' ? 'translateX(0)' : 'translateX(100%)',
         pointerEvents: mode === 'split' ? 'auto' : 'none',
-        transition: mode === 'split' ? 'transform 200ms ease' : 'transform 200ms ease',
+        transition: 'transform 200ms ease',
       }}
     >
       <PanelResizeHandle side="left" />
       {panel}
     </aside>
-  );
-}
-
-export function AgentToggleButton() {
-  const toggle = useAgentPanelStore((state) => state.toggle);
-  const open = useAgentPanelStore((state) => state.open);
-  return (
-    <button
-      type="button"
-      onClick={toggle}
-      className={`group relative flex h-10 items-center gap-2 rounded-full px-4 text-sm font-semibold transition-all duration-200 ${
-        open
-          ? 'bg-primary/[0.10] text-primary'
-          : 'bg-gradient-to-r from-primary to-primary-light text-white shadow-md hover:shadow-lg hover:scale-[1.02] active:scale-[0.98]'
-      }`}
-      aria-label={open ? '收起智能体' : '打开智能体'}
-      title={open ? '收起智能体' : '打开智能体'}
-    >
-      <Bot size={18} className={open ? '' : 'animate-pulse'} />
-      <span>智能体</span>
-      {!open && (
-        <span className="absolute -top-1 -right-1 flex h-2.5 w-2.5">
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary-light opacity-75" />
-          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-primary" />
-        </span>
-      )}
-    </button>
   );
 }
 

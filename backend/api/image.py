@@ -1,6 +1,7 @@
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database.models import ImageVersion
+from services.image_location_service import cascade_delete_image
 from pydantic import BaseModel
 from datetime import datetime
 from typing import Optional
@@ -77,9 +78,4 @@ def update_image_version(db: Session, version_id: int, data: ImageVersionUpdate)
 
 
 def delete_image_version(db: Session, version_id: int):
-    version = db.query(ImageVersion).filter(ImageVersion.id == version_id).first()
-    if not version:
-        return False
-    db.delete(version)
-    db.commit()
-    return True
+    return cascade_delete_image(db, version_id)

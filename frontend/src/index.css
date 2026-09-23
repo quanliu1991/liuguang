@@ -5,14 +5,55 @@
    否则 w-sidebar / text-primary / shadow-card 等类在生产构建中缺失。 */
 @config "../tailwind.config.js";
 
+:root,
+html[data-theme="dark"] {
+  --bg: #141414;
+  --bg-sidebar: #101010;
+  --bg-card: #1C1C1C;
+  --bg-elevated: #242424;
+  --bg-muted: #2A2A2A;
+  --text: #F4F4F5;
+  --text-secondary: #A1A1AA;
+  --text-muted: #737373;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.12);
+  --hover: rgba(255, 255, 255, 0.06);
+  --hover-strong: rgba(255, 255, 255, 0.08);
+  --code-bg: #141414;
+  --code-text: #D4D4D8;
+  --composer-bg: #242424;
+  --composer-shadow: 0 0 0 1px rgba(91, 140, 255, 0.08), 0 12px 40px rgba(0, 0, 0, 0.28);
+  color-scheme: dark;
+}
+
+html[data-theme="light"] {
+  --bg: #F5F7FB;
+  --bg-sidebar: #FFFFFF;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #FFFFFF;
+  --bg-muted: #EEF1F6;
+  --text: #111827;
+  --text-secondary: #6B7280;
+  --text-muted: #9CA3AF;
+  --border: rgba(17, 24, 39, 0.08);
+  --border-strong: rgba(17, 24, 39, 0.12);
+  --hover: rgba(17, 24, 39, 0.04);
+  --hover-strong: rgba(17, 24, 39, 0.07);
+  --code-bg: #141414;
+  --code-text: #D4D4D8;
+  --composer-bg: #FFFFFF;
+  --composer-shadow: 0 0 0 1px rgba(91, 140, 255, 0.12), 0 8px 28px rgba(17, 24, 39, 0.08);
+  color-scheme: light;
+}
+
 @layer base {
   body {
     margin: 0;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Segoe UI', Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    background-color: #F5F7FB;
-    color: #111827;
+    background-color: var(--bg);
+    color: var(--text);
   }
 
   #root {
@@ -44,21 +85,25 @@
 /* Ant Design overrides */
 .ant-table {
   font-size: 14px;
+  background: transparent;
+  color: var(--text);
 }
 
 .ant-table-thead > tr > th {
   font-weight: 500;
-  color: #6B7280;
-  background: transparent;
-  border-bottom: 1px solid rgba(0,0,0,0.06) !important;
+  color: var(--text-secondary) !important;
+  background: transparent !important;
+  border-bottom: 1px solid var(--border) !important;
 }
 
 .ant-table-tbody > tr > td {
-  border-bottom: 1px solid rgba(0,0,0,0.04) !important;
+  border-bottom: 1px solid var(--border) !important;
+  background: transparent;
+  color: var(--text);
 }
 
 .ant-table-tbody > tr:hover > td {
-  background: rgba(91,140,255,0.03) !important;
+  background: var(--hover) !important;
 }
 
 /* Agent selected row: 用户点击行后高亮，与右侧智能体面板的选中回显对应 */
@@ -84,8 +129,7 @@
 .ant-btn-primary {
   background: #5B8CFF;
   border-color: #5B8CFF;
-  border-radius: 12px;
-  height: 44px;
+  border-radius: 10px;
   font-weight: 500;
 }
 
@@ -95,20 +139,48 @@
 }
 
 .ant-btn-default {
-  border-radius: 12px;
-  height: 40px;
+  border-radius: 10px;
   font-weight: 500;
-  border: 1px solid rgba(0,0,0,0.06);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text);
 }
 
 .ant-input,
 .ant-input-number,
-.ant-select-selector {
-  border-radius: 14px !important;
-  border: 1px solid rgba(0,0,0,0.06) !important;
-  height: 52px !important;
+.ant-select-selector,
+.ant-input-affix-wrapper {
+  border-radius: 10px !important;
+  border: 1px solid var(--border-strong) !important;
+  background: var(--bg-card) !important;
+  color: var(--text) !important;
   font-size: 14px;
   transition: all 0.2s ease;
+}
+
+.ant-input:not(textarea),
+.ant-input-number,
+.ant-select-single .ant-select-selector,
+.ant-input-affix-wrapper {
+  height: 40px !important;
+}
+
+textarea.ant-input {
+  height: auto !important;
+  background: var(--bg-card) !important;
+  color: var(--text) !important;
+}
+
+.ant-table-thead > tr > th.ant-table-column-sort,
+.ant-table-tbody > tr > td.ant-table-column-sort {
+  background: var(--hover) !important;
+  color: var(--text) !important;
+}
+
+.ant-input-affix-wrapper .ant-input {
+  height: auto !important;
+  border: none !important;
+  background: transparent !important;
 }
 
 .ant-input:focus,
@@ -121,7 +193,7 @@
 
 .ant-form-item-label > label {
   font-weight: 500;
-  color: #111827;
+  color: var(--text);
   font-size: 14px;
 }
 
@@ -135,8 +207,9 @@
 }
 
 .ant-card {
-  border-radius: 24px !important;
-  border: 1px solid rgba(0,0,0,0.06);
+  border-radius: 16px !important;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
 }
 
 .ant-menu-light .ant-menu-item-selected {
@@ -248,7 +321,8 @@
   overflow-x: auto;
   padding: 0.75rem;
   border-radius: 0.75rem;
-  background: rgba(17, 24, 39, 0.04);
+  background: var(--code-bg);
+  color: var(--code-text);
 }
 
 .agent-markdown pre code {
@@ -265,7 +339,7 @@
 .agent-markdown th,
 .agent-markdown td {
   padding: 0.45rem 0.6rem;
-  border: 1px solid rgba(0, 0, 0, 0.08);
+  border: 1px solid var(--border);
   text-align: left;
 }
 
@@ -277,7 +351,7 @@
 .agent-markdown blockquote {
   padding-left: 0.75rem;
   border-left: 3px solid rgba(91, 140, 255, 0.35);
-  color: #6B7280;
+  color: var(--text-secondary);
 }
 
 .agent-markdown a {

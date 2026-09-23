@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -197,6 +198,41 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(result["action_type"], "deploy")
         self.assertEqual(result["params"]["server_id"], self.server.id)
         self.assertEqual(result["params"]["model_id"], self.model.id)
+
+    def test_get_logs_returns_removed_when_deployment_is_gone(self):
+        result = invoke_tool(self.db, "get_logs", {"deployment_id": 99999})
+        self.assertFalse(result["found"])
+        self.assertEqual(result["status"], "removed")
+        self.assertIn("已不在库里", result["error"])
+
+    def test_get_deploy_progress_returns_removed_when_deployment_is_gone(self):
+        result = invoke_tool(self.db, "get_deploy_progress", {"deployment_id": 99999})
+        self.assertFalse(result["found"])
+        self.assertEqual(result["status"], "removed")
+        self.assertIn("已不在库里", result["message"])
+
+    def test_prepare_deployment_warns_when_image_must_be_pulled(self):
+        local = ["vllm/vllm-openai:v0.17.0", "hb-serve:2024"]
+        with patch(
+            "services.agent.tools.registry.list_server_runtime_images",
+            return_value=(local, None),
+        ):
+            result = invoke_tool(
+                self.db,
+                "prepare_deployment",
+                {
+                    "service_name": "qwen-new",
+                    "server_id": self.server.id,
+                    "model_id": self.model.id,
+                    "image": "vllm/vllm-openai:v0.20.2",
+                    "port": 34002,
+                    "gpus": "2,3",
+                },
+            )
+        text = "\n".join(result["warnings"])
+        self.assertIn("需要较长时间", text)
+        self.assertIn("vllm/vllm-openai:v0.17.0", text)
+        self.assertIn("hb-serve:2024", text)
 
     def test_prepare_undeploy_includes_risk_warning(self):
         result = invoke_tool(self.db, "prepare_undeploy", {"deployment_id": self.deploy.id})

@@ -430,7 +430,7 @@ const DeployListPage: React.FC = () => {
       render: (text: string, record: Deployment) => (
         <span
           className="font-medium cursor-pointer hover:text-primary"
-          style={{ color: '#111827' }}
+          style={{ color: 'var(--text)' }}
           onClick={() => handleShowDetail(record)}
         >
           {text}
@@ -458,7 +458,7 @@ const DeployListPage: React.FC = () => {
       render: (text: string, record: Deployment) => {
         const label = text || record.detected_model_name || '-';
         return (
-          <span className="flex items-center gap-1.5" style={{ color: '#374151' }}>
+          <span className="flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
             {label}
           </span>
         );
@@ -563,7 +563,7 @@ const DeployListPage: React.FC = () => {
             <Layers size={20} className="text-primary" />
           </div>
           <div>
-            <h1 className="text-2xl font-semibold" style={{ color: '#111827' }}>
+            <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               部署列表
             </h1>
             <p className="text-sm" style={{ color: '#9CA3AF' }}>
@@ -590,9 +590,9 @@ const DeployListPage: React.FC = () => {
           <select
             className="px-3 py-1.5 rounded-lg text-sm border"
             style={{
-              background: '#fff',
-              borderColor: 'rgba(0,0,0,0.1)',
-              color: '#374151',
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-secondary)',
               minWidth: 160,
             }}
             value={filterServerId !== undefined ? filterServerId : ''}
@@ -606,9 +606,9 @@ const DeployListPage: React.FC = () => {
           <select
             className="px-3 py-1.5 rounded-lg text-sm border"
             style={{
-              background: '#fff',
-              borderColor: 'rgba(0,0,0,0.1)',
-              color: '#374151',
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-secondary)',
               minWidth: 180,
             }}
             value={filterModelName}
@@ -620,17 +620,17 @@ const DeployListPage: React.FC = () => {
             ))}
           </select>
 
-          <div className="flex items-center rounded-lg border overflow-hidden" style={{ borderColor: 'rgba(0,0,0,0.1)' }}>
+          <div className="flex items-center rounded-lg border overflow-hidden" style={{ borderColor: 'var(--border)' }}>
             <button
-              className={`px-3 py-1.5 text-xs font-medium transition-colors ${scanMode === 'quick' ? 'bg-primary text-white' : 'bg-white'}`}
-              style={{ color: scanMode === 'quick' ? '#fff' : '#374151' }}
+              className={`px-3 py-1.5 text-xs font-medium transition-colors ${scanMode === 'quick' ? 'bg-primary text-white' : 'bg-transparent'}`}
+              style={{ color: scanMode === 'quick' ? '#fff' : 'var(--text-secondary)' }}
               onClick={() => setScanMode('quick')}
             >
               快速
             </button>
             <button
-              className={`px-3 py-1.5 text-xs font-medium transition-colors ${scanMode === 'scan' ? 'bg-primary text-white' : 'bg-white'}`}
-              style={{ color: scanMode === 'scan' ? '#fff' : '#374151' }}
+              className={`px-3 py-1.5 text-xs font-medium transition-colors ${scanMode === 'scan' ? 'bg-primary text-white' : 'bg-transparent'}`}
+              style={{ color: scanMode === 'scan' ? '#fff' : 'var(--text-secondary)' }}
               onClick={() => setScanMode('scan')}
             >
               扫描
@@ -659,8 +659,8 @@ const DeployListPage: React.FC = () => {
                       return (
                         <label
                           key={s.id}
-                          className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-gray-50 cursor-pointer"
-                          style={{ color: progress?.status === 'scanning' ? '#3B82F6' : progress?.status === 'done' ? '#10B981' : progress?.status === 'error' ? '#EF4444' : '#374151' }}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-[var(--hover)] cursor-pointer"
+                          style={{ color: progress?.status === 'scanning' ? '#3B82F6' : progress?.status === 'done' ? '#10B981' : progress?.status === 'error' ? '#EF4444' : 'var(--text-secondary)' }}
                         >
                           <Checkbox
                             checked={selectedServerIds.includes(s.id)}
@@ -680,7 +680,7 @@ const DeployListPage: React.FC = () => {
                       );
                     })}
                   </div>
-                  <div className="mt-3 pt-2 border-t" style={{ borderColor: 'rgba(0,0,0,0.08)' }}>
+                  <div className="mt-3 pt-2 border-t" style={{ borderColor: 'var(--border)' }}>
                     <Button
                       type="primary"
                       size="small"
@@ -720,10 +720,10 @@ const DeployListPage: React.FC = () => {
       </div>
 
       {scanProgress.length > 0 && (
-        <div className="mb-4 px-4 py-3 rounded-xl border" style={{ background: 'rgba(255,255,255,0.7)', borderColor: 'rgba(0,0,0,0.06)' }}>
+        <div className="mb-4 px-4 py-3 rounded-xl border" style={{ background: 'var(--bg-card)', borderColor: 'var(--border)' }}>
           <div className="flex items-center gap-2 mb-2">
             <Loader2 size={14} className={scanProgress.some((p) => p.status === 'scanning') ? 'animate-spin text-blue-500' : 'text-gray-400'} />
-            <span className="text-sm font-medium" style={{ color: '#374151' }}>
+            <span className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
               扫描进度
             </span>
             <span className="text-xs ml-auto" style={{ color: '#9CA3AF' }}>
@@ -757,8 +757,8 @@ const DeployListPage: React.FC = () => {
         className="overflow-hidden"
         style={{
           borderRadius: '20px',
-          background: 'rgba(255,255,255,0.9)',
-          border: '1px solid rgba(0,0,0,0.06)',
+          background: 'var(--bg-card)',
+          border: '1px solid rgba(255,255,255,0.08)',
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
@@ -799,11 +799,11 @@ const DeployListPage: React.FC = () => {
         <pre
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#F5F7FB',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',
-            color: '#374151',
+            color: 'var(--code-text)',
             maxHeight: '500px',
           }}
         >
@@ -910,7 +910,7 @@ const DeployListPage: React.FC = () => {
         <div
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#1E1E2E',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',
@@ -987,7 +987,7 @@ const DeployListPage: React.FC = () => {
         <pre
           className="mt-4 p-4 rounded-xl overflow-auto"
           style={{
-            background: '#1E1E2E',
+            background: 'var(--code-bg)',
             fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
             fontSize: '13px',
             lineHeight: '1.7',

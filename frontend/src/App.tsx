@@ -1,5 +1,7 @@
+import { useMemo, useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ConfigProvider, theme } from 'antd';
+import { getTheme, subscribeTheme, type ThemeMode } from './theme';
 import Layout from './components/Layout';
 import DeployFormPage from './pages/DeployFormPage';
 import DeployListPage from './pages/DeployListPage';
@@ -11,63 +13,75 @@ import ImagePage from './pages/ImagePage';
 import DigitalTwinPage from './pages/DigitalTwinPage';
 import CodeAuditMonitorPage from './pages/CodeAuditMonitorPage';
 
-const antTheme = {
+function antTheme(mode: ThemeMode) {
+  return {
+  algorithm: mode === 'light' ? theme.defaultAlgorithm : theme.darkAlgorithm,
   token: {
     colorPrimary: '#5B8CFF',
-    borderRadius: 12,
+    colorBgBase: 'var(--bg)',
+    colorBgContainer: 'var(--bg-card)',
+    colorBgElevated: 'var(--bg-elevated)',
+    colorBorder: 'var(--border-strong)',
+    colorText: 'var(--text)',
+    colorTextSecondary: 'var(--text-secondary)',
+    borderRadius: 10,
     fontSize: 14,
     fontFamily: '-apple-system, BlinkMacSystemFont, SF Pro Display, Segoe UI, Roboto, sans-serif',
   },
   components: {
     Button: {
-      borderRadius: 12,
-      controlHeight: 44,
+      borderRadius: 10,
+      controlHeight: 36,
       fontWeight: 500,
     },
     Input: {
-      borderRadius: 14,
-      controlHeight: 52,
+      borderRadius: 10,
+      controlHeight: 40,
     },
     InputNumber: {
-      borderRadius: 14,
-      controlHeight: 52,
+      borderRadius: 10,
+      controlHeight: 40,
     },
     Select: {
-      borderRadius: 14,
-      controlHeight: 52,
+      borderRadius: 10,
+      controlHeight: 40,
     },
     Table: {
       borderRadius: 16,
       headerBg: 'transparent',
-      headerColor: '#6B7280',
+      headerColor: 'var(--text-secondary)',
       headerFontSize: 13,
-      borderColor: 'rgba(0,0,0,0.04)',
-      rowHoverBg: 'rgba(91,140,255,0.03)',
+      borderColor: 'var(--border)',
+      rowHoverBg: 'var(--hover)',
     },
     Modal: {
-      borderRadiusLG: 20,
+      borderRadiusLG: 16,
       borderRadiusSM: 12,
     },
     Card: {
-      borderRadiusLG: 24,
+      borderRadiusLG: 16,
     },
     Menu: {
-      itemBorderRadius: 12,
-      itemSelectedBg: 'rgba(91,140,255,0.10)',
-      itemSelectedColor: '#5B8CFF',
-      itemHoverBg: 'rgba(91,140,255,0.04)',
+      itemBorderRadius: 10,
+      itemSelectedBg: 'var(--hover-strong)',
+      itemSelectedColor: 'var(--text)',
+      itemHoverBg: 'var(--hover)',
       itemMarginInline: 0,
     },
     Form: {
       labelFontSize: 14,
-      labelColor: '#111827',
+      labelColor: 'var(--text)',
     },
   },
-};
+  };
+}
 
 function App() {
+  const [mode, setMode] = useState<ThemeMode>(getTheme);
+  useEffect(() => subscribeTheme(() => setMode(getTheme())), []);
+  const themeConfig = useMemo(() => antTheme(mode), [mode]);
   return (
-    <ConfigProvider theme={{ ...antTheme, algorithm: theme.defaultAlgorithm }}>
+    <ConfigProvider theme={themeConfig}>
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<Layout />}>

@@ -13,7 +13,9 @@ from database.models import AgentAction, AgentAuditLog, AgentConversation, Agent
 from services.agent.constants import (
     AGENT_ACTION_TYPES,
     CONFIRM_TOKEN_TTL_SECONDS,
+    CONVERSATION_TITLE_MAX_CHARS,
     DEFAULT_CONVERSATION_TITLE,
+    PLACEHOLDER_CONVERSATION_TITLES,
     UNDEPLOY_RISK_WARNING,
 )
 from services.agent.redaction import redact_value
@@ -89,6 +91,55 @@ def write_audit(
     return row
 
 
+def conversation_title_from_content(content: str) -> str:
+    """用用户消息做对话标题。空白压成一行，超长截断。"""
+    text = " ".join((content or "").split())
+    if not text:
+        return ""
+    if len(text) <= CONVERSATION_TITLE_MAX_CHARS:
+        return text
+    return text[:CONVERSATION_TITLE_MAX_CHARS].rstrip() + "…"
+
+
+def apply_conversation_title(conversation: AgentConversation, content: str) -> bool:
+    """占位标题（新对话等）在有内容后改成消息摘要。已有自定义标题不覆盖。"""
+    if (conversation.title or "") not in PLACEHOLDER_CONVERSATION_TITLES:
+        return False
+    redacted = redact_value(content)
+    title = conversation_title_from_content(redacted if isinstance(redacted, str) else "")
+    if not title or title == conversation.title:
+        return False
+    conversation.title = title
+    return True
+
+
+def backfill_placeholder_titles(db: Session) -> None:
+    """已有对话仍叫「新对话」时，用第一条用户消息补标题。"""
+    placeholders = (
+        db.query(AgentConversation)
+        .filter(AgentConversation.title.in_(PLACEHOLDER_CONVERSATION_TITLES))
+        .all()
+    )
+    if not placeholders:
+        return
+    ids = [row.id for row in placeholders]
+    messages = (
+        db.query(AgentMessage)
+        .filter(AgentMessage.conversation_id.in_(ids), AgentMessage.role == "user")
+        .order_by(AgentMessage.id.asc())
+        .all()
+    )
+    first_by_conv: dict[int, str] = {}
+    for message in messages:
+        first_by_conv.setdefault(message.conversation_id, message.content or "")
+    changed = False
+    for conversation in placeholders:
+        if apply_conversation_title(conversation, first_by_conv.get(conversation.id, "")):
+            changed = True
+    if changed:
+        db.commit()
+
+
 def create_conversation(db: Session, title: str = DEFAULT_CONVERSATION_TITLE) -> AgentConversation:
     conversation = AgentConversation(title=title or DEFAULT_CONVERSATION_TITLE, status="idle")
     db.add(conversation)
@@ -98,6 +149,7 @@ def create_conversation(db: Session, title: str = DEFAULT_CONVERSATION_TITLE) ->
 
 
 def list_conversations(db: Session) -> list[AgentConversation]:
+    backfill_placeholder_titles(db)
     return (
         db.query(AgentConversation)
         .order_by(AgentConversation.updated_at.desc(), AgentConversation.id.desc())
@@ -145,16 +197,21 @@ def create_message(
     payload_text = None
     if payload is not None:
         payload_text = json.dumps(redact_value(payload), ensure_ascii=False)
+    stored_content = redact_value(content) if isinstance(content, str) else content
     message = AgentMessage(
         conversation_id=conversation_id,
         role=role,
-        content=redact_value(content) if isinstance(content, str) else content,
+        content=stored_content,
         event_type=event_type,
         payload=payload_text,
     )
     db.add(message)
     db.commit()
     db.refresh(message)
+    if role == "user" and isinstance(stored_content, str):
+        conversation = get_conversation(db, conversation_id)
+        if conversation is not None:
+            apply_conversation_title(conversation, stored_content)
     touch_conversation(db, conversation_id)
     return message
 
