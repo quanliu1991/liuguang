@@ -7,6 +7,7 @@ import type { Model as ModelType, Server as ServerType } from '../../types';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 import { isInteractiveTarget } from '../../components/agent/rowClick';
+import DownloadTaskPanel, { ModelDownloadButton } from '../../components/DownloadTaskPanel';
 
 const ModelPage: React.FC = () => {
   const [models, setModels] = useState<ModelType[]>([]);
@@ -233,6 +234,7 @@ const ModelPage: React.FC = () => {
           >
             刷新
           </Button>
+          <ModelDownloadButton onCreated={fetchModels} />
           <Button
             type="primary"
             icon={<Plus size={16} />}
@@ -242,6 +244,9 @@ const ModelPage: React.FC = () => {
           </Button>
         </Space>
       </div>
+
+      {/* v0.0.4: 下载任务进度（有任务时显示） */}
+      <DownloadTaskPanel kind="model" onTaskDone={fetchModels} />
 
       {/* Table Card */}
       <div

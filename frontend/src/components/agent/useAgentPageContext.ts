@@ -10,6 +10,7 @@ const ROUTE_TITLES: Record<string, string> = {
   '/servers': '服务器管理',
   '/models': '模型管理',
   '/images': '镜像版本',
+  '/recipes': '部署方案市场',
   '/twin': '算力数字孪生',
   '/code-audit': '代码审计监控',
 };

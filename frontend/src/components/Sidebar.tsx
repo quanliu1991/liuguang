@@ -6,6 +6,7 @@ import { useAgentPanelStore } from '../stores/agentPanelStore';
 import { Popconfirm } from 'antd';
 import {
   BookMarked,
+  BookOpen,
   Brain,
   ChevronRight,
   Cpu,
@@ -38,6 +39,7 @@ const resourceItems: NavItem[] = [
   { key: '/servers', icon: Server, label: '服务器' },
   { key: '/models', icon: Brain, label: '模型' },
   { key: '/plans', icon: BookMarked, label: '部署方案' },
+  { key: '/recipes', icon: BookOpen, label: '方案市场' },
 ];
 
 const moreItems: NavItem[] = [

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, Switch, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Package, MapPin, Search } from 'lucide-react';
+import DownloadTaskPanel, { ImagePullButton } from '../../components/DownloadTaskPanel';
 import {
   getImageVersions,
   createImageVersion,
@@ -258,6 +259,7 @@ const ImagePage: React.FC = () => {
           >
             刷新
           </Button>
+          <ImagePullButton onCreated={fetchImages} />
           <Button
             type="primary"
             icon={<Plus size={16} />}
@@ -267,6 +269,9 @@ const ImagePage: React.FC = () => {
           </Button>
         </Space>
       </div>
+
+      {/* v0.0.4: 镜像拉取任务进度（有任务时显示） */}
+      <DownloadTaskPanel kind="image" onTaskDone={fetchImages} />
 
       <div
         className="overflow-hidden"

@@ -204,6 +204,78 @@ export const getDeployLogsUrl = (id: number) => `/api/deployments/${id}/logs`;
 // Templates
 export const getTemplates = () => API.get('/templates');
 
+// v0.0.4: vLLM Recipes + external download tasks
+export interface RecipeBrief {
+  slug: string;
+  provider?: string;
+  title?: string;
+  description?: string;
+  tasks?: string[];
+  difficulty?: string;
+  parameter_count?: string;
+  min_vllm_version?: string;
+  context_length?: number;
+  min_vram_gb?: number | null;
+  hardware_verified?: string[];
+  fetched_at?: string;
+}
+
+export interface RecipeSuggestion {
+  slug: string;
+  server_id: number;
+  server_name: string;
+  gpu_name?: string;
+  gpu_memory_gb?: number | null;
+  gpu_count_total?: number;
+  variant: string;
+  variant_description?: string;
+  precision?: string;
+  image: string;
+  image_tag: string;
+  model_source: { hub: string; repo_id: string; url: string; note?: string };
+  model_name: string;
+  cards?: number | null;
+  cards_basis?: string;
+  vllm_args: string[];
+  selected_features: string[];
+  available_features: string[];
+  compatible_strategies?: string[];
+  hardware_gaps: string[];
+  context_length?: number;
+  min_vllm_version?: string;
+}
+
+export interface DownloadTaskInfo {
+  id: number;
+  kind: 'model' | 'image';
+  server_id: number;
+  server_name?: string;
+  source_ref: string;
+  dest_path?: string | null;
+  status: 'pending' | 'running' | 'done' | 'failed' | 'canceled';
+  progress: number;
+  log_tail?: string | null;
+  error?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export const getRecipes = (params?: { provider?: string; search?: string; refresh?: boolean }) =>
+  API.get<{ recipes: RecipeBrief[]; providers: string[]; error?: string }>('/recipes', { params, timeout: 120000 });
+export const getRecipe = (slug: string) => API.get(`/recipes/${slug}`);
+export const getRecipeSuggestion = (
+  slug: string,
+  serverId: number,
+  params?: { variant?: string; features?: string },
+) => API.get<RecipeSuggestion>(`/recipes/${slug}/suggestion`, { params: { server_id: serverId, ...params } });
+
+export const listDownloadTasks = (params?: { server_id?: number; kind?: string; active_only?: boolean }) =>
+  API.get<{ tasks: DownloadTaskInfo[] }>('/download-tasks', { params });
+export const createDownloadTask = (data: { kind: 'model' | 'image'; server_id: number; source_ref: string; dest_parent?: string }) =>
+  API.post<{ task: DownloadTaskInfo; duplicated: boolean }>('/download-tasks', data);
+export const getDownloadTask = (id: number) => API.get<DownloadTaskInfo>(`/download-tasks/${id}`);
+export const cancelDownloadTask = (id: number) => API.delete(`/download-tasks/${id}`);
+
 // Consul
 export const detectConsulAcl = (consulHost: string, consulPort: number = 8500) =>
   API.post('/consul/detect-acl', null, { params: { consul_host: consulHost, consul_port: consulPort } });
