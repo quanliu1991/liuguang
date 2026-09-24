@@ -282,6 +282,86 @@ def discover_runtime_images(db: Session, server_id: int | None = None, **_kwargs
     return discover_all_runtime_images(db, server_id=server_id)
 
 
+def get_recipe_tool(db: Session, slug: str, **_kwargs) -> dict[str, Any]:
+    """读取 recipe 缓存（只读）。目录为空时会触发一次拉取。"""
+    from services.recipes_service import get_recipe, list_recipes
+
+    recipe = get_recipe(db, str(slug).strip())
+    if not recipe:
+        catalog = list_recipes(db)
+        if catalog.get("error"):
+            raise ToolError(f"recipe 目录不可用: {catalog['error']}")
+        raise ToolError(f"recipe {slug!r} 不存在；可用条目见 list_recipes")
+    return recipe
+
+
+def list_recipes_tool(
+    db: Session,
+    provider: Optional[str] = None,
+    search: Optional[str] = None,
+    **_kwargs,
+) -> list[dict[str, Any]]:
+    """列出 recipes 目录（简要字段，供智能体选型）。"""
+    from services.recipes_service import list_recipes
+
+    result = list_recipes(db, provider=provider, search=search)
+    if result.get("error"):
+        raise ToolError(result["error"])
+    return result["recipes"]
+
+
+def adapt_recipe_tool(
+    db: Session,
+    slug: str,
+    server_id: int,
+    variant: Optional[str] = None,
+    features: Optional[list[str]] = None,
+    **_kwargs,
+) -> dict[str, Any]:
+    """AI 硬件适配的信息基线（幂等，不改库）。
+
+    返回 recipe 关键信息 + 目标服务器机型/显存/总卡数 + 规则引擎换算的
+    cards/镜像/vllm_args/hardware_gaps。智能体据此产出适配说明与部署提案。
+    """
+    from services.recipes_service import build_deploy_suggestion, get_recipe
+    from services.gpu_service import get_gpu_status
+
+    slug = str(slug).strip()
+    server = get_server(db, int(server_id))
+    if not server:
+        raise ToolError(f"server {server_id} not found")
+
+    try:
+        suggestion = build_deploy_suggestion(db, slug, int(server_id), variant=variant, features=features)
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+    # 附上实时 GPU 空闲状态（建议卡数是否放得下要以这个为准）
+    try:
+        gpus = get_gpu_status(server)
+    except Exception as exc:
+        gpus = []
+        suggestion["gpu_status_error"] = f"GPU 状态查询失败: {exc}"
+    free_gpus = [g for g in gpus if int(g.get("memory_used_mi") or 0) <= 100]
+    suggestion["free_gpu_ids"] = [str(g.get("index")) for g in free_gpus]
+    suggestion["free_gpu_count"] = len(free_gpus)
+
+    recipe = get_recipe(db, slug) or {}
+    suggestion["recipe_summary"] = {
+        "title": (recipe.get("meta") or {}).get("title"),
+        "description": (recipe.get("meta") or {}).get("description"),
+        "provider": (recipe.get("meta") or {}).get("provider"),
+        "all_variants": sorted((recipe.get("variants") or {}).keys()),
+        "available_features": sorted((recipe.get("features") or {}).keys()),
+    }
+    suggestion["hint"] = (
+        "以上 cards/vllm_args 为规则引擎按目标机型换算的基线。"
+        "若 free_gpu_count < cards 或 hardware_gaps 非空，需给出替代方案"
+        "（换 variant 降显存 / 换服务器 / 减 max_model_len 等）并向用户解释取舍。"
+    )
+    return suggestion
+
+
 def get_template_tool(db: Session, template_name: str, **_kwargs) -> dict[str, Any]:
     del db
     service = get_template_service()
@@ -997,6 +1077,9 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_templates": list_templates,
     "get_server": get_server_tool,
     "get_model": get_model_tool,
+    "list_recipes": list_recipes_tool,
+    "get_recipe": get_recipe_tool,
+    "adapt_recipe": adapt_recipe_tool,
     "estimate_model_cards": estimate_model_cards,
     "discover_model_locations": discover_model_locations,
     "get_image": get_image_tool,
@@ -1036,8 +1119,10 @@ READ_ONLY_TOOLS = {
     "list_models",
     "list_images",
     "list_templates",
+    "list_recipes",
     "get_server",
     "get_model",
+    "get_recipe",
     "get_image",
     "get_template",
     "validate_template",
@@ -1078,6 +1163,37 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "list_models": {"type": "object", "properties": {}, "additionalProperties": False},
     "list_images": {"type": "object", "properties": {}, "additionalProperties": False},
     "list_templates": {"type": "object", "properties": {}, "additionalProperties": False},
+    "list_recipes": {
+        "type": "object",
+        "properties": {
+            "provider": {"type": "string", "description": "按提供方过滤（如 DeepSeek/Qwen，可选）"},
+            "search": {"type": "string", "description": "按标题/slug 关键字过滤（可选）"},
+        },
+        "additionalProperties": False,
+    },
+    "get_recipe": {
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "recipe 标识，如 deepseek-ai/DeepSeek-V3"},
+        },
+        "required": ["slug"],
+        "additionalProperties": False,
+    },
+    "adapt_recipe": {
+        "type": "object",
+        "properties": {
+            "slug": {"type": "string", "description": "recipe 标识"},
+            "server_id": {"type": "integer", "description": "目标部署服务器 ID"},
+            "variant": {"type": "string", "description": "recipe 变体（如 default/fp4），默认 default"},
+            "features": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "要启用的特性（如 tool_calling/reasoning）",
+            },
+        },
+        "required": ["slug", "server_id"],
+        "additionalProperties": False,
+    },
     "get_server": {
         "type": "object",
         "properties": {"server_id": {"type": "integer"}},
@@ -1379,6 +1495,9 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "list_models": "列出可部署模型",
     "list_images": "列出镜像版本，并带上各服务器上的分布（locations / server_ids）",
     "list_templates": "列出可部署模板。新建部署只能用 vllm-chat、vllm-embedding、hb-serve-chat",
+    "list_recipes": "列出 vLLM Recipes 部署方案目录（recipes.vllm.ai 缓存），返回 slug/标题/参数量/最低显存/验证硬件等简要字段",
+    "get_recipe": "读取单个 recipe 详情（meta/model/features/variants/compatible_strategies 全量），只读",
+    "adapt_recipe": "AI 硬件适配基线：返回 recipe 关键信息 + 目标服务器机型/显存/空闲卡 + 规则引擎换算的 cards/镜像/vllm_args/hardware_gaps。用户要把方案部署到某台服务器（尤其机型不在官方验证列表，如 A800/L20/6000D）时必须先调用此工具",
     "get_server": "查询单台服务器详情（不含 SSH 密钥）",
     "get_model": "查询单个模型详情，含各服务器上的模型路径 locations",
     "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",
