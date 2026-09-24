@@ -97,12 +97,27 @@ app.add_middleware(
 
 app.include_router(create_agent_router())
 
+# v0.0.4：recipes 目录 + 外部资源下载任务
+from api.recipes import router as recipes_router  # noqa: E402
+
+app.include_router(recipes_router)
+
 
 @app.on_event("startup")
 def startup():
     init_db()
     # Initialize template service
     get_template_service()
+    # v0.0.4：恢复进程重启前进行中的下载任务轮询
+    from services.download_task_service import resume_pending_tasks
+
+    try:
+        resume_pending_tasks()
+    except Exception as exc:
+        # 恢复失败不阻断启动（多为网络/SSH 问题，任务可手动轮询）
+        import logging as _logging
+
+        _logging.getLogger(__name__).warning("恢复下载任务轮询失败: %s", exc)
     app.state.orchestrator = AgentOrchestrator(runtime=build_runtime())
     app.state.executor = ActionExecutor()
     app.state.session_factory = SessionLocal

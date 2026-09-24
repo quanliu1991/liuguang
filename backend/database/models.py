@@ -271,6 +271,50 @@ class ImageLocation(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class DownloadTask(Base):
+    """外部资源拉取任务：模型下载（ModelScope 等）或镜像预拉取。
+
+    远端 nohup 执行，控制机轮询日志/目录推进 progress；
+    完成后由 download_task_service 登记 ModelLocation / ImageLocation。
+    """
+
+    __tablename__ = "download_tasks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    kind = Column(String(10), nullable=False)  # model | image
+    server_id = Column(Integer, nullable=False, index=True)
+    # model: ModelScope repo id（如 Qwen/Qwen3-32B）；image: 完整镜像引用
+    source_ref = Column(String(500), nullable=False)
+    dest_path = Column(String(500), nullable=True)  # 模型目标目录；镜像任务为空
+    status = Column(String(20), default="pending")  # pending|running|done|failed|canceled
+    progress = Column(Integer, default=0)  # 0-100
+    log_tail = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    # 远端 nohup 进程 pid（用于取消）；轮询失败时可据此判断进程是否还活着
+    pid = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # 防重复提交（同服务器同源不允许两个未完成任务）由服务层查询保证；
+    # 不能用唯一约束：done/canceled 任务允许多条历史。
+
+
+class RecipeCache(Base):
+    """vLLM Recipes 目录缓存（源：vllm-project/recipes 仓库 YAML，经 jsDelivr）。
+
+    payload 存解析后的完整 recipe JSON；suggestion 相关字段（如机型换算）
+    实时计算不落库，保证硬件信息更新后立即生效。
+    """
+
+    __tablename__ = "recipe_cache"
+
+    id = Column(Integer, primary_key=True, index=True)
+    slug = Column(String(200), nullable=False, unique=True, index=True)
+    provider = Column(String(100), nullable=True, index=True)
+    title = Column(String(200), nullable=True)
+    payload = Column(Text, nullable=False)  # 完整 recipe JSON
+    fetched_at = Column(DateTime, default=datetime.utcnow)
+
+
 def init_db():
     import os as _os
     from datetime import datetime as _dt
@@ -459,6 +503,19 @@ def init_db():
         except Exception as e:
             logger.warning(f"创建 uq_image_location 失败（可能存在重复行，需先清理）: {e}")
             conn.rollback()
+
+        # RecipeCache slug 唯一：create_all 建表时已带 unique=True，老库兜底补索引
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_recipe_cache_slug ON recipe_cache(slug)"
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"创建 uq_recipe_cache_slug 失败（可能已存在）: {e}")
+            conn.rollback()
+
+        # DownloadTask 无唯一约束（允许多条历史 done/canceled），无需索引迁移
+
 
         # === 孤儿数据清理（外键约束缺失的补偿） ===
         # 删 Server 后遗留的 ModelLocation
