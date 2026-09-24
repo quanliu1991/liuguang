@@ -32,14 +32,6 @@ def list_recipes(
     return recipes_service.list_recipes(db, provider=provider, task=task, search=search, refresh=refresh)
 
 
-@router.get("/recipes/{slug:path}")
-def get_recipe(slug: str, db: Session = Depends(get_db)):
-    recipe = recipes_service.get_recipe(db, slug)
-    if not recipe:
-        raise HTTPException(404, f"recipe 不存在: {slug}（可在目录页刷新）")
-    return recipe
-
-
 @router.get("/recipes/{slug:path}/suggestion")
 def get_recipe_suggestion(
     slug: str,
@@ -57,6 +49,14 @@ def get_recipe_suggestion(
         message = str(exc)
         status = 404 if "不存在" in message else 400
         raise HTTPException(status, message) from exc
+
+
+@router.get("/recipes/{slug:path}")
+def get_recipe(slug: str, db: Session = Depends(get_db)):
+    recipe = recipes_service.get_recipe(db, slug)
+    if not recipe:
+        raise HTTPException(404, f"recipe 不存在: {slug}（可在目录页刷新）")
+    return recipe
 
 
 # === Download tasks ===

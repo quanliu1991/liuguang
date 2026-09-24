@@ -28,7 +28,12 @@ logger = logging.getLogger(__name__)
 # jsDelivr 对 GitHub 仓库的镜像规则：gh/<owner>/<repo>@<branch>/<path>
 DEFAULT_RECIPES_SOURCE = "https://cdn.jsdelivr.net/gh/vllm-project/recipes@main/models/"
 RECIPES_SOURCE = os.environ.get("LIUGUANG_RECIPES_SOURCE", DEFAULT_RECIPES_SOURCE).rstrip("/") + "/"
-RECIPES_SOURCE_API = RECIPES_SOURCE.replace("cdn.jsdelivr.net/gh", "data.jsdelivr.com/v1/packages/gh")
+# jsDelivr 包级 data API：/v1/packages/gh/<owner>/<repo>@<branch>（不带子路径，子路径会 400）
+RECIPES_SOURCE_API = (
+    RECIPES_SOURCE
+    .replace("cdn.jsdelivr.net/gh", "data.jsdelivr.com/v1/packages/gh")
+    .rsplit("/models/", 1)[0]
+)
 
 # 目录刷新间隔：超过则首次访问时后台刷新
 CATALOG_TTL = timedelta(hours=24)
@@ -56,40 +61,72 @@ def _http_get(url: str) -> requests.Response:
     return resp
 
 
-def _list_org_dirs() -> list[str]:
-    """列出 models/ 下的 org 目录名。jsDelivr data API 与 GitHub API 各自适配。"""
-    # jsDelivr: https://data.jsdelivr.com/v1/packages/gh/vllm-project/recipes@main -> files 树
-    api = RECIPES_SOURCE_API
+def _jsdelivr_models_tree() -> list | None:
+    """jsDelivr data API 的 models/ 子树；失败返回 None（走 GitHub 兜底）。"""
     try:
-        data = _http_get(api).json()
-        files = data.get("files") or []
-        return sorted(item["name"] for item in files if item.get("type") == "directory")
+        data = _http_get(RECIPES_SOURCE_API).json()
     except Exception as exc:
         logger.warning("jsDelivr data API 失败(%s)，改用 GitHub API 兜底", exc)
-        # GitHub contents API 兜底
-        gh_api = "https://api.github.com/repos/vllm-project/recipes/contents/models"
+        return None
+    top = data.get("files") or []
+    models_entry = next((item for item in top if item.get("name") == "models" and item.get("type") == "directory"), None)
+    return (models_entry or {}).get("files") or []
+
+
+def _list_org_dirs() -> list[str]:
+    """列出 models/ 下的 org 目录名。jsDelivr data API 与 GitHub API 各自适配。"""
+    tree = _jsdelivr_models_tree()
+    if tree is not None:
+        return sorted(item["name"] for item in tree if item.get("type") == "directory")
+    # GitHub contents API 兜底（分页取全）
+    orgs: list[str] = []
+    page = 1
+    while True:
+        gh_api = f"https://api.github.com/repos/vllm-project/recipes/contents/models?page={page}&per_page=100"
         data = _http_get(gh_api).json()
-        return sorted(item["name"] for item in data if item.get("type") == "dir")
+        if not data:
+            break
+        orgs.extend(item["name"] for item in data if item.get("type") == "dir")
+        if len(data) < 100:
+            break
+        page += 1
+    return sorted(set(orgs))
 
 
 def _list_org_recipe_files(org: str) -> list[str]:
-    api = RECIPES_SOURCE_API
-    try:
-        data = _http_get(api).json()
-        for entry in data.get("files") or []:
+    tree = _jsdelivr_models_tree()
+    if tree is not None:
+        for entry in tree:
             if entry.get("type") == "directory" and entry.get("name") == org:
                 return sorted(
                     item["name"] for item in entry.get("files", []) if item.get("name", "").endswith(".yaml")
                 )
         return []
-    except Exception:
-        gh_api = f"https://api.github.com/repos/vllm-project/recipes/contents/models/{org}"
+    org_files: list[str] = []
+    page = 1
+    while True:
+        gh_api = f"https://api.github.com/repos/vllm-project/recipes/contents/models/{org}?page={page}&per_page=100"
         data = _http_get(gh_api).json()
-        return sorted(item["name"] for item in data if item.get("name", "").endswith(".yaml"))
+        if not data:
+            break
+        org_files.extend(item["name"] for item in data if item.get("name", "").endswith(".yaml"))
+        if len(data) < 100:
+            break
+        page += 1
+    return sorted(org_files)
 
 
 def _recipe_slug(org: str, filename: str) -> str:
     return f"{org}/{filename[:-5]}"  # 去 .yaml
+
+
+def _json_default(value):
+    """yaml 的 date/datetime → ISO 字符串，保证 payload 可 JSON 序列化。"""
+    from datetime import date as _date, datetime as _dt
+
+    if isinstance(value, (_date, _dt)):
+        return value.isoformat()
+    return str(value)
 
 
 def parse_recipe_yaml(text: str, slug_hint: str = "") -> dict[str, Any] | None:
@@ -108,8 +145,18 @@ def parse_recipe_yaml(text: str, slug_hint: str = "") -> dict[str, Any] | None:
     return data
 
 
+def _fetch_one(slug: str, url: str) -> tuple[str, str | None, str | None]:
+    """(slug, yaml_text, error)；成功时 error=None。"""
+    try:
+        return slug, _http_get(url).text, None
+    except Exception as exc:
+        return slug, None, str(exc)
+
+
 def refresh_catalog(db: Session, force: bool = False) -> dict[str, Any]:
-    """全量刷新 recipe 目录进 RecipeCache。"""
+    """全量刷新 recipe 目录进 RecipeCache（并发拉取，jsDelivr 单请求很快）。"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     newest = db.query(RecipeCache.fetched_at).order_by(RecipeCache.fetched_at.desc()).first()
     if (
         not force
@@ -122,6 +169,7 @@ def refresh_catalog(db: Session, force: bool = False) -> dict[str, Any]:
     fetched = 0
     errors: list[str] = []
     seen_slugs: set[str] = set()
+    targets: list[tuple[str, str]] = []  # (slug, url)
     for org in _list_org_dirs():
         try:
             files = _list_org_recipe_files(org)
@@ -131,34 +179,42 @@ def refresh_catalog(db: Session, force: bool = False) -> dict[str, Any]:
         for fname in files:
             slug = _recipe_slug(org, fname)
             seen_slugs.add(slug)
-            url = f"{RECIPES_SOURCE}{org}/{fname}"
-            try:
-                text = _http_get(url).text
-            except Exception as exc:
-                errors.append(f"{slug}: {exc}")
-                continue
-            parsed = parse_recipe_yaml(text, slug_hint=slug)
-            if not parsed:
-                continue
-            meta = parsed.get("meta") or {}
-            row = db.query(RecipeCache).filter(RecipeCache.slug == slug).first()
-            now = datetime.utcnow()
-            if row:
-                row.payload = json.dumps(parsed, ensure_ascii=False)
-                row.provider = meta.get("provider")
-                row.title = meta.get("title")
-                row.fetched_at = now
-            else:
-                db.add(RecipeCache(
-                    slug=slug,
-                    provider=meta.get("provider"),
-                    title=meta.get("title"),
-                    payload=json.dumps(parsed, ensure_ascii=False),
-                    fetched_at=now,
-                ))
-            fetched += 1
-            # 逐 org 提交，避免长事务
-        db.commit()
+            targets.append((slug, f"{RECIPES_SOURCE}{org}/{fname}"))
+
+    # 并发拉全部 YAML（纯 CDN GET，8 并发已够快且不至于触发限流）
+    results: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_fetch_one, slug, url) for slug, url in targets]
+        for fut in as_completed(futures):
+            slug, text, err = fut.result()
+            if err:
+                errors.append(f"{slug}: {err}")
+            elif text:
+                results[slug] = text
+
+    now = datetime.utcnow()
+    for slug, text in results.items():
+        parsed = parse_recipe_yaml(text, slug_hint=slug)
+        if not parsed:
+            continue
+        meta = parsed.get("meta") or {}
+        payload_text = json.dumps(parsed, ensure_ascii=False, default=_json_default)
+        row = db.query(RecipeCache).filter(RecipeCache.slug == slug).first()
+        if row:
+            row.payload = payload_text
+            row.provider = meta.get("provider")
+            row.title = meta.get("title")
+            row.fetched_at = now
+        else:
+            db.add(RecipeCache(
+                slug=slug,
+                provider=meta.get("provider"),
+                title=meta.get("title"),
+                payload=payload_text,
+                fetched_at=now,
+            ))
+        fetched += 1
+    db.commit()
 
     # 清掉上游已删除的 recipe
     if seen_slugs:
