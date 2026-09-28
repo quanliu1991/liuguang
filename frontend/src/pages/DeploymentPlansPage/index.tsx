@@ -203,7 +203,7 @@ const DeploymentPlansPage: React.FC = () => {
         <div className="flex flex-col">
           <span className="font-medium" style={{ color: 'var(--text)' }}>{text}</span>
           {r.description && (
-            <span className="text-xs" style={{ color: '#9CA3AF' }}>{r.description}</span>
+            <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>{r.description}</span>
           )}
         </div>
       ),
@@ -218,14 +218,14 @@ const DeploymentPlansPage: React.FC = () => {
     },
     { title: '镜像', dataIndex: 'image', key: 'image',
       ellipsis: true,
-      render: (text: string) => <code className="text-xs" style={{ color: '#6B7280' }}>{text}</code>,
+      render: (text: string) => <code className="text-xs" style={{ color: 'var(--text-secondary)' }}>{text}</code>,
     },
     { title: '源服务', dataIndex: 'source_service_name', key: 'source_service_name',
       render: (text: string, r: DeploymentPlan) => (
         <div className="flex flex-col">
           <span>{text || '-'}</span>
           {r.source_server_name && (
-            <span className="text-xs" style={{ color: '#9CA3AF' }}>{r.source_server_name}</span>
+            <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>{r.source_server_name}</span>
           )}
         </div>
       ),
@@ -275,7 +275,7 @@ const DeploymentPlansPage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               部署方案库
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               持久保存已删部署的部署方式；可一键实例化到其他空闲资源
             </p>
           </div>
@@ -289,7 +289,7 @@ const DeploymentPlansPage: React.FC = () => {
           <span className="text-xs px-2 py-0.5 rounded-full bg-primary/[0.08] text-primary font-medium">
             {filteredPlans.length} / {plans.length}
           </span>
-          <span className="flex items-center gap-1.5 text-xs" style={{ color: '#9CA3AF' }}>
+          <span className="flex items-center gap-1.5 text-xs" style={{ color: 'var(--text-secondary)' }}>
             <Search size={12} className="ml-2" />
             <input
               className="px-2 py-1 rounded-lg text-sm border focus:outline-none focus:ring-1 focus:ring-primary"

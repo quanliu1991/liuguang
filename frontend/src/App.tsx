@@ -14,21 +14,54 @@ import ImagePage from './pages/ImagePage';
 import DigitalTwinPage from './pages/DigitalTwinPage';
 import CodeAuditMonitorPage from './pages/CodeAuditMonitorPage';
 
-function antTheme(mode: ThemeMode) {
-  return {
-  algorithm: mode === 'light' ? theme.defaultAlgorithm : theme.darkAlgorithm,
-  token: {
-    colorPrimary: '#5B8CFF',
-    colorBgBase: 'var(--bg)',
-    colorBgContainer: 'var(--bg-card)',
-    colorBgElevated: 'var(--bg-elevated)',
-    colorBorder: 'var(--border-strong)',
-    colorText: 'var(--text)',
-    colorTextSecondary: 'var(--text-secondary)',
-    borderRadius: 10,
-    fontSize: 14,
-    fontFamily: '-apple-system, BlinkMacSystemFont, SF Pro Display, Segoe UI, Roboto, sans-serif',
+// antd token 必须是可解析的具体色值（算法要基于它们派生 Tag/Badge 等容器色），
+// 传 var(--xx) 会解析失败回退成黑色——白天模式下表现为黑色按钮/Tag。
+// 值与 index.css 里 html[data-theme] 变量保持一一对应。
+const THEME_COLORS: Record<ThemeMode, {
+  bg: string; bgCard: string; bgElevated: string; border: string; borderStrong: string;
+  text: string; textSecondary: string; hover: string; hoverStrong: string;
+}> = {
+  dark: {
+    bg: '#141414',
+    bgCard: '#1C1C1C',
+    bgElevated: '#242424',
+    border: 'rgba(255, 255, 255, 0.08)',
+    borderStrong: 'rgba(255, 255, 255, 0.12)',
+    text: '#F4F4F5',
+    textSecondary: '#A1A1AA',
+    hover: 'rgba(255, 255, 255, 0.06)',
+    hoverStrong: 'rgba(255, 255, 255, 0.08)',
   },
+  light: {
+    bg: '#F5F7FB',
+    bgCard: '#FFFFFF',
+    bgElevated: '#FFFFFF',
+    border: 'rgba(17, 24, 39, 0.08)',
+    borderStrong: 'rgba(17, 24, 39, 0.12)',
+    text: '#111827',
+    textSecondary: '#6B7280',
+    hover: 'rgba(17, 24, 39, 0.04)',
+    hoverStrong: 'rgba(17, 24, 39, 0.07)',
+  },
+};
+
+function antTheme(mode: ThemeMode) {
+  const c = THEME_COLORS[mode];
+  return {
+    algorithm: mode === 'light' ? theme.defaultAlgorithm : theme.darkAlgorithm,
+    token: {
+      colorPrimary: '#5B8CFF',
+      colorBgBase: c.bg,
+      colorBgContainer: c.bgCard,
+      colorBgElevated: c.bgElevated,
+      colorBorder: c.borderStrong,
+      colorText: c.text,
+      colorTextSecondary: c.textSecondary,
+      colorBorderSecondary: c.border,
+      borderRadius: 10,
+      fontSize: 14,
+      fontFamily: '-apple-system, BlinkMacSystemFont, SF Pro Display, Segoe UI, Roboto, sans-serif',
+    },
   components: {
     Button: {
       borderRadius: 10,
@@ -50,10 +83,10 @@ function antTheme(mode: ThemeMode) {
     Table: {
       borderRadius: 16,
       headerBg: 'transparent',
-      headerColor: 'var(--text-secondary)',
+      headerColor: c.textSecondary,
       headerFontSize: 13,
-      borderColor: 'var(--border)',
-      rowHoverBg: 'var(--hover)',
+      borderColor: c.border,
+      rowHoverBg: c.hover,
     },
     Modal: {
       borderRadiusLG: 16,
@@ -64,9 +97,9 @@ function antTheme(mode: ThemeMode) {
     },
     Menu: {
       itemBorderRadius: 10,
-      itemSelectedBg: 'var(--hover-strong)',
-      itemSelectedColor: 'var(--text)',
-      itemHoverBg: 'var(--hover)',
+      itemSelectedBg: c.hoverStrong,
+      itemSelectedColor: c.text,
+      itemHoverBg: c.hover,
       itemMarginInline: 0,
     },
     Form: {

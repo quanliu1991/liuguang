@@ -197,7 +197,7 @@ const ServerPage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               服务器管理
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               管理异构算力服务器，支持 GPU/NPU 节点
             </p>
           </div>
@@ -227,7 +227,7 @@ const ServerPage: React.FC = () => {
         style={{
           borderRadius: '20px',
           background: 'var(--bg-card)',
-          border: '1px solid rgba(255,255,255,0.08)',
+          border: '1px solid var(--border)',
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
@@ -294,7 +294,7 @@ const ServerPage: React.FC = () => {
         onOk={() => autoSetupServer && handleAutoSetup(autoSetupServer.id)}
         onCancel={() => { setAutoSetupVisible(false); }}
       >
-        <div className="text-sm mt-1 mb-4" style={{ color: '#6B7280' }}>
+        <div className="text-sm mt-1 mb-4" style={{ color: 'var(--text-secondary)' }}>
           使用密码登录目标服务器，自动获取私钥并发送主服务器公钥
         </div>
         <Form form={autoSetupForm} layout="vertical">

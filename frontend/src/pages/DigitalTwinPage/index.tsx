@@ -106,7 +106,7 @@ export default function DigitalTwinPage() {
             <button
               onClick={fetchData}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-medium transition-colors hover:bg-gray-100"
-              style={{ color: '#6B7280', background: 'rgba(0,0,0,0.03)' }}
+              style={{ color: 'var(--text-secondary)', background: 'rgba(0,0,0,0.03)' }}
             >
               <RefreshCw size={13} className={loading ? 'animate-spin' : ''} />
               刷新

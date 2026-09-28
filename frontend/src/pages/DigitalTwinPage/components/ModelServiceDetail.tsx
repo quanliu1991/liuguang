@@ -16,12 +16,12 @@ export default function ModelServiceDetail({ service, onClose }: Props) {
       type: 'category',
       data: service.history.timestamps,
       axisLine: { lineStyle: { color: '#E5E7EB' } },
-      axisLabel: { color: '#9CA3AF', fontSize: 10 },
+      axisLabel: { color: 'var(--text-secondary)', fontSize: 10 },
     },
     yAxis: {
       type: 'value',
       splitLine: { lineStyle: { color: '#F3F4F6' } },
-      axisLabel: { color: '#9CA3AF', fontSize: 10 },
+      axisLabel: { color: 'var(--text-secondary)', fontSize: 10 },
     },
     series: [{
       name: 'QPS',

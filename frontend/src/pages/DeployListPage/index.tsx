@@ -566,7 +566,7 @@ const DeployListPage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               部署列表
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               查看和管理所有部署实例
             </p>
           </div>
@@ -580,7 +580,7 @@ const DeployListPage: React.FC = () => {
             {filteredDeployments.length} / {deployments.length}
           </span>
           {lastScanTime && (
-            <span className="flex items-center gap-1 text-xs" style={{ color: '#9CA3AF' }}>
+            <span className="flex items-center gap-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
               <Clock size={12} />
               最后更新 {lastScanTime}
             </span>
@@ -671,7 +671,7 @@ const DeployListPage: React.FC = () => {
                           {progress?.status === 'error' && <XCircle size={14} />}
                           <span className="text-sm">{s.name}</span>
                           {progress?.result && (
-                            <span className="text-xs ml-auto" style={{ color: '#9CA3AF' }}>
+                            <span className="text-xs ml-auto" style={{ color: 'var(--text-secondary)' }}>
                               {progress.result.added > 0 && `+${progress.result.added}`}
                               {progress.result.synced > 0 && ` · ${progress.result.synced}`}
                             </span>
@@ -726,7 +726,7 @@ const DeployListPage: React.FC = () => {
             <span className="text-sm font-medium" style={{ color: 'var(--text-secondary)' }}>
               扫描进度
             </span>
-            <span className="text-xs ml-auto" style={{ color: '#9CA3AF' }}>
+            <span className="text-xs ml-auto" style={{ color: 'var(--text-secondary)' }}>
               {scanProgress.filter((p) => p.status === 'done').length}/{scanProgress.length} 已完成
             </span>
           </div>
@@ -758,7 +758,7 @@ const DeployListPage: React.FC = () => {
         style={{
           borderRadius: '20px',
           background: 'var(--bg-card)',
-          border: '1px solid rgba(255,255,255,0.08)',
+          border: '1px solid var(--border)',
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >
@@ -1074,7 +1074,7 @@ const DeployListPage: React.FC = () => {
             )}
 
             {/* Created */}
-            <div className="text-xs" style={{ color: '#9CA3AF' }}>
+            <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
               创建时间: {new Date(selectedDeploy.created_at).toLocaleString('zh-CN')}
             </div>
           </div>

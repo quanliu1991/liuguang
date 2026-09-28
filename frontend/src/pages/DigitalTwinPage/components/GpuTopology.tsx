@@ -110,7 +110,7 @@ function createGroupedNodes(gpus: GpuTwin[]): Node[] {
       const labelContent = (
         <div style={{ padding: '8px 10px' }}>
           <div style={{ fontSize: 12, fontWeight: 700, color: '#374151' }}>GPU {gpu.index}</div>
-          <div style={{ fontSize: 9, color: '#9CA3AF', marginTop: 1 }}>{gpu.name}</div>
+          <div style={{ fontSize: 9, color: 'var(--text-secondary)', marginTop: 1 }}>{gpu.name}</div>
         </div>
       );
 

@@ -217,7 +217,7 @@ const RecipesPage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               部署方案市场
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               来自 recipes.vllm.ai 的官方部署方案，一键适配到自有服务器
             </p>
           </div>

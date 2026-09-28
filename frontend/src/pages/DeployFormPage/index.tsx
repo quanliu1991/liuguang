@@ -514,7 +514,7 @@ const DeployFormPage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               创建部署
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               配置部署参数，快速部署您的 AI 模型服务
             </p>
           </div>
@@ -745,7 +745,7 @@ const DeployFormPage: React.FC = () => {
           style={{
             borderRadius: '20px',
             background: 'var(--bg-card)',
-            border: '1px solid rgba(255,255,255,0.08)',
+            border: '1px solid var(--border)',
             boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
           }}
         >
@@ -828,7 +828,7 @@ const DeployFormPage: React.FC = () => {
                   {stepIcon}
                   <span className="text-sm">{info.label}</span>
                   {isCurrent && deployMessage && (
-                    <span className="text-xs" style={{ color: '#9CA3AF', marginLeft: 'auto' }}>
+                    <span className="text-xs" style={{ color: 'var(--text-secondary)', marginLeft: 'auto' }}>
                       {deployMessage}
                     </span>
                   )}

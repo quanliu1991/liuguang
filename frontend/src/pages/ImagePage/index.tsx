@@ -245,7 +245,7 @@ const ImagePage: React.FC = () => {
             <h1 className="text-2xl font-semibold" style={{ color: 'var(--text)' }}>
               镜像版本管理
             </h1>
-            <p className="text-sm" style={{ color: '#9CA3AF' }}>
+            <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
               管理服务镜像，并登记各服务器上的分布
             </p>
           </div>
@@ -278,7 +278,7 @@ const ImagePage: React.FC = () => {
         style={{
           borderRadius: '20px',
           background: 'var(--bg-card)',
-          border: '1px solid rgba(255,255,255,0.08)',
+          border: '1px solid var(--border)',
           boxShadow: '0 2px 12px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.03)',
         }}
       >

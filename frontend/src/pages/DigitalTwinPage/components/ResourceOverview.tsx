@@ -29,7 +29,7 @@ const MetricCard = ({ icon: Icon, label, value, unit, color, delay }: {
       <span className="text-[11px] font-medium text-gray-400 uppercase tracking-wider">{label}</span>
     </div>
     <div className="flex items-baseline gap-1">
-      <span className="text-xl font-bold tracking-tight" style={{ color: '#111827' }}>
+      <span className="text-xl font-bold tracking-tight" style={{ color: 'var(--text)' }}>
         {typeof value === 'number' ? value.toLocaleString() : value}
       </span>
       {unit && <span className="text-xs text-gray-400 font-medium">{unit}</span>}
