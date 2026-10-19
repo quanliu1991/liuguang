@@ -1,11 +1,17 @@
 """
 代码审计项目模型服务监控：直连固定 IP/端口采集 vLLM 指标与模型名。
+
+R4（v0.0.6）：监控目标默认从 deployments（running）派生，JSON 只存例外与
+Grafana 模板——证据：当日 nginx 该端点被调 2,819 次（流量第一）却零文档，
+配置硬编码 27+ URL 且与库内漂移（含未注册 IP 10.20.152.50、缺 10/13 新增机）。
+配置文件 mtime 变化自动热加载，无需重启服务。
 """
 from __future__ import annotations
 
 import json
 import logging
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,10 +25,80 @@ logger = logging.getLogger(__name__)
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config" / "code_audit_monitor.json"
 REQUEST_TIMEOUT = 3
 
+# 配置热加载：mtime 变化即重读（R4）
+_config_lock = threading.Lock()
+_config_cache: Dict[str, Any] = {}
+_config_mtime: float = 0.0
+
 
 def _load_config() -> Dict[str, Any]:
-    with CONFIG_PATH.open(encoding="utf-8") as f:
+    global _config_cache, _config_mtime
+    with _config_lock:
+        try:
+            mtime = CONFIG_PATH.stat().st_mtime_ns
+        except OSError:
+            mtime = 0
+        if _config_cache and mtime == _config_mtime:
+            return _config_cache
+        try:
+            with CONFIG_PATH.open(encoding="utf-8") as f:
+                _config_cache = json.load(f)
+            _config_mtime = mtime
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("读取监控配置失败（沿用上次缓存）: %s", exc)
+            if not _config_cache:
+                raise
+        return _config_cache
+
+
+def _load_config_for_test(path: Path) -> Dict[str, Any]:
+    """测试注入用：直接读指定路径，不走缓存。"""
+    with path.open(encoding="utf-8") as f:
         return json.load(f)
+
+
+def resolve_services_from_deployments(db, config: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """R4：监控目标 = running 部署派生 ∪ 配置白名单 extra_targets。
+
+    - 派生目标：`http://<server.ip>:<port>`（部署登记端口，容器扫描同步过）
+    - extra_targets：JSON 里手工保留的例外（如未注册进平台的 dsv4f 10.20.152.50）
+    - legacy `services` 键：老配置兼容，仍然生效（可平滑迁移）
+    - exclude_urls：显式排除（下线过渡期不想监控的实例）
+    """
+    from database.models import Deployment, Server
+
+    exclude = {str(u).strip().rstrip("/") for u in (config.get("exclude_urls") or [])}
+    seen: set[str] = set()
+    targets: List[Dict[str, Any]] = []
+
+    def _add(url: str, name: str = ""):
+        normalized = (url or "").strip().rstrip("/")
+        if not normalized or normalized in exclude or normalized in seen:
+            return
+        seen.add(normalized)
+        targets.append({"url": normalized, "name": (name or "").strip()})
+
+    # 1) running 部署派生
+    rows = (
+        db.query(Deployment, Server)
+        .join(Server, Deployment.server_id == Server.id)
+        .filter(Deployment.status == "running")
+        .all()
+    )
+    for deploy, server in rows:
+        proto = (getattr(deploy, "protocol", None) or "http").lower()
+        _add(f"{proto}://{server.ip}:{deploy.port}", deploy.service_name)
+
+    # 2) 配置例外（extra_targets 优先，legacy services 兜底）
+    extras = config.get("extra_targets")
+    if extras is None:
+        extras = config.get("services") or []
+    for item in extras:
+        cfg = _normalize_service_cfg(item)
+        _add(cfg.get("url") or "", cfg.get("name") or "")
+
+    targets.sort(key=lambda t: t["url"])
+    return targets
 
 
 def _parse_metric_line(line: str) -> Optional[Tuple[str, str, float]]:
@@ -228,10 +304,19 @@ def _probe_service(
     return result
 
 
-def get_monitor_snapshot() -> Dict[str, Any]:
+def get_monitor_snapshot(db=None) -> Dict[str, Any]:
+    """采集监控快照。
+
+    R4：db 传入时目标从 running 部署派生 ∪ extra_targets；不传时退回纯配置
+    （老调用方兼容）。探测逻辑不变。
+    """
     config = _load_config()
     grafana_template = config.get("grafana_url_template", "")
-    services_cfg: List[Dict[str, Any]] = config.get("services") or []
+
+    if db is not None:
+        services_cfg = resolve_services_from_deployments(db, config)
+    else:
+        services_cfg = [ _normalize_service_cfg(s) for s in (config.get("extra_targets") or config.get("services") or []) ]
 
     results: List[Dict[str, Any]] = []
     if not services_cfg:

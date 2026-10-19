@@ -1658,8 +1658,9 @@ def digital_twin(db: Session = Depends(get_db)):
 
 # ====== Code Audit Monitor API ======
 @app.get("/api/code-audit/monitor")
-def code_audit_monitor():
-    return get_monitor_snapshot()
+def code_audit_monitor(db: Session = Depends(get_db)):
+    # R4：目标从 running 部署派生（配置仅存例外），增删部署自动跟上
+    return get_monitor_snapshot(db=db)
 
 
 # ====== Connection Card API（R1：服务目录与连接信息卡）======
