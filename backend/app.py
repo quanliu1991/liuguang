@@ -139,6 +139,26 @@ def startup():
         if stale_pending:
             db.commit()
             logger.info("已清理 %d 个残留 pending 状态的部署（置为 failed）", len(stale_pending))
+        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
+        from services.deploy_service import reap_stale_agent_deploy_actions
+        reaped = reap_stale_agent_deploy_actions()
+        if reaped:
+            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
+        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
+        from services.deploy_service import reap_stale_agent_deploy_actions
+        reaped = reap_stale_agent_deploy_actions()
+        if reaped:
+            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
+        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
+        from services.deploy_service import reap_stale_agent_deploy_actions
+        reaped = reap_stale_agent_deploy_actions()
+        if reaped:
+            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
+        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
+        from services.deploy_service import reap_stale_agent_deploy_actions
+        reaped = reap_stale_agent_deploy_actions()
+        if reaped:
+            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
     except Exception as exc:
         logger.warning("恢复残留会话状态失败（忽略）: %s", exc)
     finally:

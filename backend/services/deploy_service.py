@@ -5,7 +5,7 @@ import shlex
 import threading
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timedelta
 from database.models import Deployment
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml
@@ -87,6 +87,56 @@ def clear_deploy_progress(deploy_id: int):
     with _progress_lock:
         _deploy_progress.pop(deploy_id, None)
         _progress_watchers.pop(deploy_id, None)
+
+
+def reap_stale_agent_deploy_actions(max_age_minutes: int = 720) -> int:
+    """R3 兜底收割：把遗留卡死的部署类智能体动作置为 failed。
+
+    场景（证据：agent_actions 4 次 deploy failed 全是 await_ready pending；
+    turn.failed 两次 'deployment 55 not found'）：部署记录已删/服务重启后，
+    running 动作没有任何东西会再去终结它，永远悬挂。
+
+    启动时与周期调用均可；只处理 running 状态的部署类动作，
+    超过 max_age_minutes（默认 12 小时）才动。
+    """
+    from database.models import AgentAction, SessionLocal
+
+    cutoff = datetime.utcnow() - timedelta(minutes=max_age_minutes)
+    db = SessionLocal()
+    reaped = 0
+    try:
+        stale = (
+            db.query(AgentAction)
+            .filter(
+                AgentAction.status == "running",
+                AgentAction.updated_at < cutoff,
+                AgentAction.action_type.in_(("deploy", "clone_deployment", "deploy_from_snapshot")),
+            )
+            .all()
+        )
+        for action in stale:
+            deploy_id = action.deployment_id
+            gone = deploy_id is None or (
+                db.query(Deployment.id).filter(Deployment.id == deploy_id).first() is None
+            )
+            reason = (
+                f"部署记录 #{deploy_id} 已不存在，动作自动终结（服务重启兜底）"
+                if gone
+                else f"部署 #{deploy_id} 长时间无进度（>{max_age_minutes} 分钟），动作自动终结"
+            )
+            action.status = "failed"
+            action.error = reason
+            action.updated_at = datetime.utcnow()
+            reaped += 1
+            logger.warning("[reap] %s (action=%s)", reason, action.id)
+        if stale:
+            db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("收割卡死动作失败")
+    finally:
+        db.close()
+    return reaped
 
 
 def _remote_dir_has_weights(ssh: SSHService, path: str) -> bool:
@@ -191,6 +241,21 @@ def list_server_runtime_images(server) -> tuple[list[str], str | None]:
 def _normalize_model_path(path: str) -> str:
     """横线和下划线视为同一路径，用来认出 qw3-5 和 qw3_5 这种登记笔误。"""
     return (path or "").rstrip("/").replace("-", "_")
+
+
+# R3 分级就绪超时：大模型首次加载（权重进显存 + CUDA graph 编译）动辄十几分钟，
+# 固定 10 分钟会把 70GB 模型误杀；按 weight_bytes 分档（证据：消息 49/59 抱怨
+# 「卡10个小时」与「传镜像和模型确实需要很多时间」并存——既要上限也要分档）。
+def readiness_timeout_for_weight(weight_bytes: int | None) -> int:
+    """按模型体积返回就绪等待上限（秒）。"""
+    if not weight_bytes or weight_bytes <= 0:
+        return 900  # 未知体积给中档 15 分钟
+    gb = weight_bytes / (1024 ** 3)
+    if gb >= 60:
+        return 2400  # ≥60GB：40 分钟
+    if gb >= 20:
+        return 1500  # 20–60GB：25 分钟
+    return 900       # <20GB：15 分钟
 
 
 def pick_weighted_model_dir(candidates: list[str], preferred: str | None = None) -> str | None:
@@ -470,7 +535,13 @@ def _run_deployment_impl(
 
         # docker run 返回 0 只说明容器被创建。--restart always 时进程已崩溃也会短暂显示 running。
         # 必须看到一次真实请求成功，才算部署完成。
-        set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 92)
+        ready_timeout = readiness_timeout_for_weight(getattr(model, "weight_bytes", None))
+        set_deploy_progress(
+            deploy_id,
+            "wait_ready",
+            f"正在等待模型启动，并做一次请求测试（最长 {ready_timeout // 60} 分钟，超时自动判定失败）...",
+            92,
+        )
         served_model_id = wait_until_service_ready(
             ssh,
             deploy_id=deploy_id,
@@ -479,6 +550,7 @@ def _run_deployment_impl(
             service_type=service_type,
             model_name=model_name_for_render,
             api_key=api_key,
+            timeout_seconds=ready_timeout,
         )
 
         # 7. 更新数据库状态
@@ -755,10 +827,23 @@ def wait_until_service_ready(
             )
             if probe_model_id:
                 return probe_model_id
-        set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 95)
+        remain = max(0, int(deadline - time.time()))
+        set_deploy_progress(
+            deploy_id,
+            "wait_ready",
+            f"正在等待模型启动，并做一次请求测试（剩余约 {max(1, remain // 60)} 分钟）...",
+            95,
+        )
         time.sleep(5)
     fatal_log = fatal_log or _read_container_logs(ssh, quoted_name, tail=800)
-    _fail_unready_container(ssh, quoted_name, deploy_id, fatal_log or "等待超时，请求测试没有成功", port=port)
+    remain_hint = f"，已等满 {timeout_seconds // 60} 分钟上限" if timeout_seconds >= 60 else ""
+    _fail_unready_container(
+        ssh,
+        quoted_name,
+        deploy_id,
+        fatal_log or f"等待就绪超时{remain_hint}，请求测试没有成功。容器已保留，可在日志页排查后重试",
+        port=port,
+    )
 
 
 def _detect_host_oom(ssh, quoted_name: str) -> str:
