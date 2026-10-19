@@ -40,11 +40,9 @@ class ReapStaleActionsTest(unittest.TestCase):
         from datetime import datetime, timedelta
         from unittest.mock import patch
 
-        os.environ.setdefault("LIUGUANG_DB_PATH", tempfile.mktemp(suffix=".db"))
-        from database.models import AgentAction, Base, SessionLocal, init_db
+        from database.models import AgentAction, Base
         from services.deploy_service import reap_stale_agent_deploy_actions
 
-        engine_patch = None
         # 用独立内存库跑：patch SessionLocal 到临时引擎
         from sqlalchemy import create_engine
         from sqlalchemy.orm import sessionmaker

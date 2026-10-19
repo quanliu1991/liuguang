@@ -5,7 +5,7 @@ import shlex
 import threading
 import time
 import uuid
-from datetime import datetime, timedelta, timedelta
+from datetime import datetime, timedelta
 from database.models import Deployment
 from services.ssh_service import SSHService
 from services.yaml_service import render_deploy_yaml

@@ -1,6 +1,5 @@
 """R4 监控配置化测试：目标从 deployments 派生 + 热加载 + 例外合并。"""
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,7 +84,6 @@ class HotReloadTest(unittest.TestCase):
     def test_config_reload_on_mtime_change(self):
         import os
         import services.code_audit_monitor_service as svc
-
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
             json.dump({"grafana_url_template": "v1"}, f)
             path = Path(f.name)
