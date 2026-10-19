@@ -4,7 +4,6 @@ from database.models import Deployment, Model
 from services.curl_generate_service import effective_service_type_for_deploy
 from pydantic import BaseModel
 from datetime import datetime
-from typing import Optional
 import json
 
 

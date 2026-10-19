@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Protocol
 
@@ -18,6 +19,11 @@ SYSTEM_PROMPT = (
     "只能使用提供的工具；禁止 Shell、SSH 或任意命令。"
     "查询：list_*/get_*/validate_template/get_gpu_status/get_logs/get_health 可直接调用。"
     "变更必须先调用 prepare_* 生成待用户确认的提案，禁止声称已经执行成功。"
+    "★ 标准方案（StandardProfile）是部署参数的真相源：以（模型×机型×镜像）为键保存验证过的"
+    "模板/卡数/vLLM 参数/端口基准。部署前先查 list_standard_profiles(model_id=...)——"
+    "已有「已验证」方案时，prepare_deployment 只传 server_id+model_id 即可，其余参数留空自动套用；"
+    "仅当用户明确要求特殊配置（指定镜像/端口/卡号）时才覆盖，覆盖项会标注在 deviations 里。"
+    "未验证方案（无成功部署记录）部署成功后会自动沉淀转正。"
     "可用变更工具包括："
     "prepare_deployment、prepare_undeploy、prepare_clone_deployment；"
     "prepare_create_server、prepare_update_server、prepare_delete_server；"
@@ -66,7 +72,9 @@ SYSTEM_PROMPT = (
     "refresh=false 则用已实测的缓存值。"
     "★ vLLM Recipes 方案适配（用户提到 recipe/方案/recipes.vllm.ai 或'按方案部署'）："
     "目录查询用 list_recipes(provider/search 可选)，详情用 get_recipe(slug=...)。"
-    "要把方案部署到某台服务器时，必须先调用 adapt_recipe(slug=..., server_id=...)——"
+    "适配前先查 list_standard_profiles(model_id=...)：该模型在目标机型已有已验证标准方案时，"
+    "直接推荐用标准方案部署（prepare_deployment 只传 server_id+model_id），并向用户说明"
+    "'已有验证方案，直接复用更稳'。没有标准方案才调用 adapt_recipe(slug=..., server_id=...)——"
     "它返回规则引擎按目标机型换算的基线：cards（卡数）、镜像、vllm_args、hardware_gaps、free_gpu_count。"
     "适配规则："
     "(1) 目标机型不在官方验证列表（hardware_gaps 非空，如 A800/L20/6000D）时，"
@@ -92,6 +100,10 @@ SYSTEM_PROMPT = (
     "Model.path 经常是另一台机器的目录，不能当成目标机的模型路径，也不能当成控制机上的同步源。"
     "镜像分布与模型分布一样：list_images / get_image 返回 locations（哪台服务器有这张镜像）。"
     "部署前若不确定目标机是否有镜像，先 discover_image_locations(image_id=...) 或 discover_runtime_images(server_id=...)。"
+    "★ 工具结果有时效性：GPU 占用、部署列表、服务器状态、下载进度都会随时间变化。"
+    "历史消息里的工具查询结果（包括本轮之前轮次的）只代表查询当时的状态，不代表现在——"
+    "回答任何'当前/现在/还剩/是否空闲'类问题必须重新调用对应工具查询，禁止引用历史结果。"
+    "list_servers/get_server 返回的 gpu_available 是登记快照，判断实时空闲必须用 get_gpu_status。"
     "确认执行后不要说部署成功。成功只以进度里的「请求测试通过」为准。"
     "如果进度失败，把报错和其中的修改建议原样告诉用户，让用户改端口、镜像或 GPU 后再提新方案。"
     "不要索取或复述密钥、密码、token、ssh_key。"
@@ -344,12 +356,15 @@ class OpenAICompatibleRuntime:
                         tool_call_id=call.get("id"),
                         output=result,
                     )
+                    # 时间戳前缀：工具结果只代表查询当时，让模型在后续轮次
+                    # 能看到数据新旧，避免拿旧结果回答现状问题
+                    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
                     history.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.get("id"),
                             "name": name,
-                            "content": json.dumps(result, ensure_ascii=False, default=str),
+                            "content": f"[查询于 {stamp}] " + json.dumps(result, ensure_ascii=False, default=str),
                         }
                     )
                 continue

@@ -1,3 +1,4 @@
+import base64
 import json
 import logging
 import os
@@ -120,7 +121,7 @@ class SSHService:
             stdin, stdout, stderr = self.client.exec_command(
                 f"docker inspect {shlex.quote(service_name)} --format='{{{{.State.Status}}}}'"
             )
-            exit_code = stdout.channel.recv_exit_status()
+            stdout.channel.recv_exit_status()
             status = stdout.read().decode("utf-8", errors="replace").strip().strip("'")
             return status
         except Exception:
@@ -831,7 +832,6 @@ class SSHService:
         timeout_sec: int = 45,
     ) -> tuple[int, str, float]:
         """POST JSON to URL using curl on the remote host (via SSH)."""
-        import time
         import uuid
 
         rid = uuid.uuid4().hex[:12]
@@ -879,8 +879,6 @@ class SSHService:
         timeout_sec: int = 20,
     ) -> tuple[int, str, float]:
         """GET URL via curl on remote host; returns (http_code, stderr_or_msg, elapsed_ms)."""
-        import time
-
         uq = shlex.quote(url)
         auth = ""
         if bearer_token:
@@ -913,8 +911,6 @@ class SSHService:
         timeout_sec: int = 25,
     ) -> tuple[int, str, float]:
         """GET URL on remote host; returns (http_code, response_body, elapsed_ms)."""
-        import time
-
         uq = shlex.quote(url)
         auth = ""
         if bearer_token:
@@ -1174,6 +1170,9 @@ class SSHService:
             raise
 
     def upload_content(self, content, remote_path):
+        """字符串内容上传到远端。SFTP 子系统不可用（部分机器 sshd 未配置
+        Subsystem sftp，open_sftp 即 Channel closed）时降级为 exec+base64 写入。
+        """
         try:
             sftp = self.client.open_sftp()
             remote_dir = os.path.dirname(remote_path)
@@ -1186,9 +1185,21 @@ class SSHService:
                 f.write(content)
             sftp.close()
             logger.info(f"内容上传成功: {remote_path}")
-        except Exception as e:
-            logger.error(f"内容上传失败: {remote_path} - {str(e)}")
-            raise
+        except Exception as sftp_err:
+            logger.warning(f"SFTP 上传失败，降级 exec 写入: {remote_path} - {sftp_err}")
+            self._upload_content_via_exec(content, remote_path)
+
+    def _upload_content_via_exec(self, content, remote_path):
+        """exec + base64 兜底写文件。仅适用于小内容（部署 YAML / 探测请求体）。"""
+        b64 = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        remote_dir = os.path.dirname(remote_path)
+        pre = f"mkdir -p {shlex.quote(remote_dir)} && " if remote_dir else ""
+        cmd = f"{pre}printf %s {shlex.quote(b64)} | base64 -d > {shlex.quote(remote_path)}"
+        exit_code, output, error = self.exec_command(cmd, timeout=30)
+        if exit_code != 0:
+            detail = (error or output or "").strip()
+            raise RuntimeError(f"exec 兜底写入失败 ({remote_path}): {detail or f'exit_code={exit_code}'}")
+        logger.info(f"exec 兜底写入成功: {remote_path}")
 
     def file_exists(self, remote_path):
         try:

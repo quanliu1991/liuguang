@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import timedelta
 from unittest.mock import patch
 
 from sqlalchemy import create_engine
@@ -73,6 +74,7 @@ def _make_session():
 
 def _seed_recipe(db, slug="deepseek-ai/DeepSeek-V3"):
     import yaml
+    from datetime import datetime, timedelta
 
     payload = yaml.safe_load(RECIPE_YAML)
     db.add(RecipeCache(
@@ -80,6 +82,7 @@ def _seed_recipe(db, slug="deepseek-ai/DeepSeek-V3"):
         provider=payload["meta"]["provider"],
         title=payload["meta"]["title"],
         payload=json.dumps(payload),
+        fetched_at=datetime.utcnow() - timedelta(hours=1),  # 新鲜缓存，不触发后台刷新
     ))
     db.commit()
 
@@ -264,11 +267,111 @@ class RecipesServiceTest(unittest.TestCase):
         self.assertIsNone(sug["cards"])
         self.assertIn("显存未知", sug["cards_basis"])
 
+    def test_suggestion_local_image_alternatives(self):
+        """默认镜像不在机：本机满足版本的高版本镜像应出现在备选并给出警告。"""
+        from database.models import ImageLocation, ImageVersion
+        from services.recipes_service import build_deploy_suggestion
+
+        img = ImageVersion(name="vllm-openai v0.31.0", version="v0.31.0", image_url="vllm/vllm-openai:v0.31.0")
+        self.db.add(img)
+        self.db.commit()
+        self.db.refresh(img)
+        self.db.add(ImageLocation(image_id=img.id, server_id=self.server.id, image_ref="vllm/vllm-openai:v0.31.0", source="discovered"))
+        self.db.commit()
+
+        sug = build_deploy_suggestion(self.db, "deepseek-ai/DeepSeek-V3", self.server.id)
+        # recipe min_vllm_version=0.12.0，默认镜像 v0.12.0 不在机 → False + 警告
+        self.assertFalse(sug["image_on_server"])
+        self.assertTrue(sug["image_warnings"])
+        # 本机 v0.31.0 满足 >= 0.12.0 → 进入备选
+        alts = sug["local_image_alternatives"]
+        self.assertEqual(len(alts), 1)
+        self.assertEqual(alts[0]["image"], "vllm/vllm-openai:v0.31.0")
+        self.assertIn("可直接切换", sug["image_warnings"][0])
+
+    def test_suggestion_local_image_below_min_version_excluded(self):
+        """本机镜像低于 min_vllm_version 时不进备选，并提示需拉取。"""
+        from database.models import ImageLocation, ImageVersion
+        from services.recipes_service import build_deploy_suggestion
+
+        img = ImageVersion(name="vllm-openai v0.9.0", version="v0.9.0", image_url="vllm/vllm-openai:v0.9.0")
+        self.db.add(img)
+        self.db.commit()
+        self.db.refresh(img)
+        self.db.add(ImageLocation(image_id=img.id, server_id=self.server.id, image_ref="vllm/vllm-openai:v0.9.0", source="discovered"))
+        self.db.commit()
+
+        sug = build_deploy_suggestion(self.db, "deepseek-ai/DeepSeek-V3", self.server.id)
+        self.assertEqual(sug["local_image_alternatives"], [])
+        self.assertIn("没有满足", sug["image_warnings"][0])
+
+    def test_suggestion_local_image_default_present_no_warning(self):
+        """默认镜像在机：无镜像警告，备选仍列出。"""
+        from database.models import ImageLocation, ImageVersion
+        from services.recipes_service import build_deploy_suggestion, VLLM_IMAGE_MIRROR
+
+        img = ImageVersion(name="default", version="v0.12.0", image_url=f"{VLLM_IMAGE_MIRROR}/vllm/vllm-openai:v0.12.0")
+        self.db.add(img)
+        self.db.commit()
+        self.db.refresh(img)
+        self.db.add(ImageLocation(image_id=img.id, server_id=self.server.id, image_ref=f"{VLLM_IMAGE_MIRROR}/vllm/vllm-openai:v0.12.0", source="discovered", verified=1))
+        self.db.commit()
+
+        sug = build_deploy_suggestion(self.db, "deepseek-ai/DeepSeek-V3", self.server.id)
+        self.assertTrue(sug["image_on_server"])
+        self.assertEqual(sug["image_warnings"], [])
+        self.assertEqual(len(sug["local_image_alternatives"]), 1)
+
     def test_parse_recipe_yaml_rejects_invalid(self):
         from services.recipes_service import parse_recipe_yaml
 
         self.assertIsNone(parse_recipe_yaml("not: [valid"))
         self.assertIsNone(parse_recipe_yaml("meta:\n  title: x\nmodel: {}"))
+
+    def test_list_recipes_stale_triggers_background_refresh(self):
+        """过期缓存：立即返回旧数据，且触发后台刷新线程。"""
+        from datetime import datetime
+        from unittest.mock import patch
+
+        from services.recipes_service import _catalog_is_stale, list_recipes, trigger_background_refresh
+
+        # 种子 fetched_at=1 小时前 → 新鲜
+        self.assertFalse(_catalog_is_stale(self.db))
+
+        # 拨回 25 小时前 → 过期
+        self.db.query(RecipeCache).update({"fetched_at": datetime.utcnow() - timedelta(hours=25)})
+        self.db.commit()
+        self.assertTrue(_catalog_is_stale(self.db))
+
+        with patch("services.recipes_service.refresh_catalog") as mock_refresh:
+            with patch("services.recipes_service.threading.Thread") as mock_thread:
+                mock_thread.return_value.start.return_value = None
+                result = list_recipes(self.db)
+        # 立即返回旧缓存（1 条），不是空也不是报错
+        self.assertEqual(len(result["recipes"]), 1)
+        self.assertNotIn("error", result)
+        # 确实尝试起后台线程
+        mock_thread.assert_called_once()
+        mock_thread.return_value.start.assert_called_once()
+
+    def test_trigger_background_refresh_skips_when_running(self):
+        """刷新线程在跑时重复调用应跳过，不重复起线程。"""
+        from unittest.mock import patch
+
+        import services.recipes_service as recipes_service
+        from services.recipes_service import trigger_background_refresh
+
+        recipes_service._REFRESH_THREAD = None  # 清掉其他测试污染的全局态
+        try:
+            with patch("services.recipes_service.threading.Thread") as mock_thread:
+                fake = mock_thread.return_value
+                fake.is_alive.return_value = True
+                fake.start.return_value = None
+                self.assertTrue(trigger_background_refresh())   # 第一次启动
+                self.assertFalse(trigger_background_refresh())  # 第二次跳过
+            mock_thread.assert_called_once()
+        finally:
+            recipes_service._REFRESH_THREAD = None
 
 
 if __name__ == "__main__":

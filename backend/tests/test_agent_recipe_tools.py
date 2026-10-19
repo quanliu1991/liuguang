@@ -102,9 +102,11 @@ class AgentRecipeToolsTest(unittest.TestCase):
 
     def test_adapt_recipe_tool_baseline(self):
         with patch("services.gpu_service.get_gpu_status") as mock_gpu:
+            # mock 使用 get_gpu_status 真实返回契约（gpu/used/total/free），
+            # 防止统计逻辑与真实字段名再次脱节
             mock_gpu.return_value = [
-                {"index": 0, "memory_used_mi": 0, "memory_total_mi": 81920},
-                {"index": 1, "memory_used_mi": 50000, "memory_total_mi": 81920},
+                {"gpu": 0, "used": 0, "total": 81920, "free": True},
+                {"gpu": 1, "used": 50000, "total": 81920, "free": False},
             ]
             result = invoke_tool(
                 self.db,

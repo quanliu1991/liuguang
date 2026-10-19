@@ -33,5 +33,5 @@ def render_deploy_yaml(
         key_path=key_path,
         gpu_list=gpu_list,
     )
-    logger.info(f"YAML 模板渲染成功")
+    logger.info("YAML 模板渲染成功")
     return yaml_content

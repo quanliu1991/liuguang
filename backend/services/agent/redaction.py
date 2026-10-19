@@ -55,6 +55,6 @@ def redact_value(value: Any) -> Any:
     if isinstance(value, tuple):
         return tuple(redact_value(item) for item in value)
     if isinstance(value, str):
-        text = _PEM_BLOCK_RE.sub(f"[REDACTED PEM PRIVATE KEY]", value)
+        text = _PEM_BLOCK_RE.sub("[REDACTED PEM PRIVATE KEY]", value)
         return _SECRET_TEXT_RE.sub(lambda _match: f"{_match.group(1)}={_REDACTED}", text)
     return copy.deepcopy(value) if value is not None and not isinstance(value, (int, float, bool)) else value

@@ -12,7 +12,6 @@ import re
 import shlex
 import threading
 import time
-from datetime import datetime
 from typing import Optional
 
 from sqlalchemy.orm import Session
@@ -483,8 +482,6 @@ def list_tasks(
 
 def _spawn_poll_thread(db_url_session_factory, task_id: int, server_id: int) -> None:
     """启动后台轮询线程；进程重启后由 resume_pending_tasks 兜底重建。"""
-    from database.models import SessionLocal
-
     def _loop():
         from database.models import SessionLocal as SF
 

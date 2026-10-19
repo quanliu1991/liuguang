@@ -818,9 +818,8 @@ def _maybe_refresh_runtime_meta(db: Session, deployment: Deployment, server, con
     # 判断"是否发生了外部变更"——直接检测 SQLAlchemy 字段历史不可靠，
     # 简化做法：用 inspect info 的关键 fingerprint 与 deployment 当前快照对比
     fingerprint = f"{container_info.get('image','')}|{_extract_effective_port(container_info) or 0}|{container_info.get('status','')}"
-    import json as _json
     try:
-        old_info = _json.loads(deployment.yaml_content or "{}")
+        old_info = json.loads(deployment.yaml_content or "{}")
     except Exception:
         old_info = {}
     old_fingerprint = f"{old_info.get('image','')}|{_extract_effective_port(old_info) or 0}|{old_info.get('status','')}"

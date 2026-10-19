@@ -940,7 +940,7 @@ const DeployListPage: React.FC = () => {
         open={curlModalOpen}
         onCancel={() => { setCurlModalOpen(false); setCurlPayload(null); }}
         footer={[
-          <Button key="copy" onClick={async () => { (await copyToClipboard(curlCommand)) ? message.success('已复制到剪贴板') : message.error('复制失败，请手动选择复制'); }}>
+          <Button key="copy" onClick={async () => { if (await copyToClipboard(curlCommand)) message.success('已复制到剪贴板'); else message.error('复制失败，请手动选择复制'); }}>
             复制
           </Button>,
         ]}

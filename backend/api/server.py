@@ -153,7 +153,7 @@ def auto_setup_server(db: Session, server_id: int, password: str, port: int = 22
 
         if main_public_key:
             # 4. 将主服务器公钥添加到目标服务器
-            client.exec_command(f"mkdir -p ~/.ssh && chmod 700 ~/.ssh")
+            client.exec_command("mkdir -p ~/.ssh && chmod 700 ~/.ssh")
             stdin, stdout, stderr = client.exec_command(f"grep -qF '{main_public_key}' ~/.ssh/authorized_keys || echo '{main_public_key}' >> ~/.ssh/authorized_keys")
             client.exec_command("chmod 600 ~/.ssh/authorized_keys")
     finally:

@@ -5,6 +5,8 @@
 """
 import logging
 import math
+import os
+import re
 import shlex
 from datetime import datetime
 from typing import Optional
@@ -224,9 +226,8 @@ def sync_model_gpu_required(db: Session, model_id: int, gpu_required: Optional[i
     ref_gb = (best_mem_mi[0] / 1024.0) if best_mem_mi else 80.0
     if ref_gb <= 0:
         return
-    import math as _math
     try:
-        model.gpu_required = max(1, _math.ceil(needed_gb / ref_gb))
+        model.gpu_required = max(1, math.ceil(needed_gb / ref_gb))
         db.commit()
     except Exception:
         db.rollback()
@@ -344,8 +345,8 @@ def _find_remote_model(ssh: SSHService, model_name: str) -> Optional[str]:
 
 def discover_on_server(db: Session, model_id: int, server_id: int) -> dict:
     """在指定服务器常见目录下搜索模型名，命中则登记为 discovered location。"""
-    model = db.query(Model).get(model_id)
-    server = db.query(Server).get(server_id)
+    model = db.get(Model, model_id)
+    server = db.get(Server, server_id)
     if not model:
         return {"found": False, "error": "model_not_found"}
     if not server:
@@ -469,8 +470,6 @@ def infer_weight_bytes_from_name(name: str) -> int | None:
           Qwen2.5-32B-Instruct-AWQ / mixtral-8x7B
     未识别返回 None。
     """
-    import re
-
     n = name.lower()
     if not n:
         return None
@@ -508,7 +507,6 @@ def measure_weight_bytes_from_path(path: str | None) -> int | None:
     """本地 du 测量；路径不存在或失败返回 None。"""
     if not path:
         return None
-    import os
 
     if not os.path.exists(path):
         return None
@@ -601,7 +599,7 @@ def patch_vram(
     vram_overhead_gb: Optional[int] = None,
     vram_override_gb: Optional[int] = None,
 ) -> Model:
-    model = db.query(Model).get(model_id)
+    model = db.get(Model, model_id)
     if not model:
         raise ValueError("model_not_found")
     if weight_bytes is not None:

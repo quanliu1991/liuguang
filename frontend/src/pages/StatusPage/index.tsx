@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Cpu, ListChecks, Rocket, Server } from 'lucide-react';
 import { getDeployments, getServers } from '../../api';
-import Composer, { submitAgentMessage } from '../../components/agent/Composer';
+import Composer from '../../components/agent/Composer';
+import { submitAgentMessage } from '../../components/agent/submitMessage';
 import EventStream from '../../components/agent/EventStream';
 import LiuGuangLogo from '../../components/LiuGuangLogo';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';

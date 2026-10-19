@@ -40,7 +40,7 @@ class ConsulService:
 
         try:
             # Execute kubectl command
-            cmd = f"kubectl -n kube-public get cm midware-env -o json"
+            cmd = "kubectl -n kube-public get cm midware-env -o json"
             result = subprocess.run(
                 cmd,
                 shell=True,

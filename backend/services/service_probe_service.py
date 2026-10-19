@@ -179,33 +179,34 @@ async def _do_probe(
             return 0, elapsed_ms, str(e)
 
 
-async def probe_chat_service(
+async def _probe_endpoint(
     deploy_id: int,
     host: str,
     port: int,
     model_name: str,
+    path: str,
+    payload: dict,
+    service_type: str,
     api_key: str = "",
     protocol: str = "http",
     verify_ssl: bool = False,
 ) -> ProbeResult:
-    """Probe a chat completions endpoint."""
-    url = f"{protocol}://{host}:{port}/v1/chat/completions"
+    """Probe one OpenAI-compatible endpoint and record the result.
+
+    Shared implementation for chat / embedding / rerank; only path and
+    request payload differ between the three service types.
+    """
+    url = f"{protocol}://{host}:{port}{path}"
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-
-    payload = {
-        "model": model_name,
-        "messages": [{"role": "user", "content": "hello"}],
-        "max_tokens": 5,
-    }
 
     status_code, elapsed_ms, body = await _do_probe(url, payload, headers, verify_ssl=verify_ssl)
 
     result = ProbeResult(
         deploy_id=deploy_id,
         endpoint=url,
-        service_type="chat",
+        service_type=service_type,
         protocol=protocol,
         response_time_ms=elapsed_ms,
         status_code=status_code,
@@ -224,7 +225,7 @@ async def probe_chat_service(
             result.error = f"连接失败: {body}"
     elif status_code == 200:
         result.status = "healthy"
-    elif status_code == 401 or status_code == 403:
+    elif status_code in (401, 403):
         result.status = "auth_failed"
         result.error = "API Key 认证失败"
     else:
@@ -245,6 +246,29 @@ async def probe_chat_service(
     return result
 
 
+async def probe_chat_service(
+    deploy_id: int,
+    host: str,
+    port: int,
+    model_name: str,
+    api_key: str = "",
+    protocol: str = "http",
+    verify_ssl: bool = False,
+) -> ProbeResult:
+    """Probe a chat completions endpoint."""
+    return await _probe_endpoint(
+        deploy_id, host, port, model_name,
+        path="/v1/chat/completions",
+        payload={
+            "model": model_name,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 5,
+        },
+        service_type="chat",
+        api_key=api_key, protocol=protocol, verify_ssl=verify_ssl,
+    )
+
+
 async def probe_embedding_service(
     deploy_id: int,
     host: str,
@@ -255,54 +279,13 @@ async def probe_embedding_service(
     verify_ssl: bool = False,
 ) -> ProbeResult:
     """Probe an embeddings endpoint."""
-    url = f"{protocol}://{host}:{port}/v1/embeddings"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    payload = {
-        "model": model_name,
-        "input": "hello",
-    }
-
-    status_code, elapsed_ms, body = await _do_probe(url, payload, headers, verify_ssl=verify_ssl)
-
-    result = ProbeResult(
-        deploy_id=deploy_id,
-        endpoint=url,
+    return await _probe_endpoint(
+        deploy_id, host, port, model_name,
+        path="/v1/embeddings",
+        payload={"model": model_name, "input": "hello"},
         service_type="embedding",
-        protocol=protocol,
-        response_time_ms=elapsed_ms,
-        status_code=status_code,
-        last_check=time.time(),
+        api_key=api_key, protocol=protocol, verify_ssl=verify_ssl,
     )
-
-    if status_code == 0:
-        if "timed out" in body.lower():
-            result.status = "timeout"
-        else:
-            result.status = "unhealthy"
-        result.error = body
-    elif status_code == 200:
-        result.status = "healthy"
-    elif status_code == 401 or status_code == 403:
-        result.status = "auth_failed"
-        result.error = "API Key 认证失败"
-    else:
-        result.status = "unhealthy"
-        result.error = f"HTTP {status_code}: {body[:500]}"
-
-    async with _results_lock:
-        prev = _probe_results.get(deploy_id)
-        if result.status == "healthy":
-            result.consecutive_successes = (prev.consecutive_successes + 1) if prev else 1
-            result.consecutive_failures = 0
-        else:
-            result.consecutive_failures = (prev.consecutive_failures + 1) if prev else 1
-            result.consecutive_successes = 0
-        _probe_results[deploy_id] = result
-
-    return result
 
 
 async def probe_rerank_service(
@@ -315,55 +298,13 @@ async def probe_rerank_service(
     verify_ssl: bool = False,
 ) -> ProbeResult:
     """Probe a rerank endpoint."""
-    url = f"{protocol}://{host}:{port}/v1/rerank"
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    payload = {
-        "model": model_name,
-        "query": "hello",
-        "documents": ["world"],
-    }
-
-    status_code, elapsed_ms, body = await _do_probe(url, payload, headers, verify_ssl=verify_ssl)
-
-    result = ProbeResult(
-        deploy_id=deploy_id,
-        endpoint=url,
+    return await _probe_endpoint(
+        deploy_id, host, port, model_name,
+        path="/v1/rerank",
+        payload={"model": model_name, "query": "hello", "documents": ["world"]},
         service_type="rerank",
-        protocol=protocol,
-        response_time_ms=elapsed_ms,
-        status_code=status_code,
-        last_check=time.time(),
+        api_key=api_key, protocol=protocol, verify_ssl=verify_ssl,
     )
-
-    if status_code == 0:
-        if "timed out" in body.lower():
-            result.status = "timeout"
-        else:
-            result.status = "unhealthy"
-        result.error = body
-    elif status_code == 200:
-        result.status = "healthy"
-    elif status_code == 401 or status_code == 403:
-        result.status = "auth_failed"
-        result.error = "API Key 认证失败"
-    else:
-        result.status = "unhealthy"
-        result.error = f"HTTP {status_code}: {body[:500]}"
-
-    async with _results_lock:
-        prev = _probe_results.get(deploy_id)
-        if result.status == "healthy":
-            result.consecutive_successes = (prev.consecutive_successes + 1) if prev else 1
-            result.consecutive_failures = 0
-        else:
-            result.consecutive_failures = (prev.consecutive_failures + 1) if prev else 1
-            result.consecutive_successes = 0
-        _probe_results[deploy_id] = result
-
-    return result
 
 
 async def run_health_check(

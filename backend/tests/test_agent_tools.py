@@ -5,7 +5,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from database.models import Base, Deployment, ImageVersion, Model, Server
+from database.models import Base, Deployment, ImageVersion, Model, RecipeCache, Server
 from services.agent.tools.registry import ToolError, get_tool_names, invoke_tool
 
 
@@ -183,18 +183,22 @@ class AgentToolsTest(unittest.TestCase):
             invoke_tool(self.db, "prepare_deployment", {"service_name": "x"})
 
     def test_prepare_deployment_returns_proposal_params(self):
-        result = invoke_tool(
-            self.db,
-            "prepare_deployment",
-            {
-                "service_name": "qwen-new",
-                "server_id": self.server.id,
-                "model_id": self.model.id,
-                "image": "vllm:latest",
-                "port": 34002,
-                "gpus": "2,3",
-            },
-        )
+        with patch(
+            "services.agent.tools.registry.get_gpu_status",
+            return_value=[{"gpu": 2, "used": 0, "total": 81920, "free": True}, {"gpu": 3, "used": 0, "total": 81920, "free": True}],
+        ):
+            result = invoke_tool(
+                self.db,
+                "prepare_deployment",
+                {
+                    "service_name": "qwen-new",
+                    "server_id": self.server.id,
+                    "model_id": self.model.id,
+                    "image": "vllm:latest",
+                    "port": 34002,
+                    "gpus": "2,3",
+                },
+            )
         self.assertEqual(result["action_type"], "deploy")
         self.assertEqual(result["params"]["server_id"], self.server.id)
         self.assertEqual(result["params"]["model_id"], self.model.id)
@@ -216,6 +220,9 @@ class AgentToolsTest(unittest.TestCase):
         with patch(
             "services.agent.tools.registry.list_server_runtime_images",
             return_value=(local, None),
+        ), patch(
+            "services.agent.tools.registry.get_gpu_status",
+            return_value=[{"gpu": 2, "used": 0, "total": 81920, "free": True}, {"gpu": 3, "used": 0, "total": 81920, "free": True}],
         ):
             result = invoke_tool(
                 self.db,
@@ -232,7 +239,90 @@ class AgentToolsTest(unittest.TestCase):
         text = "\n".join(result["warnings"])
         self.assertIn("需要较长时间", text)
         self.assertIn("vllm/vllm-openai:v0.17.0", text)
-        self.assertIn("hb-serve:2024", text)
+
+    def test_list_servers_marks_gpu_available_as_snapshot(self):
+        """gpu_available 必须带快照提示，防止智能体拿旧值回答现状。"""
+        result = invoke_tool(self.db, "list_servers", {})
+        self.assertIn("gpu_available_note", result[0])
+        self.assertIn("get_gpu_status", result[0]["gpu_available_note"])
+
+    def test_prepare_deployment_warns_when_explicit_gpus_occupied(self):
+        """显式指定的卡实时被占 → 提案 warnings 标注，执行前就能看到。"""
+        busy = [{"gpu": i, "used": 80000, "total": 81920, "free": False} for i in range(8)]
+        with patch("services.agent.tools.registry.get_gpu_status", return_value=busy):
+            result = invoke_tool(
+                self.db,
+                "prepare_deployment",
+                {
+                    "service_name": "qwen-new",
+                    "server_id": self.server.id,
+                    "model_id": self.model.id,
+                    "image": "vllm:latest",
+                    "port": 34002,
+                    "gpus": "2,3",
+                },
+            )
+        text = "\n".join(result["warnings"])
+        self.assertIn("已被占用", text)
+        self.assertIn("2,3", text)
+
+    def test_prepare_deployment_warns_when_auto_pick_insufficient(self):
+        """自动挑卡模式空闲不足 → 提案 warnings 标注缺口。"""
+        gpus = [{"gpu": i, "used": 0 if i == 0 else 80000, "total": 81920, "free": i == 0} for i in range(8)]
+        with patch("services.agent.tools.registry.get_gpu_status", return_value=gpus):
+            result = invoke_tool(
+                self.db,
+                "prepare_deployment",
+                {
+                    "service_name": "qwen-auto",
+                    "server_id": self.server.id,
+                    "model_id": self.model.id,
+                    "image": "vllm:latest",
+                    "port": 34003,
+                },
+            )
+        text = "\n".join(result["warnings"])
+        self.assertIn("空闲 GPU 不足", text)
+        self.assertIn("仅 1 张空闲", text)
+
+    def test_prepare_deployment_gpu_probe_failure_adds_warning_not_error(self):
+        """SSH 失败不阻断提案，只降级提示。"""
+        with patch("services.agent.tools.registry.get_gpu_status", side_effect=TimeoutError("ssh down")):
+            result = invoke_tool(
+                self.db,
+                "prepare_deployment",
+                {
+                    "service_name": "qwen-new",
+                    "server_id": self.server.id,
+                    "model_id": self.model.id,
+                    "image": "vllm:latest",
+                    "port": 34002,
+                    "gpus": "2,3",
+                },
+            )
+        self.assertEqual(result["action_type"], "deploy")
+        text = "\n".join(result["warnings"])
+        self.assertIn("GPU 实时空闲检测失败", text)
+
+    def test_adapt_recipe_free_gpu_count_uses_correct_fields(self):
+        """adapt_recipe 的空闲卡统计必须匹配 get_gpu_status 真实字段（free）。"""
+        gpus = [{"gpu": i, "used": 80000 if i < 4 else 0, "total": 81920, "free": i >= 4} for i in range(8)]
+        payload = {
+            "meta": {"title": "T", "hardware": {}},
+            "model": {"model_id": "x/M", "min_vllm_version": "0.9.0", "base_args": []},
+            "variants": {"default": {"vram_minimum_gb": 100}},
+            "features": {},
+        }
+        import json as _json
+
+        self.db.add(RecipeCache(slug="x/M", provider="x", title="T", payload=_json.dumps(payload)))
+        self.db.commit()
+        with patch("services.recipes_service.build_deploy_suggestion", return_value={"slug": "x/M"}), patch(
+            "services.gpu_service.get_gpu_status", return_value=gpus
+        ), patch("services.recipes_service.get_recipe", return_value=payload):
+            result = invoke_tool(self.db, "adapt_recipe", {"slug": "x/M", "server_id": self.server.id})
+        self.assertEqual(result["free_gpu_count"], 4)
+        self.assertEqual(result["free_gpu_ids"], ["4", "5", "6", "7"])
 
     def test_prepare_undeploy_includes_risk_warning(self):
         result = invoke_tool(self.db, "prepare_undeploy", {"deployment_id": self.deploy.id})

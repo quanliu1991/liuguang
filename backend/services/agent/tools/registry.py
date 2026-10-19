@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from typing import Any, Callable, Optional
 
 from sqlalchemy.orm import Session, load_only
@@ -106,6 +108,11 @@ def _server_public(server) -> dict[str, Any]:
         "status": server.status,
         "gpu_count": server.gpu_count,
         "gpu_available": server.gpu_available,
+        # gpu_available 是登记/上次检测时的快照，部署占用变化后不会自动更新。
+        # 必须让模型在数据里直接看到这个警告，避免拿旧快照回答现状问题。
+        "gpu_available_note": (
+            "gpu_available 为登记时点快照，非实时；判断当前空闲卡/能否部署必须调用 get_gpu_status 实时查询"
+        ),
         "gpu_name": server.gpu_name,
         "gpu_memory_mi": server.gpu_memory_mi,
     }
@@ -209,7 +216,6 @@ def discover_model_locations(db: Session, name: str, **_kwargs) -> dict[str, Any
     result = discover_by_name(db, str(name).strip())
     # 内联按机型估算卡数：ceil((weight/1e9 + overhead) / gpu_memory_gb)
     # 让智能体一次调用就能拿到 path + weight + cards
-    import math
     weight = None
     for hit in result["servers"]:
         if hit.get("size_bytes"):
@@ -342,8 +348,9 @@ def adapt_recipe_tool(
     except Exception as exc:
         gpus = []
         suggestion["gpu_status_error"] = f"GPU 状态查询失败: {exc}"
-    free_gpus = [g for g in gpus if int(g.get("memory_used_mi") or 0) <= 100]
-    suggestion["free_gpu_ids"] = [str(g.get("index")) for g in free_gpus]
+    # get_gpu_status 返回字段是 used/total/free（MiB）
+    free_gpus = [g for g in gpus if g.get("free")]
+    suggestion["free_gpu_ids"] = [str(g.get("gpu")) for g in free_gpus]
     suggestion["free_gpu_count"] = len(free_gpus)
 
     recipe = get_recipe(db, slug) or {}
@@ -536,40 +543,125 @@ def get_health_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any
 
 
 def prepare_deployment(db: Session, **kwargs) -> dict[str, Any]:
+    """组装部署提案：未指定的参数默认取标准方案（StandardProfile）。
+
+    只有 model_id + server_id 也能组装出完整参数；
+    显式指定的项覆盖标准值，并在返回值里标注 deviations（偏离项）。
+    """
     unknown = set(kwargs) - _DEPLOY_KEYS
     if unknown:
         raise ToolError(f"unsupported deploy fields: {sorted(unknown)}")
-    required = ["service_name", "server_id", "model_id", "image", "port", "gpus"]
+    required = ["server_id", "model_id"]
     missing = [key for key in required if kwargs.get(key) in (None, "")]
     if missing:
-        raise ToolError(f"missing deploy fields: {missing}")
+        raise ToolError(f"missing deploy fields: {missing}（其余参数默认取标准方案，可不填）")
     server = get_server(db, int(kwargs["server_id"]))
     if not server:
         raise ToolError("server not found")
     model = get_model(db, int(kwargs["model_id"]))
     if not model:
         raise ToolError("model not found")
-    params = {
-        "service_name": str(kwargs["service_name"]).strip(),
-        "server_id": int(kwargs["server_id"]),
-        "model_id": int(kwargs["model_id"]),
-        "image": str(kwargs["image"]).strip(),
-        "port": int(kwargs["port"]),
-        "gpus": str(kwargs["gpus"]).strip(),
-        "template_name": str(kwargs.get("template_name") or ""),
-        "service_type": str(kwargs.get("service_type") or "chat"),
-        "protocol": str(kwargs.get("protocol") or "http"),
-        "consul_host": str(kwargs.get("consul_host") or ""),
-        "consul_port": int(kwargs.get("consul_port") or 8500),
-        "allow_consul": bool(kwargs.get("allow_consul") or False),
-        "api_key": str(kwargs.get("api_key") or ""),
-    }
+
+    # ---- 标准方案解析：锁定档案 > 已沉淀档案 > 规则推导 ----
+    from services.standard_profile_service import resolve_for_deploy
+
+    explicit_image = (kwargs.get("image") or "").strip()
+    resolved = resolve_for_deploy(db, model, server, explicit_image)
+    resolved_from = resolved.get("resolved_from")
+    if resolved_from == "none":
+        raise ToolError(
+            f"模型 {model.name} 在 {server.name}（机型 {resolved.get('gpu_type')}）下没有标准方案，"
+            "且未指定镜像无法推导。请先指定 image，或先通过方案市场/高级部署验证并沉淀标准方案。"
+        )
+
+    params: dict[str, Any] = {}
+    deviations: list[str] = []
+    provenance: dict[str, str] = {}
+
+    def _take(key: str, std_value, label: str, cast=str):
+        """显式值优先；否则用标准值；记录来源与偏离。"""
+        explicit = kwargs.get(key)
+        if explicit in (None, ""):
+            params[key] = cast(std_value) if std_value is not None else None
+            provenance[key] = "standard"
+            return
+        value = cast(explicit)
+        params[key] = value
+        provenance[key] = "manual"
+        if str(value) != str(std_value if std_value is not None else ""):
+            deviations.append(f"{label}: {std_value if std_value is not None else '空'} → {value}（用户指定）")
+
+    # 镜像：显式指定或标准方案
+    image = explicit_image or resolved.get("image_ref") or ""
+    if not image:
+        raise ToolError("missing deploy fields: ['image']（该模型无标准方案，必须显式指定镜像）")
+    params["image"] = image
+    if explicit_image and resolved_from in ("locked", "sedimented") and explicit_image != resolved.get("image_ref"):
+        deviations.append(f"镜像: {resolved.get('image_ref')} → {explicit_image}（用户指定）")
+    provenance["image"] = "manual" if explicit_image else "standard"
+
+    # GPU 数：标准方案卡数（显式 gpus 时按其数量）
+    explicit_gpus = (kwargs.get("gpus") or "").strip()
+    if explicit_gpus:
+        gpu_count = len([g for g in explicit_gpus.split(",") if g.strip()])
+        std_count = resolved.get("gpu_count")
+        if resolved_from in ("locked", "sedimented") and gpu_count != std_count:
+            deviations.append(f"GPU 数: 标准 {std_count} 张 → {gpu_count} 张（用户指定 {explicit_gpus}）")
+        provenance["gpus"] = "manual"
+    else:
+        gpu_count = int(resolved.get("gpu_count") or model.gpu_required or 1)
+        provenance["gpus"] = "standard"
+
+    # 端口：标准 base_port 起步（占用由部署管线校验报错）
+    explicit_port = kwargs.get("port")
+    if explicit_port:
+        params["port"] = int(explicit_port)
+        provenance["port"] = "manual"
+        std_port = resolved.get("base_port")
+        if resolved_from in ("locked", "sedimented") and int(explicit_port) != std_port:
+            deviations.append(f"端口: {std_port} → {explicit_port}（用户指定）")
+    else:
+        params["port"] = int(resolved.get("base_port") or 34001)
+        provenance["port"] = "standard"
+
+    # 服务名：缺省 {model}-{gpu_type}
+    service_name = (kwargs.get("service_name") or "").strip() or f"{model.name}-{resolved.get('gpu_type', '')}".lower()
+    params["service_name"] = service_name
+
+    params["server_id"] = int(kwargs["server_id"])
+    params["model_id"] = int(kwargs["model_id"])
+    _take("template_name", resolved.get("template_name") or "", "模板")
+    _take("service_type", resolved.get("service_type") or "chat", "服务类型")
+    params["protocol"] = str(kwargs.get("protocol") or "http")
+    params["consul_host"] = str(kwargs.get("consul_host") or "")
+    params["consul_port"] = int(kwargs.get("consul_port") or 8500)
+    params["allow_consul"] = bool(kwargs.get("allow_consul") or False)
+    params["api_key"] = str(kwargs.get("api_key") or "")
+
+    # gpus：显式给就用；否则部署执行时自动挑卡（此处留空标记 auto）
+    if explicit_gpus:
+        params["gpus"] = explicit_gpus
+    else:
+        params["gpus"] = ""  # executor 自动挑 N 张空闲
+        params["_auto_gpu_count"] = gpu_count
+
+    # 模板的 vLLM 启动参数（沉淀档案带真实 command 时透传，保证参数与验证时一致）
+    extra_env: dict[str, Any] = {}
+    vllm_command = resolved.get("vllm_command") or []
+    if vllm_command and not explicit_gpus and not explicit_port:
+        extra_env["vllm_command"] = vllm_command
+        extra_env["is_vllm_serve_style"] = bool(resolved.get("is_vllm_serve_style"))
+        extra_env["source_model_path"] = ""
+        extra_env["extra_volumes"] = resolved.get("extra_volumes") or []
+    if extra_env:
+        params["extra_env"] = extra_env
+
+    warnings: list[str] = []
     loc = (
         db.query(ModelLocation)
         .filter(ModelLocation.model_id == model.id, ModelLocation.server_id == server.id)
         .first()
     )
-    warnings: list[str] = []
     if loc:
         warnings.append(
             f"部署会使用 {server.name} 上的模型目录 {loc.path}。"
@@ -581,12 +673,100 @@ def prepare_deployment(db: Session, **kwargs) -> dict[str, Any]:
             f"模型记录里的路径 {model.path or '空'} 不一定在这台机器上。"
         )
     _append_image_warning(warnings, server, params["image"], db)
-    return {"action_type": "deploy", "params": params, "warnings": warnings}
+
+    # 实时 GPU 空闲校验：提案阶段就发现「卡不够/被占满」，而不是执行时才失败。
+    # 显式指定 gpus 时校验这些卡；自动挑卡时校验空闲张数。
+    try:
+        gpus_rt = get_gpu_status(server)
+        free_list = [g for g in gpus_rt if g.get("free")]
+        free_ids = [str(g.get("gpu")) for g in free_list]
+        if explicit_gpus:
+            wanted = [g.strip() for g in explicit_gpus.split(",") if g.strip()]
+            occupied = [g for g in wanted if g not in free_ids]
+            if occupied:
+                warnings.append(
+                    f"⚠ 实时检测：指定 GPU {','.join(occupied)} 当前已被占用，部署会失败。"
+                    f"当前空闲卡: {','.join(free_ids) if free_ids else '无'}"
+                )
+        else:
+            if len(free_list) < gpu_count:
+                warnings.append(
+                    f"⚠ 实时检测：{server.name} 空闲 GPU 不足——需 {gpu_count} 张，"
+                    f"实时仅 {len(free_list)} 张空闲"
+                    + (f"（{','.join(free_ids)}）" if free_ids else "（全部被占用）")
+                    + "。请先下线占用服务或换服务器。"
+                )
+            else:
+                warnings.append(f"实时检测：{server.name} 空闲 {len(free_list)} 张（{','.join(free_ids)}），满足 {gpu_count} 张需求")
+    except Exception as exc:
+        # SSH 失败不阻断提案（部署管线会再校验），但要提示模型/用户数据缺失
+        warnings.append(f"GPU 实时空闲检测失败（{exc}）；以登记快照 gpu_available={server.gpu_available} 为参考，实际占用以部署校验为准")
+
+    # 标准方案来源说明
+    if resolved_from == "locked":
+        warnings.append(
+            f"参数来自已锁定的标准方案（成功 {resolved.get('success_count')} 次）："
+            f"机型 {resolved.get('gpu_type')} · {gpu_count} 卡 · 模板 {params.get('template_name') or '自动'}"
+        )
+    elif resolved_from == "sedimented":
+        warnings.append(
+            f"参数来自标准方案（已验证 {resolved.get('success_count')} 次）："
+            f"机型 {resolved.get('gpu_type')} · {gpu_count} 卡 · 模板 {params.get('template_name') or '自动'}"
+        )
+    elif resolved_from == "derived":
+        warnings.append(
+            "该模型在此机型下没有已验证的标准方案，当前参数为规则推导值（未验证）。"
+            "部署成功后将自动沉淀为标准方案。"
+            + (f"推导依据: {resolved.get('cards_reason')}" if resolved.get("cards_reason") else "")
+        )
+    if deviations:
+        warnings.append("本次偏离标准方案的项：\n- " + "\n- ".join(deviations))
+
+    result = {
+        "action_type": "deploy",
+        "params": params,
+        "warnings": warnings,
+        "resolved_from": resolved_from,
+        "provenance": provenance,
+        "deviations": deviations,
+        "profile_id": resolved.get("profile_id"),
+    }
+
+    # 完整启动命令预览（与真实部署同一渲染管线），挂载文件缺失直接进 warnings
+    if resolved_from in ("locked", "sedimented") and resolved.get("profile_id"):
+        try:
+            from services.standard_profile_service import build_deploy_command_preview
+            from database.models import StandardProfile as _SP
+
+            profile_row = db.query(_SP).filter(_SP.id == resolved["profile_id"]).first()
+            if profile_row:
+                preview_gpus = params.get("gpus") or ""
+                cmd = build_deploy_command_preview(
+                    db, profile_row, server,
+                    gpus=preview_gpus if preview_gpus else "",
+                    port=int(params["port"]) if params.get("port") else None,
+                    service_name=params["service_name"],
+                    check_mounts=True,
+                )
+                docker_run = cmd.get("docker_run") or ""
+                if docker_run:
+                    result["docker_run"] = (
+                        docker_run if len(docker_run) <= MAX_LOG_CHARS
+                        else docker_run[:MAX_LOG_CHARS] + "…[truncated]"
+                    )
+                if cmd.get("mounts"):
+                    result["mounts"] = cmd["mounts"]
+                for warn in cmd.get("warnings") or []:
+                    warnings.append(f"挂载检查: {warn}")
+        except Exception as exc:  # SSH 不通等：命令预览失败不阻断提案
+            warnings.append(f"启动命令预览失败（不阻断部署）: {exc}")
+
+    return result
 
 
 def _append_image_warning(warnings: list[str], server, image: str, db: Session | None = None) -> None:
     if db is not None:
-        from services.image_location_service import list_locations_with_servers, server_has_image
+        from services.image_location_service import server_has_image
 
         known = server_has_image(db, server.id, image)
         if known:
@@ -842,7 +1022,13 @@ def prepare_create_server(db: Session, **kwargs) -> dict[str, Any]:
         "ssh_port": int(kwargs.get("ssh_port") or 22),
         "gpu_count": int(kwargs.get("gpu_count") or 0),
     }
-    return _proposal("create_server", params)
+    warnings = [
+        "添加后平台会尝试 SSH 免密连接做连通性预检。"
+        "新机器通常没配过密钥：如果预检失败，需要用户到「服务器 → 配置」输入密码完成自动配置"
+        "（或在目标机 ssh-copy-id 到控制机），之后 GPU/容器信息才会自动采集。"
+        "不要向用户索要 SSH 密码——密码必须经页面「配置」入口提交，不能出现在对话里。"
+    ]
+    return _proposal("create_server", params, warnings)
 
 
 def prepare_update_server(db: Session, **kwargs) -> dict[str, Any]:
@@ -968,6 +1154,35 @@ def estimate_model_cards(db: Session, model_id: int, refresh: bool = False) -> d
     }
 
 
+def list_standard_profiles_tool(
+    db: Session,
+    model_id: int | None = None,
+    gpu_type: str | None = None,
+    **_kwargs,
+) -> dict[str, Any]:
+    """只读工具：列出标准方案档案（模型×机型×镜像）。"""
+    from services.standard_profile_service import list_profiles
+
+    rows = list_profiles(db, model_id=model_id, gpu_type=gpu_type)
+    for row in rows:
+        row["deploy_hint"] = (
+            "已验证，可直接部署（prepare_deployment 只需 server_id+model_id）"
+            if row.get("verified")
+            else "未验证，部署参数为推导值，建议先小规模验证"
+        )
+    return {"profiles": rows, "count": len(rows)}
+
+
+def get_standard_profile_tool(db: Session, profile_id: int, **_kwargs) -> dict[str, Any]:
+    """只读工具：查询单个标准方案详情。"""
+    from services.standard_profile_service import get_profile as _get
+
+    row = _get(db, int(profile_id))
+    if not row:
+        raise ToolError(f"standard profile {profile_id} not found")
+    return row
+
+
 def prepare_update_model(db: Session, **kwargs) -> dict[str, Any]:
     _reject_unknown(kwargs, _MODEL_UPDATE_KEYS, "model")
     _require_fields(kwargs, ["model_id"])
@@ -1081,6 +1296,8 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "get_recipe": get_recipe_tool,
     "adapt_recipe": adapt_recipe_tool,
     "estimate_model_cards": estimate_model_cards,
+    "list_standard_profiles": list_standard_profiles_tool,
+    "get_standard_profile": get_standard_profile_tool,
     "discover_model_locations": discover_model_locations,
     "get_image": get_image_tool,
     "discover_image_locations": discover_image_locations,
@@ -1305,20 +1522,34 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "prepare_deployment": {
         "type": "object",
         "properties": {
-            "service_name": {"type": "string"},
-            "server_id": {"type": "integer"},
-            "model_id": {"type": "integer"},
-            "image": {"type": "string"},
-            "port": {"type": "integer"},
-            "gpus": {"type": "string"},
-            "template_name": {"type": "string"},
-            "service_type": {"type": "string"},
+            "service_name": {"type": "string", "description": "服务名，默认 {模型名}-{机型}"},
+            "server_id": {"type": "integer", "description": "目标服务器 ID（必填）"},
+            "model_id": {"type": "integer", "description": "模型 ID（必填）"},
+            "image": {"type": "string", "description": "镜像；默认取该模型在此机型的标准方案"},
+            "port": {"type": "integer", "description": "端口；默认取标准方案 base_port"},
+            "gpus": {"type": "string", "description": "形如 '0,1'；默认按标准方案卡数自动挑空闲"},
+            "template_name": {"type": "string", "description": "默认取标准方案"},
+            "service_type": {"type": "string", "description": "默认取标准方案"},
             "protocol": {"type": "string"},
             "consul_host": {"type": "string"},
             "consul_port": {"type": "integer"},
             "allow_consul": {"type": "boolean"},
         },
-        "required": ["service_name", "server_id", "model_id", "image", "port", "gpus"],
+        "required": ["server_id", "model_id"],
+        "additionalProperties": False,
+    },
+    "list_standard_profiles": {
+        "type": "object",
+        "properties": {
+            "model_id": {"type": "integer", "description": "按模型过滤（可选）"},
+            "gpu_type": {"type": "string", "description": "按机型过滤，如 A800（可选）"},
+        },
+        "additionalProperties": False,
+    },
+    "get_standard_profile": {
+        "type": "object",
+        "properties": {"profile_id": {"type": "integer"}},
+        "required": ["profile_id"],
         "additionalProperties": False,
     },
     "prepare_undeploy": {
@@ -1491,16 +1722,18 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
 }
 
 _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
-    "list_servers": "列出平台已登记的 GPU 服务器（不含 SSH 密钥）",
+    "list_servers": "列出平台已登记的 GPU 服务器（不含 SSH 密钥）。注意：gpu_count/gpu_available 是登记时点快照，不随部署变化更新；回答当前空闲卡、能否部署等现状问题必须用 get_gpu_status 实时查询",
     "list_models": "列出可部署模型",
     "list_images": "列出镜像版本，并带上各服务器上的分布（locations / server_ids）",
     "list_templates": "列出可部署模板。新建部署只能用 vllm-chat、vllm-embedding、hb-serve-chat",
     "list_recipes": "列出 vLLM Recipes 部署方案目录（recipes.vllm.ai 缓存），返回 slug/标题/参数量/最低显存/验证硬件等简要字段",
     "get_recipe": "读取单个 recipe 详情（meta/model/features/variants/compatible_strategies 全量），只读",
     "adapt_recipe": "AI 硬件适配基线：返回 recipe 关键信息 + 目标服务器机型/显存/空闲卡 + 规则引擎换算的 cards/镜像/vllm_args/hardware_gaps。用户要把方案部署到某台服务器（尤其机型不在官方验证列表，如 A800/L20/6000D）时必须先调用此工具",
-    "get_server": "查询单台服务器详情（不含 SSH 密钥）",
+    "get_server": "查询单台服务器详情（不含 SSH 密钥）。gpu_available 为登记快照，实时占用用 get_gpu_status",
     "get_model": "查询单个模型详情，含各服务器上的模型路径 locations",
     "estimate_model_cards": "按显卡型号分别估算该模型所需卡数。weight_bytes 优先取实际查询值（ModelLocation 历史实测 / 本地路径）；refresh=true 时 SSH 实测所有服务器并刷新",
+    "list_standard_profiles": "列出标准方案档案（模型×机型×镜像 → 一套验证过的部署参数）。部署前先调用此工具确认该模型是否已有标准方案；已验证方案直接用，未验证的需先部署验证转正",
+    "get_standard_profile": "查询单个标准方案详情（模板/卡数/vLLM 参数/端口基准/验证状态）",
     "discover_model_locations": "按模型名在所有服务器上搜索模型位置（SSH find + du 实测），命中即登记 ModelLocation 并写入 weight_bytes。用户说'添加/新增模型 X'时必须先调用此工具获取真实位置与权重，再生成 prepare_create_model 提案",
     "get_image": "查询单个镜像版本详情，含各服务器上的镜像分布 locations",
     "discover_image_locations": "在所有服务器上查找某镜像是否已有，命中即登记 ImageLocation。部署前想知道某镜像在哪些机器上时调用",
@@ -1520,7 +1753,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "prepare_save_snapshot": "把部署保存为方案入库（不删除部署），生成待用户确认的提案",
     "prepare_delete_snapshot": "从方案库删除方案（不影响运行中部署），生成待用户确认的提案",
     "prepare_deploy_from_snapshot": "从方案实例化部署到指定服务器（自动挑 GPU/端口），生成待用户确认的提案",
-    "prepare_create_server": "生成待用户确认的新增服务器提案",
+    "prepare_create_server": "生成待用户确认的新增服务器提案。添加后自动做 SSH 免密预检；密码配置必须引导用户走服务器页「配置」入口，对话中不得索要密码",
     "prepare_update_server": "生成待用户确认的更新服务器提案",
     "prepare_delete_server": "生成待用户确认的删除服务器提案",
     "prepare_create_model": "生成待用户确认的新增模型提案",

@@ -159,6 +159,100 @@ class BuildClonePayloadTest(unittest.TestCase):
         self.assertEqual(payload["template_name"], "vllm-chat")
 
 
+class DegradedContentCloneTest(unittest.TestCase):
+    """yaml_content 为空/降级（新建未扫描、历史数据）时克隆不应失败。
+
+    背景：Deployment.model_id 是外键必然可信；此前克隆只走 spec.model_path
+    反查模型，空内容解析不出路径 → 直接 400「模型找不到」。同时 spec.gpu_count
+    兜底为 1，多卡部署被错挑 1 张卡。
+    """
+
+    def setUp(self):
+        self.db = _make_db()
+        self.model = Model(name="qwen36_35b", path="/home/zhaoyu/models/qwen36_35b/hf_step80", gpu_required=4)
+        self.db.add(self.model)
+        self.src_server = Server(name="src", ip="1.1.1.1", ssh_user="root")
+        self.tgt_server = Server(name="tgt", ip="2.2.2.2", ssh_user="root")
+        self.db.add_all([self.src_server, self.tgt_server])
+        self.db.commit()
+        for s in (self.src_server, self.tgt_server):
+            self.db.refresh(s)
+        self.db.refresh(self.model)
+
+    def _make_degraded_deploy(self, yaml_content: str) -> Deployment:
+        d = Deployment(
+            service_name="degraded-deploy",
+            server_id=self.src_server.id,
+            model_id=self.model.id,
+            image="vllm/vllm-openai:v0.20.2",
+            port=34001,
+            gpus="0,1,2,3",
+            status="running",
+            yaml_content=yaml_content,
+            from_source="manual",
+        )
+        self.db.add(d)
+        self.db.commit()
+        self.db.refresh(d)
+        return d
+
+    def test_empty_yaml_falls_back_to_model_id(self):
+        d = self._make_degraded_deploy("")
+        with mock.patch("services.deployment_clone_service.pick_free_gpus", return_value=[4, 5, 6, 7]) as pf, \
+             mock.patch("services.deployment_clone_service.pick_free_port", return_value=34002):
+            payload = build_clone_payload(self.db, d, self.tgt_server)
+        self.assertEqual(payload["model_id"], self.model.id)
+        # 多卡部署降级时按行上 gpus 数挑卡，不是兜底的 1 张
+        self.assertEqual(pf.call_args[0][1], 4)
+        self.assertEqual(payload["gpus"], "4,5,6,7")
+
+    def test_unparseable_yaml_falls_back_to_model_id(self):
+        d = self._make_degraded_deploy("not-json-at-all")
+        with mock.patch("services.deployment_clone_service.pick_free_gpus", return_value=[4]) as pf, \
+             mock.patch("services.deployment_clone_service.pick_free_port", return_value=34002):
+            payload = build_clone_payload(self.db, d, self.tgt_server)
+        self.assertEqual(payload["model_id"], self.model.id)
+        self.assertEqual(payload["image"], "vllm/vllm-openai:v0.20.2")
+
+    def test_single_gpu_degraded_not_inflated(self):
+        d = self._make_degraded_deploy("")
+        d.gpus = "3"
+        self.db.commit()
+        with mock.patch("services.deployment_clone_service.pick_free_gpus", return_value=[6]) as pf, \
+             mock.patch("services.deployment_clone_service.pick_free_port", return_value=34006):
+            payload = build_clone_payload(self.db, d, self.tgt_server)
+        self.assertEqual(pf.call_args[0][1], 1)
+
+    def test_full_content_still_uses_gpu_ids(self):
+        """正常内容（容器扫描过）走 gpu_ids，不受兜底逻辑影响。"""
+        info = {
+            "image": "vllm/vllm-openai:v0.20.2",
+            "gpu_ids": ["0", "1"],
+            "argv": ["/workspace/model", "--tensor-parallel-size", "2"],
+            "entrypoint": ["vllm", "serve"],
+            "command": ["/workspace/model", "--tensor-parallel-size", "2"],
+            "env": [],
+            "mounts": [],
+        }
+        d = Deployment(
+            service_name="full-deploy",
+            server_id=self.src_server.id,
+            model_id=self.model.id,
+            image=info["image"],
+            port=34001,
+            gpus="0,1",
+            status="running",
+            yaml_content=json.dumps(info),
+        )
+        self.db.add(d)
+        self.db.commit()
+        self.db.refresh(d)
+        with mock.patch("services.deployment_clone_service.pick_free_gpus", return_value=[4, 5]) as pf, \
+             mock.patch("services.deployment_clone_service.pick_free_port", return_value=34002):
+            payload = build_clone_payload(self.db, d, self.tgt_server)
+        self.assertEqual(pf.call_args[0][1], 2)
+
+
 class PickFreeGpusTest(unittest.TestCase):
     def _ssh_stub(self, free_count, total=8):
         lines = []

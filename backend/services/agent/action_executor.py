@@ -112,13 +112,28 @@ def _hash_text(value: str) -> str:
 
 
 def default_deploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
+    # gpus 为空（标准方案自动挑卡模式）：按 _auto_gpu_count 在目标机挑 N 张空闲
+    gpus = str(params.get("gpus") or "")
+    if not gpus.strip():
+        auto_count = int(params.get("_auto_gpu_count") or 1)
+        if auto_count > 0:
+            from services.deployment_clone_service import pick_free_gpus
+            from api.server import get_server as _get_server
+
+            server = _get_server(db, int(params["server_id"]))
+            if not server:
+                raise ActionExecutorError("server not found")
+            picked = pick_free_gpus(server, auto_count)
+            gpus = ",".join(str(g) for g in picked)
+        else:
+            raise ActionExecutorError("deploy params missing gpus")
     data = DeployCreate(
         service_name=params["service_name"],
         server_id=int(params["server_id"]),
         model_id=int(params["model_id"]),
         image=params["image"],
         port=int(params["port"]),
-        gpus=str(params["gpus"]),
+        gpus=gpus,
         template_name=params.get("template_name") or "",
         service_type=params.get("service_type") or "chat",
         api_key=params.get("api_key") or "",
@@ -364,6 +379,41 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
     }
 
 
+def _probe_server_ssh(server) -> tuple[bool, str]:
+    """新服务器连通性预检：能否用库内凭据或控制机默认 key 建立 SSH。
+
+    返回 (ok, message)。ok=False 时 message 是给用户的修复指引。
+    """
+    from services.ssh_service import SSHService
+
+    try:
+        ssh = SSHService(
+            host=server.ip,
+            username=server.ssh_user,
+            key_content=server.ssh_key or None,
+            port=getattr(server, "ssh_port", None) or 22,
+        )
+        ssh.close()
+        return True, "SSH 免密连通正常"
+    except Exception as exc:
+        reason = str(exc) or exc.__class__.__name__
+        if "Authentication" in reason or "auth" in reason.lower():
+            guide = (
+                f"SSH 认证失败：服务器 {server.ip} 不接受控制机的密钥。"
+                f"请到「服务器 → 配置」（或 POST /api/servers/{server.id}/auto-setup）"
+                "输入该机 root 密码完成自动配置（布公钥+存私钥），或在目标机执行："
+                "ssh-copy-id <控制机用户>@<控制机IP>。配置完成后即可自动采集 GPU/容器信息。"
+            )
+        elif "timed out" in reason.lower() or "timeout" in reason.lower():
+            guide = (
+                f"SSH 连接超时：检查 {server.ip} 的网络可达性、防火墙与 sshd 端口"
+                f"（当前配置端口 {getattr(server, 'ssh_port', None) or 22}）。"
+            )
+        else:
+            guide = f"SSH 连接失败：{reason}"
+        return False, guide
+
+
 def execute_create_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:
     server = create_server(
         db,
@@ -375,7 +425,21 @@ def execute_create_server(db: Session, params: dict[str, Any]) -> dict[str, Any]
             gpu_count=int(params.get("gpu_count") or 0),
         ),
     )
-    return {"id": server.id, "name": server.name, "ip": server.ip, "status": "created"}
+    ssh_ok, ssh_guide = _probe_server_ssh(server)
+    result: dict[str, Any] = {
+        "id": server.id,
+        "name": server.name,
+        "ip": server.ip,
+        "status": "created",
+        "ssh_ok": ssh_ok,
+    }
+    if not ssh_ok:
+        result["status"] = "created_ssh_pending"
+        result["note"] = (
+            "服务器记录已创建，但 SSH 还连不通（GPU/容器信息无法自动采集）："
+            + ssh_guide
+        )
+    return result
 
 
 def execute_update_server(db: Session, params: dict[str, Any]) -> dict[str, Any]:

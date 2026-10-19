@@ -137,6 +137,65 @@ class FakeCodexRuntimeTest(unittest.TestCase):
         )
         self.assertEqual(events[-1].text, "当前有 1 台服务器")
 
+    def test_openai_compatible_runtime_stamps_tool_results_with_timestamp(self):
+        """工具结果进 history 必须带时间戳前缀：让模型能看到数据时效。"""
+        settings = IsolatedCodexSettings.from_env(
+            {
+                "LIUGUANG_CODEX_BASE_URL": "http://10.20.152.50:34005/v1",
+                "LIUGUANG_CODEX_MODEL": "dsv4f",
+            }
+        )
+        replies = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call-1",
+                                    "type": "function",
+                                    "function": {"name": "get_gpu_status", "arguments": '{"server_id": 10}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"role": "assistant", "content": "ok"}}]},
+        ]
+
+        async def chat_fn(payload):
+            # 第二次调用（拿到工具结果后）能看到带时间戳的 tool 消息
+            tool_msgs = [m for m in payload["messages"] if m.get("role") == "tool"]
+            if tool_msgs:
+                self.assertTrue(tool_msgs[0]["content"].startswith("[查询于 "))
+            return replies.pop(0)
+
+        async def execute_tool(name, arguments):
+            return [{"gpu": 0, "used": 80000, "free": False}]
+
+        runtime = OpenAICompatibleRuntime(settings, chat_fn=chat_fn)
+
+        async def _run():
+            thread_id = await runtime.ensure_thread("c3")
+            async for _ in runtime.run_turn(
+                thread_id,
+                ".134 有多少卡空闲？",
+                execute_tool=execute_tool,
+            ):
+                pass
+
+        import asyncio
+
+        asyncio.run(_run())
+        # history 里 tool 消息带时间戳
+        history = runtime._histories[f"oaicompat-c3"]
+        tool_msgs = [m for m in history if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertRegex(tool_msgs[0]["content"], r"^\[查询于 \d{4}-\d{2}-\d{2} \d{2}:\d{2}\] ")
+
 
 if __name__ == "__main__":
     unittest.main()

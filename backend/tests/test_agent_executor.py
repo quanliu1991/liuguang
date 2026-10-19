@@ -187,6 +187,9 @@ class AgentExecutorTest(unittest.TestCase):
         self.assertIn("删除请求已执行", payload["message"])
 
     def test_execute_create_server_after_confirm(self):
+        from unittest.mock import patch
+        from services.agent.action_executor import _probe_server_ssh
+
         action, token = propose_action(
             self.db,
             conversation_id=self.conversation.id,
@@ -195,10 +198,33 @@ class AgentExecutorTest(unittest.TestCase):
         )
         confirm_action(self.db, action.id, token, idempotency_key="s1")
         executor = ActionExecutor()
-        result = executor.execute(self.db, action.id)
+        with patch("services.agent.action_executor._probe_server_ssh", return_value=(True, "SSH 免密连通正常")):
+            result = executor.execute(self.db, action.id)
         self.assertEqual(result.status, "succeeded")
         payload = json.loads(result.result_json)
         self.assertEqual(payload["status"], "created")
+        self.assertTrue(payload["ssh_ok"])
+
+    def test_execute_create_server_ssh_fail_returns_guide(self):
+        from unittest.mock import patch
+        from services.agent.action_executor import _probe_server_ssh
+
+        action, token = propose_action(
+            self.db,
+            conversation_id=self.conversation.id,
+            action_type="create_server",
+            params={"name": "gpu-c", "ip": "10.0.0.10", "ssh_user": "root", "ssh_port": 22, "gpu_count": 2},
+        )
+        confirm_action(self.db, action.id, token, idempotency_key="s2")
+        executor = ActionExecutor()
+        guide = "SSH 认证失败：请到「服务器 → 配置」完成自动配置"
+        with patch("services.agent.action_executor._probe_server_ssh", return_value=(False, guide)):
+            result = executor.execute(self.db, action.id)
+        self.assertEqual(result.status, "succeeded")  # 记录创建仍算成功，SSH 引导进 note
+        payload = json.loads(result.result_json)
+        self.assertEqual(payload["status"], "created_ssh_pending")
+        self.assertFalse(payload["ssh_ok"])
+        self.assertIn("配置", payload["note"])
 
     def test_execute_create_model_registers_discovered_locations(self):
         # 用户确认后执行 create_model 时，发现阶段的位置必须落库为 ModelLocation，

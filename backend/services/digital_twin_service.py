@@ -20,7 +20,6 @@ import logging
 import time
 import re
 import threading
-import json as json_mod
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
