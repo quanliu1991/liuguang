@@ -54,6 +54,7 @@ export type Deployment = {
   health_url: string;
   protocol: string;
   probe_endpoint: string;
+  visibility?: 'public' | 'internal';
   consul_token_source?: string | null;
   created_at: string;
 }

@@ -348,6 +348,8 @@ const DeployFormPage: React.FC = () => {
         consul_host: consulHost,
         consul_port: consulPort,
         allow_consul: allowConsul,
+        // v0.0.6：默认 internal（不上监控页），勾选才公开
+        visibility: values.monitor_visible ? 'public' : 'internal',
       });
       startProgressPolling(res.data.id);
     } catch (e: any) {
@@ -635,6 +637,17 @@ const DeployFormPage: React.FC = () => {
               <Input.Password value={apiKey} onChange={(e) => setApiKey(e.target.value)} placeholder="输入 API Key 用于服务认证" />
             </Form.Item>
 
+            {/* v0.0.6：监控页可见性，默认关闭（internal） */}
+            <Form.Item
+              name="monitor_visible"
+              label="代码审计监控页"
+              valuePropName="checked"
+              initialValue={false}
+              tooltip="开启后该服务展示在「代码审计」监控页（/code-audit）；内部开发/测试服务保持关闭"
+            >
+              <Switch checkedChildren="公开到监控页" unCheckedChildren="仅内部" />
+            </Form.Item>
+
             {/* v0.0.3: Consul Config */}
             <div className="p-4 rounded-xl mb-4" style={{ background: 'var(--bg)' }}>
               <div className="flex items-center justify-between mb-3">
@@ -703,6 +716,7 @@ const DeployFormPage: React.FC = () => {
                       template_name: selectedTemplate,
                       service_type: selectedServiceType,
                       protocol,
+                      visibility: values.monitor_visible ? 'public' : 'internal',
                       consul_host: consulHost,
                       consul_port: consulPort,
                       allow_consul: allowConsul,

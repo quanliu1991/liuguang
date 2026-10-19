@@ -58,9 +58,11 @@ def _load_config_for_test(path: Path) -> Dict[str, Any]:
 
 
 def resolve_services_from_deployments(db, config: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """R4：监控目标 = running 部署派生 ∪ 配置白名单 extra_targets。
+    """R4：监控目标 = running×public 部署派生 ∪ 配置白名单 extra_targets。
 
-    - 派生目标：`http://<server.ip>:<port>`（部署登记端口，容器扫描同步过）
+    - 派生目标：`http://<server.ip>:<port>`，仅 visibility='public'（v0.0.6：
+      internal 为默认值，dev/test 服务不进监控页——恢复旧硬编码列表的
+      白名单语义，白名单本身从 JSON 搬进数据库）
     - extra_targets：JSON 里手工保留的例外（如未注册进平台的 dsv4f 10.20.152.50）
     - legacy `services` 键：老配置兼容，仍然生效（可平滑迁移）
     - exclude_urls：显式排除（下线过渡期不想监控的实例）
@@ -78,11 +80,12 @@ def resolve_services_from_deployments(db, config: Dict[str, Any]) -> List[Dict[s
         seen.add(normalized)
         targets.append({"url": normalized, "name": (name or "").strip()})
 
-    # 1) running 部署派生
+    # 1) running × public 部署派生
     rows = (
         db.query(Deployment, Server)
         .join(Server, Deployment.server_id == Server.id)
         .filter(Deployment.status == "running")
+        .filter(Deployment.visibility == "public")
         .all()
     )
     for deploy, server in rows:

@@ -114,6 +114,8 @@ class Deployment(Base):
     port = Column(Integer, nullable=False)
     gpus = Column(String(50), nullable=False)
     status = Column(String(20), default="pending")
+    # 可见性：public=上监控页；internal=仅平台内可见（默认，防内部 dev/test 服务外泄）
+    visibility = Column(String(20), nullable=False, default="internal", server_default="internal")
     yaml_content = Column(Text)
     from_source = Column(String(20), default="manual")
     detected_model_name = Column(String(200), nullable=True)
@@ -159,6 +161,7 @@ class StandardProfile(Base):
     image_key = Column(String(300), nullable=False)            # image_ref_key() 归一化键
     template_name = Column(String(100), nullable=True)
     service_type = Column(String(20), default="chat")
+    visibility = Column(String(20), nullable=False, default="internal", server_default="internal")  # public=上监控页
     gpu_count = Column(Integer, default=1)                     # tensor parallel 卡数（按机型）
     vllm_command = Column(Text, nullable=True)                 # JSON: 真实 vLLM 启动参数
     vllm_flags = Column(Text, nullable=True)                   # JSON: tensor_parallel/max_model_len/...
@@ -190,6 +193,7 @@ class DeploymentSnapshot(Base):
     gpu_count = Column(Integer, default=1)                    # 部署时挑 N 张空闲 GPU 的依据
     template_name = Column(String(100), nullable=True)
     service_type = Column(String(20), default="chat")
+    visibility = Column(String(20), nullable=False, default="internal", server_default="internal")  # public=上监控页
     extra_env = Column(Text, nullable=True)                   # JSON: 容器 env（已过滤 CUDA 噪声）
     vllm_flags = Column(Text, nullable=True)                  # JSON: tensor_parallel/max_model_len/...
     vllm_command = Column(Text, nullable=True)                # JSON: 真实 vLLM 启动参数（不含 entrypoint）
@@ -466,6 +470,54 @@ def init_db():
                 logger.info(f"添加列 servers.{col_name}")
             except Exception:
                 pass  # 列已存在
+
+        # v0.0.6 监控可见性：deployments.visibility（internal 默认隐藏监控页）。
+        # 只在列首次添加时回填一次，避免之后每次启动把人工改过的标记覆盖回去。
+        # 白名单来自 fc3ad54 的 code_audit_monitor.json：34003-34008、35003-35007。
+        visibility_added = False
+        try:
+            conn.execute(text(
+                "ALTER TABLE deployments ADD COLUMN visibility VARCHAR(20) NOT NULL DEFAULT 'internal'"
+            ))
+            conn.commit()
+            visibility_added = True
+            logger.info("添加列 deployments.visibility")
+        except Exception:
+            pass  # 列已存在
+        # 方案库快照同样携带可见性（克隆/实例化时透传）
+        try:
+            conn.execute(text(
+                "ALTER TABLE deployment_snapshots ADD COLUMN visibility VARCHAR(20) NOT NULL DEFAULT 'internal'"
+            ))
+            conn.commit()
+            logger.info("添加列 deployment_snapshots.visibility")
+        except Exception:
+            pass  # 列已存在
+        # 标准方案档案同样携带可见性
+        try:
+            conn.execute(text(
+                "ALTER TABLE standard_profiles ADD COLUMN visibility VARCHAR(20) NOT NULL DEFAULT 'internal'"
+            ))
+            conn.commit()
+            logger.info("添加列 standard_profiles.visibility")
+        except Exception:
+            pass  # 列已存在
+        if visibility_added:
+            try:
+                public_ports = (
+                    "34003,34004,34005,34006,34007,34008,"
+                    "35003,35004,35005,35006,35007"
+                )
+                updated = conn.execute(text(
+                    "UPDATE deployments SET visibility='public' "
+                    f"WHERE port IN ({public_ports})"
+                ))
+                conn.commit()
+                if updated.rowcount:
+                    logger.info("存量回填：%d 个部署按旧监控白名单端口标记为 public", updated.rowcount)
+            except Exception as exc:
+                conn.rollback()
+                logger.warning("visibility 存量回填失败（跳过，全部保持 internal）: %s", exc)
 
         model_meta_columns = [
             ("weight_bytes", "INTEGER"),

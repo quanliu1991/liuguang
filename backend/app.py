@@ -607,6 +607,23 @@ class ApiKeyUpdateRequest(BaseModel):
     api_key: str = ""
 
 
+class VisibilityUpdateRequest(BaseModel):
+    visibility: str  # "public" | "internal"
+
+
+@app.put("/api/deployments/{deploy_id}/visibility")
+def update_deploy_visibility(deploy_id: int, data: VisibilityUpdateRequest, db: Session = Depends(get_db)):
+    """切换部署的监控页可见性（public=上监控页 / internal=隐藏）。"""
+    if data.visibility not in ("public", "internal"):
+        raise HTTPException(400, "visibility 只允许 public 或 internal")
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+    deploy.visibility = data.visibility
+    db.commit()
+    return {"deploy_id": deploy_id, "visibility": deploy.visibility}
+
+
 @app.put("/api/deployments/{deploy_id}/api-key")
 def update_deploy_api_key(deploy_id: int, data: ApiKeyUpdateRequest, db: Session = Depends(get_db)):
     """补填/轮换部署的 api_key（R1）。仅落库 + 回写容器环境变量，不重建容器。
@@ -713,6 +730,7 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
         gpus=payload["gpus"],
         template_name=payload["template_name"],
         service_type=payload["service_type"],
+        visibility=payload.get("visibility") or "internal",
         extra_env={
             **payload["extra_env"],
             # 源部署真实 vLLM 启动参数（已剥离 entrypoint），用于模板渲染 command；
@@ -854,6 +872,7 @@ def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Sess
         gpus=payload["gpus"],
         template_name=payload["template_name"],
         service_type=payload["service_type"],
+        visibility=payload.get("visibility") or "internal",
         extra_env={
             **payload["extra_env"],
             "vllm_command": payload.get("vllm_command") or [],
@@ -1151,6 +1170,7 @@ def _build_standard_deploy_payload(db: Session, req: StandardDeployRequest) -> d
         gpus=",".join(str(g) for g in gpus),
         template_name=resolved.get("template_name") or "",
         service_type=resolved.get("service_type") or "chat",
+        visibility="public" if resolved.get("visibility") == "public" else "internal",
         extra_env=extra_env,
     )
     return {

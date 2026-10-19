@@ -142,6 +142,7 @@ def default_deploy(db: Session, params: dict[str, Any]) -> dict[str, Any]:
         consul_port=int(params.get("consul_port") or 8500),
         allow_consul=bool(params.get("allow_consul") or False),
         extra_env=params.get("extra_env") or {},
+        visibility="public" if params.get("visibility") == "public" else "internal",
     )
     deployment = create_deployment(db, data)
     run_deployment_async(
@@ -241,6 +242,8 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         gpus=params["gpus"],
         template_name=params.get("template_name") or "",
         service_type=params.get("service_type") or "chat",
+        # 可见性随源部署携带；未标记者保持 internal 默认
+        visibility="public" if params.get("visibility") == "public" else "internal",
         extra_env={
             **(params.get("extra_env") or {}),
             # 透传源部署的真实 vLLM 启动参数（vllm serve 风格镜像必须用，否则 unrecognized arguments）
@@ -333,6 +336,8 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
         gpus=params["gpus"],
         template_name=params.get("template_name") or "",
         service_type=params.get("service_type") or "chat",
+        # 可见性随方案携带；未标记者保持 internal 默认
+        visibility="public" if params.get("visibility") == "public" else "internal",
         extra_env={
             **(params.get("extra_env") or {}),
             # 透传方案保存的真实 vLLM 启动参数

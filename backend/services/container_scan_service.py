@@ -891,6 +891,8 @@ def _create_deployment_from_container(
         port=container_info.get("port") or 0,
         gpus=gpu_str,
         status="running" if container_info.get("running") else "failed",
+        # 扫描导入的外部容器默认不上监控页（v0.0.6），需要公开时手动切换
+        visibility="internal",
         yaml_content=json.dumps(container_info, indent=2, ensure_ascii=False),
         from_source="scanned",
         detected_model_name=detected_name if detected_name else None,

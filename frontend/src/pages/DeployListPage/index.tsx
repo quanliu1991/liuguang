@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert, Select, Input, InputNumber, Form } from 'antd';
-import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy, Link2, KeyRound } from 'lucide-react';
-import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment, getConnectionCard, updateDeploymentApiKey } from '../../api';
+import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy, Link2, KeyRound, EyeOff } from 'lucide-react';
+import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment, getConnectionCard, updateDeploymentApiKey, updateDeploymentVisibility } from '../../api';
 import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
 import type { CloneDeployPreview, ConnectionCard } from '../../api';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
@@ -547,6 +547,35 @@ const DeployListPage: React.FC = () => {
           >
             {status}
           </span>
+        );
+      },
+    },
+    {
+      title: '监控页',
+      dataIndex: 'visibility',
+      key: 'visibility',
+      width: 96,
+      render: (visibility: string | undefined, record: Deployment) => {
+        const isPublic = visibility === 'public';
+        return (
+          <Tooltip title={isPublic ? '展示在 /code-audit 监控页，点击改为内部（隐藏）' : '内部服务，不出现在监控页，点击改为公开'}>
+            <Tag
+              color={isPublic ? 'green' : 'default'}
+              style={{ cursor: 'pointer' }}
+              onClick={async () => {
+                try {
+                  await updateDeploymentVisibility(record.id, isPublic ? 'internal' : 'public');
+                  message.success(isPublic ? '已改为内部（监控页不再展示）' : '已公开到监控页');
+                  fetchData();
+                } catch (e: any) {
+                  message.error(`切换失败: ${e?.response?.data?.detail || '未知错误'}`);
+                }
+              }}
+            >
+              {isPublic ? <Eye size={11} style={{ marginRight: 3, verticalAlign: -1 }} /> : <EyeOff size={11} style={{ marginRight: 3, verticalAlign: -1 }} />}
+              {isPublic ? '公开' : '内部'}
+            </Tag>
+          </Tooltip>
         );
       },
     },

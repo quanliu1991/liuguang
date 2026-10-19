@@ -40,6 +40,7 @@ _DEPLOY_KEYS = {
     "gpus",
     "template_name",
     "service_type",
+    "visibility",
     "protocol",
     "consul_host",
     "consul_port",
@@ -632,6 +633,8 @@ def prepare_deployment(db: Session, **kwargs) -> dict[str, Any]:
     params["model_id"] = int(kwargs["model_id"])
     _take("template_name", resolved.get("template_name") or "", "模板")
     _take("service_type", resolved.get("service_type") or "chat", "服务类型")
+    # 可见性：显式 public 才上监控页，否则 internal（默认隐藏）
+    params["visibility"] = "public" if kwargs.get("visibility") == "public" else "internal"
     params["protocol"] = str(kwargs.get("protocol") or "http")
     params["consul_host"] = str(kwargs.get("consul_host") or "")
     params["consul_port"] = int(kwargs.get("consul_port") or 8500)
@@ -874,6 +877,7 @@ def prepare_clone_deployment(
             "gpus": payload["gpus"],
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
+            "visibility": payload.get("visibility") or "internal",
             "extra_env": payload["extra_env"],
             # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
             # 必须用源部署真实启动参数，否则 unrecognized arguments）
@@ -1000,6 +1004,7 @@ def prepare_deploy_from_snapshot(
             "gpus": payload["gpus"],
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
+            "visibility": payload.get("visibility") or "internal",
             "extra_env": payload["extra_env"],
             # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
             # 必须用源部署真实启动参数，否则 unrecognized arguments）
@@ -1574,6 +1579,11 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "gpus": {"type": "string", "description": "形如 '0,1'；默认按标准方案卡数自动挑空闲"},
             "template_name": {"type": "string", "description": "默认取标准方案"},
             "service_type": {"type": "string", "description": "默认取标准方案"},
+            "visibility": {
+                "type": "string",
+                "enum": ["public", "internal"],
+                "description": "public=展示在代码审计监控页；默认 internal（内部开发/测试服务不上监控页）",
+            },
             "protocol": {"type": "string"},
             "consul_host": {"type": "string"},
             "consul_port": {"type": "integer"},

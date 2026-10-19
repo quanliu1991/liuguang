@@ -23,6 +23,8 @@ class DeployCreate(BaseModel):
     consul_port: int = 8500
     allow_consul: bool = False
     extra_env: dict = {}
+    # v0.0.6：public=上监控页；internal（默认）=平台内可见
+    visibility: str = "internal"
 
 
 class DeployResponse(BaseModel):
@@ -60,7 +62,7 @@ _LIST_FIELDS = (
     "image", "port", "gpus", "status", "from_source",
     "detected_model_name", "template_name", "service_type",
     "health_status", "health_reachability", "health_url",
-    "protocol", "probe_endpoint", "created_at",
+    "protocol", "probe_endpoint", "created_at", "visibility",
 )
 
 

@@ -99,6 +99,8 @@ export const getConnectionCards = () =>
   API.get<{ cards: ConnectionCard[] }>('/connection-cards');
 export const updateDeploymentApiKey = (id: number, apiKey: string) =>
   API.put(`/deployments/${id}/api-key`, { api_key: apiKey });
+export const updateDeploymentVisibility = (id: number, visibility: 'public' | 'internal') =>
+  API.put(`/deployments/${id}/visibility`, { visibility });
 
 // 克隆部署
 export interface CloneDeployRequest {

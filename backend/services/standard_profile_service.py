@@ -53,6 +53,7 @@ def profile_to_dict(profile: StandardProfile, db: Session | None = None) -> dict
         "image_key": profile.image_key,
         "template_name": profile.template_name or "",
         "service_type": profile.service_type or "chat",
+        "visibility": getattr(profile, "visibility", None) or "internal",
         "gpu_count": profile.gpu_count or 1,
         "vllm_command": _loads(profile.vllm_command, []),
         "vllm_flags": _loads(profile.vllm_flags, {}),
@@ -314,6 +315,7 @@ def sediment_from_success(db: Session, deployment: Deployment, server: Server) -
     if fill and not degraded:
         row.template_name = spec.get("template_name") or row.template_name
         row.service_type = spec.get("service_type") or "chat"
+        row.visibility = spec.get("visibility") or row.visibility or "internal"
         row.gpu_count = spec.get("gpu_count") or row.gpu_count or 1
         row.vllm_command = json.dumps(spec.get("vllm_command") or [], ensure_ascii=False)
         row.vllm_flags = json.dumps(spec.get("vllm_flags") or {}, ensure_ascii=False)

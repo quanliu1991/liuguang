@@ -23,7 +23,8 @@ def _make_db_rows(pairs):
         server.ip = ip
         rows.append((deploy, server))
     db = MagicMock()
-    db.query.return_value.join.return_value.filter.return_value.all.return_value = rows
+    chain = db.query.return_value.join.return_value
+    chain.filter.return_value.filter.return_value.all.return_value = rows
     return db
 
 

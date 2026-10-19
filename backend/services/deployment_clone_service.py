@@ -501,6 +501,8 @@ def build_clone_payload(
         "gpus": gpus_str,
         "template_name": template_name or (src_template or "vllm-chat"),
         "service_type": src_service_type,
+        # 可见性随源部署携带（v0.0.6：internal 默认不上监控页）
+        "visibility": getattr(src, "visibility", None) or "internal",
         "extra_env": extra_env,
         # 渲染 yaml 时直接复用原始 vLLM 启动参数（已剥离 entrypoint）；
         # 镜像 ENTRYPOINT 为 ["vllm","serve"] 的场景必须用此参数否则 vLLM 报 unrecognized arguments
