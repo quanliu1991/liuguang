@@ -39,6 +39,9 @@ class ServerResponse(BaseModel):
     gpu_available: int
     gpu_name: Optional[str] = None
     gpu_memory_mi: Optional[int] = None
+    # R2 SSH 熔断：不可达≠已下线，前端据此展示「不可达 · 上次成功 X 分钟前」
+    ssh_consecutive_failures: int = 0
+    last_seen_at: Optional[datetime] = None
     created_at: datetime
 
     class Config:

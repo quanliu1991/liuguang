@@ -55,6 +55,9 @@ class Server(Base):
     gpu_available = Column(Integer, default=0)
     gpu_name = Column(String(120), nullable=True)
     gpu_memory_mi = Column(Integer, nullable=True)
+    # R2 SSH 熔断：连续失败计数与最后成功时间（不可达≠已下线，仅降低探测频率）
+    ssh_consecutive_failures = Column(Integer, nullable=False, default=0, server_default="0")
+    last_seen_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
 
@@ -453,6 +456,8 @@ def init_db():
         server_meta_columns = [
             ("gpu_name", "VARCHAR(120)"),
             ("gpu_memory_mi", "INTEGER"),
+            ("ssh_consecutive_failures", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_seen_at", "DATETIME"),
         ]
         for col_name, col_type in server_meta_columns:
             try:

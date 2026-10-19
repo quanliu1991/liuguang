@@ -9,6 +9,8 @@ export type Server = {
   gpu_available: number;
   gpu_name: string | null;
   gpu_memory_mi: number | null;
+  ssh_consecutive_failures?: number;
+  last_seen_at?: string | null;
   created_at: string;
 }
 

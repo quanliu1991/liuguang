@@ -8,6 +8,12 @@ from sqlalchemy.orm import Session
 from database.models import Deployment, Model
 from services.deployment_snapshot_service import save_snapshot
 from services.ssh_service import SSHService
+from services.ssh_circuit_breaker import (
+    SSHCircuitOpen,
+    circuit_breaker,
+    guard_background_ssh,
+)
+from services.digital_twin_service import _mark_server_ssh_result
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +46,15 @@ def scan_server_containers(db: Session, server) -> dict:
     # 入口先尝试连接，连不上再标记错误，避免误杀走 ssh-agent 的服务器。
     ssh = None
     try:
+        # R2 熔断：后台扫描在退避窗口内快速失败
+        guard_background_ssh(server.ip)
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key or None,
             port=server.ssh_port or 22,
         )
+        _mark_server_ssh_result(db, server.id, success=True)
 
         # Step 1: Get GPU processes via nvidia-smi
         gpu_processes = ssh.get_gpu_processes()
@@ -201,6 +210,9 @@ def scan_server_containers(db: Session, server) -> dict:
 
     except Exception as e:
         logger.error(f"扫描服务器 {server.name} 失败: {str(e)}")
+        if not isinstance(e, SSHCircuitOpen):
+            circuit_breaker.record_failure(server.ip)
+            _mark_server_ssh_result(db, server.id, success=False)
         result["errors"].append(f"扫描服务器 {server.name} 失败: {str(e)}")
     finally:
         if ssh:

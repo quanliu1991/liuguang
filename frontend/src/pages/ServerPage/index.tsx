@@ -139,18 +139,30 @@ const ServerPage: React.FC = () => {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      render: (status: string) => {
+      render: (status: string, record: ServerType) => {
         const isOnline = status === 'online';
+        // R2 熔断：连续失败 >=3 展示「不可达 + 上次成功时间」，不可达≠已下线
+        const unreachable = (record.ssh_consecutive_failures ?? 0) >= 3;
+        const lastSeen = record.last_seen_at
+          ? new Date(record.last_seen_at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+          : '从未';
         return (
-          <span
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium"
-            style={{
-              background: isOnline ? 'rgba(16,185,129,0.1)' : 'rgba(239,68,68,0.1)',
-              color: isOnline ? '#059669' : '#DC2626',
-            }}
-          >
-            <span className={`w-1.5 h-1.5 rounded-full ${isOnline ? 'bg-green-500' : 'bg-red-500'}`} />
-            {status}
+          <span className="inline-flex flex-col gap-0.5">
+            <span
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium"
+              style={{
+                background: unreachable ? 'rgba(245,158,11,0.1)' : isOnline ? 'rgba(16,185,129,0.1)' : 'rgba(239,68,68,0.1)',
+                color: unreachable ? '#D97706' : isOnline ? '#059669' : '#DC2626',
+              }}
+            >
+              <span className={`w-1.5 h-1.5 rounded-full ${unreachable ? 'bg-amber-500' : isOnline ? 'bg-green-500' : 'bg-red-500'}`} />
+              {unreachable ? '不可达' : status}
+            </span>
+            {unreachable && (
+              <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+                连续失败 {record.ssh_consecutive_failures} 次 · 上次成功 {lastSeen}（自动退避重试中）
+              </span>
+            )}
           </span>
         );
       },

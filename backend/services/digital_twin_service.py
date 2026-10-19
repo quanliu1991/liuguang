@@ -15,11 +15,17 @@ from typing import Dict, List, Any, Optional
 from sqlalchemy.orm import Session
 from database.models import Server as ServerModel, Deployment, Model, SessionLocal
 from services.ssh_service import SSHService
+from services.ssh_circuit_breaker import (
+    SSHCircuitOpen,
+    circuit_breaker,
+    guard_background_ssh,
+)
 from api.server import get_servers
 import logging
 import time
 import re
 import threading
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 logger = logging.getLogger(__name__)
@@ -175,6 +181,29 @@ def _pid_to_container(ssh: SSHService, pid: int) -> Optional[str]:
 
 # ── Per-server collection ──
 
+def _mark_server_ssh_result(db: Session, server_id: int, *, success: bool) -> None:
+    """R2：把 SSH 连通性结果落到 servers 表（尽力而为，失败只记日志）。
+
+    success=True 清零计数并刷新 last_seen_at；False 累加 ssh_consecutive_failures。
+    独立事务，调用方事务不受影响。
+    """
+    try:
+        from database.models import Server as _S
+
+        row = db.query(_S).filter(_S.id == server_id).first()
+        if row is None:
+            return
+        if success:
+            row.ssh_consecutive_failures = 0
+            row.last_seen_at = datetime.utcnow()
+        else:
+            row.ssh_consecutive_failures = int(getattr(row, "ssh_consecutive_failures", 0) or 0) + 1
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        logger.debug("记录 SSH 连通性失败 server=%s: %s", server_id, exc)
+
+
 def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
     """采集单台服务器的孪生数据。
 
@@ -184,6 +213,8 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
     ssh = None
     db = SessionLocal()
     try:
+        # R2 熔断：后台采集在退避窗口内快速失败，不再打 SSH
+        guard_background_ssh(server.ip)
         # 库里经常不存私钥，连接走本机默认密钥（与容器扫描同一条认证链）
         ssh = SSHService(
             host=server.ip,
@@ -191,6 +222,7 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
             key_content=server.ssh_key or None,
             port=server.ssh_port or 22,
         )
+        _mark_server_ssh_result(db, server.id, success=True)
 
         # GPU details
         gpu_details = _get_gpu_details(ssh)
@@ -326,6 +358,9 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
         }
     except Exception as e:
         logger.error(f"采集 {server.name} 失败: {e}")
+        if not isinstance(e, SSHCircuitOpen):
+            circuit_breaker.record_failure(server.ip)
+            _mark_server_ssh_result(db, server.id, success=False)
         return None
     finally:
         if ssh:
