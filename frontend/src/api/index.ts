@@ -80,6 +80,26 @@ export const deleteDeployment = (id: number) => API.delete(`/deployments/${id}`)
 export const getDeployYaml = (id: number) => API.get(`/deployments/${id}/yaml`);
 export const getDeployProgress = (id: number) => API.get(`/deployments/${id}/progress`);
 
+// R1 连接信息卡
+export interface ConnectionCard {
+  service_name: string;
+  service_type: string;
+  base_url: string;
+  model_name: string;
+  has_api_key: boolean;
+  api_key_masked: string;
+  api_key_hint: string;
+  protocol: string;
+  host: string;
+  port: number;
+}
+export const getConnectionCard = (id: number) =>
+  API.get<ConnectionCard>(`/deployments/${id}/connection-card`);
+export const getConnectionCards = () =>
+  API.get<{ cards: ConnectionCard[] }>('/connection-cards');
+export const updateDeploymentApiKey = (id: number, apiKey: string) =>
+  API.put(`/deployments/${id}/api-key`, { api_key: apiKey });
+
 // 克隆部署
 export interface CloneDeployRequest {
   target_server_id: number;

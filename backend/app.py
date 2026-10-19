@@ -583,6 +583,65 @@ def get_deploy_yaml(deploy_id: int, db: Session = Depends(get_db)):
     return {"yaml": deploy.yaml_content}
 
 
+class ApiKeyUpdateRequest(BaseModel):
+    api_key: str = ""
+
+
+@app.put("/api/deployments/{deploy_id}/api-key")
+def update_deploy_api_key(deploy_id: int, data: ApiKeyUpdateRequest, db: Session = Depends(get_db)):
+    """补填/轮换部署的 api_key（R1）。仅落库 + 回写容器环境变量，不重建容器。
+
+    vLLM 侧鉴权以容器实际环境为准：已在跑的容器读的是启动时环境，
+    轮换后旧 key 到容器重启才失效——响应里明确提示这一点。
+    """
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+
+    deploy.api_key = data.api_key or ""
+    db.commit()
+
+    # 回写容器环境变量（尽力而为，失败不影响库内值）
+    env_applied = False
+    env_error = ""
+    server = None
+    try:
+        from api.server import get_server
+        server = get_server(db, deploy.server_id)
+    except Exception:
+        server = None
+    if server:
+        try:
+            from services.ssh_service import SSHService
+            import shlex as _shlex
+            ssh = SSHService(
+                host=server.ip,
+                username=server.ssh_user,
+                key_content=getattr(server, "ssh_key", None),
+                password=getattr(server, "ssh_password", None),
+                port=getattr(server, "ssh_port", None) or 22,
+            )
+            quoted = _shlex.quote(deploy.service_name)
+            if data.api_key:
+                cmd = f"docker update --env-add VLLM_API_KEY={_shlex.quote(data.api_key)} {quoted} 2>/dev/null || true"
+            else:
+                cmd = f"docker update --env-rm VLLM_API_KEY {quoted} 2>/dev/null || true"
+            ssh.exec_command(cmd, timeout=30)
+            ssh.close()
+            env_applied = True
+        except Exception as exc:
+            env_error = str(exc)
+            logger.warning("回写容器 VLLM_API_KEY 失败 deployment=%s: %s", deploy_id, exc)
+
+    return {
+        "deploy_id": deploy_id,
+        "api_key_updated": True,
+        "env_applied_to_container": env_applied,
+        "env_error": env_error or None,
+        "note": "库内值已更新；运行中容器需重启后才按新 key 鉴权（docker 不支持热改环境变量）",
+    }
+
+
 class DeployCloneRequest(BaseModel):
     target_server_id: int
     service_name: str = ""
@@ -1581,3 +1640,29 @@ def digital_twin(db: Session = Depends(get_db)):
 @app.get("/api/code-audit/monitor")
 def code_audit_monitor():
     return get_monitor_snapshot()
+
+
+# ====== Connection Card API（R1：服务目录与连接信息卡）======
+@app.get("/api/connection-cards")
+def connection_cards(db: Session = Depends(get_db)):
+    """全部部署的统一连接信息卡（base_url / model_name / api_key 状态）。"""
+    from services.connection_card_service import list_connection_cards
+
+    return {"cards": list_connection_cards(db)}
+
+
+@app.get("/api/deployments/{deploy_id}/connection-card")
+def deployment_connection_card(deploy_id: int, db: Session = Depends(get_db)):
+    """单个部署的连接信息卡（详情/复制场景）。"""
+    from api.model import get_model
+    from api.server import get_server
+    from services.connection_card_service import build_connection_card
+
+    deploy = get_deployment(db, deploy_id)
+    if not deploy:
+        raise HTTPException(404, "Deployment not found")
+    server = get_server(db, deploy.server_id)
+    if not server:
+        raise HTTPException(404, "Server not found")
+    model = get_model(db, deploy.model_id)
+    return build_connection_card(deploy, server, model)

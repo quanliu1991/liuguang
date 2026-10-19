@@ -1,10 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert, Select, Input, InputNumber, Form } from 'antd';
-import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy } from 'lucide-react';
-import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment } from '../../api';
+import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy, Link2, KeyRound } from 'lucide-react';
+import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment, getConnectionCard, updateDeploymentApiKey } from '../../api';
 import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
-import type { CloneDeployPreview } from '../../api';
+import type { CloneDeployPreview, ConnectionCard } from '../../api';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 import { isInteractiveTarget } from '../../components/agent/rowClick';
@@ -77,6 +77,12 @@ const DeployListPage: React.FC = () => {
   const [curlCommand, setCurlCommand] = useState('');
   const [curlPayload, setCurlPayload] = useState<DeploymentCurlResponse | null>(null);
   const [checkingHealth, setCheckingHealth] = useState<Record<number, boolean>>({});
+  // R1 连接信息卡
+  const [connCardOpen, setConnCardOpen] = useState(false);
+  const [connCardDeployId, setConnCardDeployId] = useState<number>(0);
+  const [connCard, setConnCard] = useState<ConnectionCard | null>(null);
+  const [connCardSaving, setConnCardSaving] = useState(false);
+  const [apiKeyInput, setApiKeyInput] = useState('');
 
   useEffect(() => {
     if (logEndRef.current) {
@@ -394,6 +400,34 @@ const DeployListPage: React.FC = () => {
     }
   };
 
+  // R1 连接信息卡
+  const handleShowConnCard = async (id: number) => {
+    try {
+      const res = await getConnectionCard(id);
+      setConnCard(res.data);
+      setConnCardDeployId(id);
+      setApiKeyInput('');
+      setConnCardOpen(true);
+    } catch (e) {
+      message.error('获取连接信息失败');
+    }
+  };
+
+  const handleSaveApiKey = async (id: number) => {
+    setConnCardSaving(true);
+    try {
+      await updateDeploymentApiKey(id, apiKeyInput.trim());
+      message.success('api_key 已更新（运行中容器需重启后按新 key 鉴权）');
+      const res = await getConnectionCard(id);
+      setConnCard(res.data);
+      setApiKeyInput('');
+    } catch (e: any) {
+      message.error(`更新失败: ${e?.response?.data?.detail || '未知错误'}`);
+    } finally {
+      setConnCardSaving(false);
+    }
+  };
+
   const handleHealthCheck = async (id: number) => {
     setCheckingHealth(prev => ({ ...prev, [id]: true }));
     try {
@@ -520,7 +554,7 @@ const DeployListPage: React.FC = () => {
     {
       title: '操作',
       key: 'action',
-      width: 280,
+      width: 310,
       render: (_: any, record: Deployment) => (
         <Space size={4}>
           <Tooltip title="详情">
@@ -537,6 +571,9 @@ const DeployListPage: React.FC = () => {
           </Tooltip>
           <Tooltip title="CURL">
             <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
+          </Tooltip>
+          <Tooltip title="连接信息">
+            <Button type="text" size="small" icon={<Link2 size={14} />} onClick={() => handleShowConnCard(record.id)} />
           </Tooltip>
           <Tooltip title="克隆部署到其他服务器/显卡">
             <Button type="text" size="small" icon={<Copy size={14} />} onClick={() => handleOpenClone(record)} />
@@ -997,6 +1034,95 @@ const DeployListPage: React.FC = () => {
         >
           {curlCommand}
         </pre>
+      </Modal>
+
+      {/* Connection Card Modal (R1) */}
+      <Modal
+        title={
+          <div className="flex items-center gap-2">
+            <Link2 size={18} className="text-primary" />
+            <span>连接信息</span>
+          </div>
+        }
+        open={connCardOpen}
+        onCancel={() => { setConnCardOpen(false); setConnCard(null); }}
+        footer={null}
+        width={560}
+      >
+        {connCard && (
+          <div className="mt-2 space-y-4">
+            <Descriptions title="第三方接入" column={1} size="small" bordered>
+              <Descriptions.Item label="Base URL">
+                <span className="flex items-center gap-2">
+                  <code className="text-xs">{connCard.base_url}</code>
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<Copy size={12} />}
+                    onClick={async () => {
+                      if (await copyToClipboard(`export OPENAI_BASE_URL=${connCard.base_url}`)) {
+                        message.success('已复制 OPENAI_BASE_URL');
+                      }
+                    }}
+                  />
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label="模型名">
+                <span className="flex items-center gap-2">
+                  <code className="text-xs">{connCard.model_name || '-'}</code>
+                  <Button
+                    type="link"
+                    size="small"
+                    icon={<Copy size={12} />}
+                    onClick={async () => {
+                      if (await copyToClipboard(connCard.model_name || '')) {
+                        message.success('已复制模型名');
+                      }
+                    }}
+                  />
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label="API Key">
+                <span className="flex items-center gap-2">
+                  <KeyRound size={13} className={connCard.has_api_key ? 'text-amber-500' : 'text-gray-400'} />
+                  {connCard.has_api_key ? connCard.api_key_masked : '未设置'}
+                  <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>{connCard.api_key_hint}</span>
+                </span>
+              </Descriptions.Item>
+              <Descriptions.Item label="类型 / 协议">
+                <Tag>{connCard.service_type || 'chat'}</Tag>
+                <Tag color={connCard.protocol === 'https' ? 'orange' : 'blue'}>{connCard.protocol?.toUpperCase()}</Tag>
+              </Descriptions.Item>
+            </Descriptions>
+
+            <div className="text-xs p-3 rounded-lg" style={{ background: 'var(--bg-card)', color: 'var(--text-secondary)' }}>
+              OpenAI 兼容调用：<code>base_url={connCard.base_url}</code>，<code>model={connCard.model_name}</code>
+              {connCard.has_api_key ? '，请求头带 Authorization: Bearer &lt;key&gt;' : '（内网无需鉴权）'}
+            </div>
+
+            <div>
+              <div className="text-sm font-medium mb-2">补填 / 轮换 API Key</div>
+              <Space.Compact style={{ width: '100%' }}>
+                <Input
+                  placeholder={connCard.has_api_key ? '输入新 key（留空提交 = 清除）' : '输入 api_key（内网可留空）'}
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                />
+                <Button
+                  type="primary"
+                  loading={connCardSaving}
+                  disabled={!connCard.has_api_key && !apiKeyInput.trim()}
+                  onClick={() => handleSaveApiKey(connCardDeployId)}
+                >
+                  保存
+                </Button>
+              </Space.Compact>
+              <div className="text-xs mt-1" style={{ color: 'var(--text-secondary)' }}>
+                库内值立即生效；运行中容器需重启后才按新 key 鉴权。
+              </div>
+            </div>
+          </div>
+        )}
       </Modal>
 
       {/* Service Detail Drawer */}

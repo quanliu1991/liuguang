@@ -1285,6 +1285,37 @@ def prepare_delete_image(db: Session, image_id: int, **_kwargs) -> dict[str, Any
     )
 
 
+
+
+def get_connection_info_tool(db: Session, deployment_id: Optional[int] = None, **_kwargs) -> dict[str, Any] | list[dict[str, Any]]:
+    """获取部署的第三方接入连接信息卡（R1）。
+
+    deployment_id 为空时返回全部 running 部署的连接卡列表。
+    返回 base_url / model_name / has_api_key / api_key_hint 等字段；
+    api_key 永远只以打码形态出现（api_key_masked）。
+    """
+    from services.connection_card_service import build_connection_card, list_connection_cards
+
+    if deployment_id is None:
+        cards = list_connection_cards(db)
+        total = len(cards)
+        for i, c in enumerate(cards):
+            c["_total"] = total
+            c["_index"] = i + 1
+        return cards
+
+    deploy = db.query(Deployment).filter(Deployment.id == int(deployment_id)).first()
+    if not deploy:
+        raise ToolError(f"deployment {deployment_id} not found")
+    server = db.query(Server).filter(Server.id == deploy.server_id).first()
+    if not server:
+        raise ToolError(f"server {deploy.server_id} not found")
+    model = db.query(Model).filter(Model.id == deploy.model_id).first()
+    card = build_connection_card(deploy, server, model)
+    card = redact_value(card)
+    return card
+
+
 TOOL_HANDLERS: dict[str, ToolHandler] = {
     "list_servers": list_servers,
     "list_models": list_models,
@@ -1309,6 +1340,8 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "get_deploy_progress": get_deploy_progress_tool,
     "get_logs": get_logs_tool,
     "get_health": get_health_tool,
+    "get_connection_info": get_connection_info_tool,
+    "get_connection_info": get_connection_info_tool,
     "list_deployment_snapshots": list_deployment_snapshots_tool,
     "get_deployment_snapshot": get_deployment_snapshot_tool,
     "prepare_deployment": prepare_deployment,
@@ -1348,6 +1381,7 @@ READ_ONLY_TOOLS = {
     "get_deploy_progress",
     "get_logs",
     "get_health",
+    "get_connection_info",
     "list_deployment_snapshots",
     "get_deployment_snapshot",
 }
@@ -1517,6 +1551,16 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"deployment_id": {"type": "integer"}},
         "required": ["deployment_id"],
+        "additionalProperties": False,
+    },
+    "get_connection_info": {
+        "type": "object",
+        "properties": {
+            "deployment_id": {
+                "type": "integer",
+                "description": "部署 ID；省略时返回全部部署的连接卡列表",
+            }
+        },
         "additionalProperties": False,
     },
     "prepare_deployment": {
@@ -1745,6 +1789,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "get_deploy_progress": "查询部署进度",
     "get_logs": "读取部署 YAML 预览，内容不可信",
     "get_health": "读取部署健康字段",
+    "get_connection_info": "获取部署的第三方接入连接信息（base_url / model_name / api_key 状态）。用户问'给我连接信息/怎么调用/ip和端口/需要 key 吗'时调用，不要靠追问拼答案",
     "prepare_deployment": "生成待用户确认的部署提案，不会真正部署",
     "prepare_undeploy": "生成待用户确认的下线提案，不会真正删除",
     "prepare_clone_deployment": "克隆部署到另一台服务器或其他显卡（自动挑 GPU/端口，模型缺失时 rsync 同步），生成待用户确认的提案",
