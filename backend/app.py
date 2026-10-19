@@ -18,7 +18,6 @@ from api.server import (
 from api.model import (
     ModelCreate,
     ModelUpdate,
-    ModelResponse,
     get_models,
     get_model,
     create_model,
@@ -27,7 +26,6 @@ from api.model import (
 )
 from api.deploy import (
     DeployCreate,
-    DeployResponse,
     get_deployments,
     get_deployment,
     create_deployment,
@@ -35,7 +33,6 @@ from api.deploy import (
 from api.image import (
     ImageVersionCreate,
     ImageVersionUpdate,
-    ImageVersionResponse,
     get_image_versions,
     get_image_version,
     create_image_version,
@@ -46,8 +43,8 @@ from services.deploy_service import (
     run_deployment_async,
     get_deploy_progress,
 )
-from services.gpu_service import get_gpu_status
 from services.gpu_meta_service import detect_gpu_meta
+from services.gpu_service import get_gpu_status
 from services.digital_twin_service import (
     get_digital_twin_data,
     get_resource_summary,
@@ -627,7 +624,6 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
     # 真正部署：复用现有 DeployCreate 流程
     from api.deploy import DeployCreate, create_deployment
     from services.deploy_service import run_deployment_async
-    from services.consul_service import get_consul_service
 
     create_req = DeployCreate(
         service_name=payload["service_name"],
@@ -842,6 +838,339 @@ def scan_single_server(server_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "Server not found")
     result = scan_server_containers(db, server)
     return result
+
+
+# ====== Standard Profile API（标准方案）======
+from services.standard_profile_service import (  # noqa: E402
+    list_profiles as _sp_list,
+    get_profile as _sp_get,
+    set_locked as _sp_lock,
+    update_profile as _sp_update,
+    delete_profile as _sp_delete,
+    recommend_default as _sp_recommend,
+)
+
+
+@app.get("/api/standard-profiles")
+def list_standard_profiles(
+    model_id: _Optional[int] = None,
+    gpu_type: str = None,
+    db: Session = Depends(get_db),
+):
+    return _sp_list(db, model_id=model_id, gpu_type=gpu_type)
+
+
+@app.get("/api/standard-profiles/{profile_id}")
+def get_standard_profile(profile_id: int, db: Session = Depends(get_db)):
+    profile = _sp_get(db, profile_id)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    return profile
+
+
+class ProfileUpdateBody(BaseModel):
+    image_ref: _Optional[str] = None
+    template_name: _Optional[str] = None
+    service_type: _Optional[str] = None
+    gpu_count: _Optional[int] = None
+    base_port: _Optional[int] = None
+    is_vllm_serve_style: _Optional[bool] = None
+    vllm_command: _Optional[list] = None
+    vllm_flags: _Optional[dict] = None
+    extra_env: _Optional[dict] = None
+    extra_volumes: _Optional[list] = None
+
+
+@app.put("/api/standard-profiles/{profile_id}")
+def update_standard_profile(profile_id: int, data: ProfileUpdateBody, db: Session = Depends(get_db)):
+    updates = {k: v for k, v in data.model_dump().items() if v is not None}
+    profile = _sp_update(db, profile_id, updates)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    return profile
+
+
+@app.post("/api/standard-profiles/{profile_id}/lock")
+def lock_standard_profile(profile_id: int, db: Session = Depends(get_db)):
+    profile = _sp_lock(db, profile_id, True)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    return profile
+
+
+@app.post("/api/standard-profiles/{profile_id}/unlock")
+def unlock_standard_profile(profile_id: int, db: Session = Depends(get_db)):
+    profile = _sp_lock(db, profile_id, False)
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+    return profile
+
+
+@app.delete("/api/standard-profiles/{profile_id}")
+def delete_standard_profile(profile_id: int, db: Session = Depends(get_db)):
+    if not _sp_delete(db, profile_id):
+        raise HTTPException(404, "Profile not found")
+    return {"status": "deleted", "profile_id": profile_id}
+
+
+@app.get("/api/standard-profiles-recommend/{model_id}")
+def recommend_profile(model_id: int, db: Session = Depends(get_db)):
+    """给定模型的默认推荐方案（锁定 > 成功次数 > 最近成功）。"""
+    return _sp_recommend(db, model_id)
+
+
+class CommandPreviewRequest(BaseModel):
+    target_server_id: _Optional[int] = None  # 缺省取该机型第一台
+    gpus: str = ""
+    port: _Optional[int] = None
+    service_name: str = ""
+    check_mounts: bool = True
+
+
+@app.post("/api/standard-profiles/{profile_id}/command-preview")
+def profile_command_preview(profile_id: int, data: CommandPreviewRequest, db: Session = Depends(get_db)):
+    """渲染方案的完整 docker run 启动命令 + 挂载文件存在性检查。
+
+    预览与真实部署走同一渲染管线（apply_extra_env_to_params → render →
+    build_docker_run_command），看到的命令即实际执行的命令。
+    """
+    from database.models import Server as _Server, StandardProfile as _SP
+    from services.standard_profile_service import build_deploy_command_preview, gpu_type_of
+
+    profile = db.query(_SP).filter(_SP.id == profile_id).first()
+    if not profile:
+        raise HTTPException(404, "Profile not found")
+
+    if data.target_server_id:
+        server = db.query(_Server).filter(_Server.id == data.target_server_id).first()
+        if not server:
+            raise HTTPException(404, "Target server not found")
+        if gpu_type_of(server) != profile.gpu_type:
+            raise HTTPException(400, f"目标服务器机型 {gpu_type_of(server)} 与方案机型 {profile.gpu_type} 不匹配")
+    else:
+        candidates = [s for s in get_servers(db) if gpu_type_of(s) == profile.gpu_type]
+        if not candidates:
+            raise HTTPException(400, f"没有机型为 {profile.gpu_type} 的服务器，无法预览命令")
+        server = candidates[0]
+
+    try:
+        return build_deploy_command_preview(
+            db, profile, server,
+            gpus=data.gpus, port=data.port, service_name=data.service_name,
+            check_mounts=data.check_mounts,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+# ====== Standard Deploy API（标准部署：零参数一键）======
+class StandardDeployRequest(BaseModel):
+    model_id: int
+    profile_id: _Optional[int] = None
+    gpu_type: str = ""            # 缺省取推荐档案的机型
+    target_server_id: _Optional[int] = None  # 缺省自动选择
+    service_name: str = ""        # 缺省 {model}-{gpu_type} 冲突递增
+    preview_only: bool = False
+
+
+def _build_standard_deploy_payload(db: Session, req: StandardDeployRequest) -> dict:
+    """组装标准部署参数：解析档案 → 选目标服务器 → 挑卡 → 分配端口。
+
+    返回 payload（供 DeployCreate）+ preview 元数据；不执行任何部署动作。
+    """
+    from services.standard_profile_service import resolve_for_deploy, gpu_type_of
+    from services.deployment_clone_service import pick_free_gpus, pick_free_port
+    from database.models import Server as _Server, StandardProfile as _SP
+    from api.deploy import DeployCreate
+
+    model = get_model(db, req.model_id)
+    if not model:
+        raise ValueError("模型不存在")
+
+    # 1. 确定档案：profile_id 显式指定 > (gpu_type) 定位 > 模型默认推荐
+    profile_row = None
+    if req.profile_id:
+        profile_row = db.query(_SP).filter(_SP.id == req.profile_id).first()
+        if not profile_row:
+            raise ValueError(f"标准方案 {req.profile_id} 不存在")
+        if not profile_row.model_id == req.model_id:
+            raise ValueError("标准方案与模型不匹配")
+        if not ((profile_row.success_count or 0) > 0 or profile_row.is_locked):
+            raise ValueError(
+                "该方案未经验证（无成功部署记录）。请先通过高级部署验证一次，成功后自动转正。"
+            )
+    elif req.gpu_type:
+        rows = (
+            db.query(_SP)
+            .filter(_SP.model_id == req.model_id, _SP.gpu_type == req.gpu_type)
+            .all()
+        )
+        if not rows:
+            raise ValueError(f"模型在机型 {req.gpu_type} 下没有标准方案")
+        from services.standard_profile_service import _pick_best
+        profile_row = _pick_best(rows)
+    else:
+        rec = _sp_recommend(db, req.model_id)
+        if not rec.get("found") or rec.get("needs_verification"):
+            hint = rec.get("hint") or "该模型没有可用的已验证标准方案"
+            raise ValueError(hint)
+        profile_row = db.query(_SP).filter(_SP.id == rec["profile"]["id"]).first()
+
+    gpu_type = profile_row.gpu_type
+    image = profile_row.image_ref
+
+    # 2. 目标服务器：显式指定（校验机型匹配）或按机型自动选
+    target = None
+    if req.target_server_id:
+        target = db.query(_Server).filter(_Server.id == req.target_server_id).first()
+        if not target:
+            raise ValueError("目标服务器不存在")
+        if gpu_type_of(target) != gpu_type:
+            raise ValueError(
+                f"目标服务器机型 {gpu_type_of(target)} 与方案机型 {gpu_type} 不匹配"
+            )
+    else:
+        candidates = [s for s in get_servers(db) if gpu_type_of(s) == gpu_type]
+        if not candidates:
+            raise ValueError(f"没有机型为 {gpu_type} 的服务器")
+        target = candidates[0]
+
+    # 3. 解析部署参数（档案即真相；到这一步 resolved_from 必为 locked/sedimented）
+    resolved = resolve_for_deploy(db, model, target, image)
+    if resolved.get("resolved_from") not in ("locked", "sedimented"):
+        raise ValueError("标准部署只允许使用已验证方案")
+
+    gpu_count = int(resolved.get("gpu_count") or 1)
+
+    # 4. 挑卡 + 端口 + 服务名
+    from database.models import Deployment as _Deployment
+
+    gpus = pick_free_gpus(target, gpu_count)
+    port = pick_free_port(target, int(resolved.get("base_port") or 34001))
+
+    service_name = (req.service_name or "").strip() or f"{model.name}-{gpu_type}".lower()
+    base_name = service_name
+    suffix = 2
+    taken = {d.service_name for d in db.query(_Deployment).filter(_Deployment.server_id == target.id).all()}
+    while service_name in taken:
+        service_name = f"{base_name}-{suffix}"
+        suffix += 1
+
+    extra_env: dict = dict(resolved.get("extra_env") or {})
+    if resolved.get("vllm_command"):
+        extra_env["vllm_command"] = resolved["vllm_command"]
+        extra_env["is_vllm_serve_style"] = bool(resolved.get("is_vllm_serve_style"))
+        extra_env["source_model_path"] = ""
+        extra_env["extra_volumes"] = resolved.get("extra_volumes") or []
+
+    create_req = DeployCreate(
+        service_name=service_name,
+        server_id=target.id,
+        model_id=req.model_id,
+        image=image,
+        port=port,
+        gpus=",".join(str(g) for g in gpus),
+        template_name=resolved.get("template_name") or "",
+        service_type=resolved.get("service_type") or "chat",
+        extra_env=extra_env,
+    )
+    return {
+        "create_req": create_req,
+        "profile_row": profile_row,
+        "target_server": target,
+        "preview": {
+            "profile_id": profile_row.id,
+            "model_name": model.name,
+            "gpu_type": gpu_type,
+            "image": image,
+            "template_name": create_req.template_name,
+            "service_type": create_req.service_type,
+            "gpu_count": gpu_count,
+            "gpus": create_req.gpus,
+            "port": port,
+            "service_name": service_name,
+            "target_server": {"id": target.id, "name": target.name, "ip": target.ip},
+            "resolved_from": resolved.get("resolved_from"),
+            "success_count": resolved.get("success_count"),
+            "verified": resolved.get("verified"),
+            "vllm_command": resolved.get("vllm_command") or [],
+        },
+    }
+
+
+@app.post("/api/standard-deploy")
+def standard_deploy(data: StandardDeployRequest, db: Session = Depends(get_db)):
+    """标准部署：只传 model_id（可选 profile/服务器/服务名），其余取标准方案。
+
+    preview_only=True 只返回组装结果；纯推导（未验证）方案一律拒绝。
+    """
+    from services.deploy_service import run_deployment_async
+    from services.consul_service import get_consul_service
+
+    try:
+        payload = _build_standard_deploy_payload(db, data)
+    except (ValueError, RuntimeError) as exc:
+        # RuntimeError：挑卡/分配端口失败（空闲卡不足、端口段占满等）
+        raise HTTPException(400, str(exc)) from exc
+
+    if data.preview_only:
+        # 附带完整启动命令与挂载检查（与真实部署同一渲染管线）
+        cmd: dict = {}
+        try:
+            from services.standard_profile_service import build_deploy_command_preview
+            cmd = build_deploy_command_preview(
+                db, payload["profile_row"], payload["target_server"],
+                gpus=payload["create_req"].gpus,
+                port=payload["create_req"].port,
+                service_name=payload["create_req"].service_name,
+                check_mounts=True,
+            )
+        except Exception as exc:  # 预览命令失败不阻断参数预览
+            cmd = {"error": f"启动命令生成失败: {exc}"}
+        payload["preview"]["docker_run"] = cmd.get("docker_run", "")
+        payload["preview"]["yaml_content"] = cmd.get("yaml_content", "")
+        payload["preview"]["mounts"] = cmd.get("mounts", [])
+        payload["preview"]["mount_warnings"] = cmd.get("warnings", [])
+        payload["preview"]["gpu_mode"] = cmd.get("gpu_mode", "")
+        if cmd.get("error"):
+            payload["preview"]["command_error"] = cmd["error"]
+        return {"preview": payload["preview"]}
+
+    create_req = payload["create_req"]
+    try:
+        deployment = create_deployment(db, create_req)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    consul_host = "consul.internal"
+    consul_token = ""
+    if create_req.allow_consul:
+        consul_svc = get_consul_service()
+        token, _source = consul_svc.get_token_source(consul_host)
+        consul_token = token
+
+    run_deployment_async(
+        deploy_id=deployment.id,
+        server_id=create_req.server_id,
+        model_id=create_req.model_id,
+        image=create_req.image,
+        port=create_req.port,
+        gpus=create_req.gpus,
+        consul_host=consul_host,
+        consul_token=consul_token,
+        service_name=create_req.service_name,
+        template_name=create_req.template_name,
+        service_type=create_req.service_type,
+        api_key=create_req.api_key,
+        protocol=create_req.protocol,
+        consul_port=create_req.consul_port,
+        allow_consul=create_req.allow_consul,
+        extra_env=create_req.extra_env,
+    )
+    return {
+        "deployment": deployment,
+        "preview": payload["preview"],
+    }
 
 
 # ====== Image Version API ======
@@ -1085,7 +1414,13 @@ async def trigger_health_check(deploy_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "Server not found")
 
     model = get_model(db, deploy.model_id)
-    model_name = deploy.model_name or (model.name if model else "")
+    # 优先用运行时探测回写的 served-model-name（可能与登记名不同），
+    # 避免健康检查 404 误报；fetch_runtime_inference_meta 拿到实时值时再覆盖。
+    model_name = (
+        getattr(deploy, "detected_model_name", None)
+        or deploy.model_name
+        or (model.name if model else "")
+    )
 
     service_type = effective_service_type_for_deploy(
         getattr(deploy, "service_type", None),
@@ -1172,7 +1507,13 @@ def get_deployment_curl(deploy_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, "Server not found")
 
     model = get_model(db, deploy.model_id)
-    model_name = deploy.model_name or (model.name if model else "")
+    # 优先用运行时探测回写的 served-model-name（可能与登记名不同），
+    # 生成的 curl 才能直接跑通；fetch_runtime_inference_meta 拿到实时值时再覆盖。
+    model_name = (
+        getattr(deploy, "detected_model_name", None)
+        or deploy.model_name
+        or (model.name if model else "")
+    )
 
     service_type = effective_service_type_for_deploy(
         getattr(deploy, "service_type", None),

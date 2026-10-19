@@ -44,6 +44,53 @@ _VLLM_FLAG_KEYS = (
 _VLLM_ENTRYPOINT_TAIL_TOKENS = {"serve", "api_server"}
 
 
+# env 过滤：只保留与部署相关的变量（基础变量/镜像构建元数据/K8s 注入噪声全部剔除）
+ENV_BASE_SKIP = {
+    "PATH", "HOME", "HOSTNAME", "LANG", "LC_ALL", "PWD", "SHLVL",
+    "TERM", "NVARCH", "NVIDIA_REQUIRE_CUDA", "NVIDIA_DRIVER_CAPABILITIES",
+    "CUDA_VERSION", "LD_LIBRARY_PATH", "PYTHON_VERSION",
+    # NVIDIA CUDA 镜像基础变量（与部署逻辑无关，塞进新部署只会污染）
+    "NVIDIA_VISIBLE_DEVICES", "NVIDIA_PRODUCT_NAME",
+    "NCCL_VERSION",
+    # 模板会显式渲染的项（PORT/MODEL/TENSOR_PARALLEL_SIZE/MAX_MODEL_LEN/GPU_MEMORY_UTILIZATION），
+    # 排除避免源里过期的值跟模板默认叠加产生冲突
+    "PORT", "MODEL", "TENSOR_PARALLEL_SIZE",
+}
+
+
+def _is_env_noise(k: str) -> bool:
+    return (
+        k.startswith("NV_")
+        or k.startswith("NVLIB")
+        or "CUDA" in k
+        # vLLM 官方镜像在 ENV 里写死的构建/版本元数据（VLLM_BUILD_COMMIT、VLLM_IMAGE_TAG 等），
+        # 跟部署逻辑无关——保留会让快照 extra_env 充满几十 KB 的 buildkite URL 噪声
+        or k.startswith("VLLM_BUILD_")
+        or k == "VLLM_IMAGE_TAG"
+        or k == "VLLM_USAGE_SOURCE"
+        # uv / pip / Debian 基础镜像变量
+        or k.startswith("UV_")
+        or k == "DEBIAN_FRONTEND"
+        or k.startswith("PIP_")
+        # Kubernetes 服务发现注入的 SERVICE/PORT 变量（HN_*_SERVICE_PORT_* 等几百个）
+        or "_SERVICE_PORT" in k
+        or "_PORT_" in k
+        or k.endswith("_SERVICE_HOST")
+        or "_TCP_ADDR" in k
+        or "_TCP_PORT" in k
+        or "_TCP_PROTO" in k
+        or k.startswith("KUBERNETES_")
+    )
+
+
+def filter_noise_env(env: dict[str, str]) -> dict[str, str]:
+    """剔除镜像/K8s 噪声 env，只留业务相关变量。保存方案与算指纹共用同一口径。"""
+    return {
+        k: v for k, v in (env or {}).items()
+        if k not in ENV_BASE_SKIP and not _is_env_noise(k)
+    }
+
+
 def _split_vllm_argv(info: dict[str, Any], argv: list[str]) -> tuple[list[str], bool]:
     """根据容器 entrypoint 判断真实 vLLM argv 与是否新版 'vllm serve' 写法。
 
@@ -177,45 +224,7 @@ def parse_clone_spec(source: Deployment) -> dict[str, Any]:
     # 只保留与 vLLM 启动相关的 flag，避免噪声
     vllm_flags = {k: v for k, v in flags.items() if k in _VLLM_FLAG_KEYS}
 
-    # env 只保留非常见基础变量
-    base_env_skip = {
-        "PATH", "HOME", "HOSTNAME", "LANG", "LC_ALL", "PWD", "SHLVL",
-        "TERM", "NVARCH", "NVIDIA_REQUIRE_CUDA", "NVIDIA_DRIVER_CAPABILITIES",
-        "CUDA_VERSION", "LD_LIBRARY_PATH", "PYTHON_VERSION",
-        # NVIDIA CUDA 镜像基础变量（与部署逻辑无关，塞进新部署只会污染）
-        "NVIDIA_VISIBLE_DEVICES", "NVIDIA_PRODUCT_NAME",
-        "NCCL_VERSION",
-        # 模板会显式渲染的项（PORT/MODEL/TENSOR_PARALLEL_SIZE/MAX_MODEL_LEN/GPU_MEMORY_UTILIZATION），
-        # 排除避免源里过期的值跟模板默认叠加产生冲突
-        "PORT", "MODEL", "TENSOR_PARALLEL_SIZE",
-    }
-    def _is_cuda_noise(k: str) -> bool:
-        return (
-            k.startswith("NV_")
-            or k.startswith("NVLIB")
-            or "CUDA" in k
-            # vLLM 官方镜像在 ENV 里写死的构建/版本元数据（VLLM_BUILD_COMMIT、VLLM_IMAGE_TAG 等），
-            # 跟部署逻辑无关——保留会让快照 extra_env 充满几十 KB 的 buildkite URL 噪声
-            or k.startswith("VLLM_BUILD_")
-            or k == "VLLM_IMAGE_TAG"
-            or k == "VLLM_USAGE_SOURCE"
-            # uv / pip / Debian 基础镜像变量
-            or k.startswith("UV_")
-            or k == "DEBIAN_FRONTEND"
-            or k.startswith("PIP_")
-            # Kubernetes 服务发现注入的 SERVICE/PORT 变量（HN_*_SERVICE_PORT_* 等几百个）
-            or "_SERVICE_PORT" in k
-            or "_PORT_" in k
-            or k.endswith("_SERVICE_HOST")
-            or "_TCP_ADDR" in k
-            or "_TCP_PORT" in k
-            or "_TCP_PROTO" in k
-            or k.startswith("KUBERNETES_")
-        )
-    filtered_env = {
-        k: v for k, v in env_dict.items()
-        if k not in base_env_skip and not _is_cuda_noise(k)
-    }
+    filtered_env = filter_noise_env(env_dict)
 
     # 额外挂载（vLLM 源码 overlay、配置目录等）——排除模型挂载和系统挂载，
     # 其余原样保留（含 :ro 修饰符），保证克隆/方案部署行为与源一致
@@ -357,21 +366,20 @@ def _snapshot_spec(snap) -> dict[str, Any]:
     snapshot 已在保存时调用了 serialize_deployment → parse_clone_spec，
     这里直接从持久化字段还原，避免重新解析 yaml_content。
     """
-    import json as _json
     try:
-        extra_env = _json.loads(snap.extra_env or "{}")
+        extra_env = json.loads(snap.extra_env or "{}")
     except (json.JSONDecodeError, TypeError):
         extra_env = {}
     try:
-        vllm_flags = _json.loads(snap.vllm_flags or "{}")
+        vllm_flags = json.loads(snap.vllm_flags or "{}")
     except (json.JSONDecodeError, TypeError):
         vllm_flags = {}
     try:
-        vllm_command = _json.loads(snap.vllm_command or "[]")
+        vllm_command = json.loads(snap.vllm_command or "[]")
     except (json.JSONDecodeError, TypeError):
         vllm_command = []
     try:
-        extra_volumes = _json.loads(snap.extra_volumes or "[]")
+        extra_volumes = json.loads(snap.extra_volumes or "[]")
     except (json.JSONDecodeError, TypeError):
         extra_volumes = []
     return {
@@ -417,8 +425,13 @@ def build_clone_payload(
     is_snap = _is_snapshot(source)
     spec = _snapshot_spec(source) if is_snap else parse_clone_spec(source)
 
-    # 模型反查：snapshot 优先用 model_id 直查，找不到再走路径反查；deployment 走路径反查
+    # 模型反查：snapshot 优先用 model_id 直查；deployment 同样可用行上的
+    # model_id 直查（yaml_content 为空或降级时 spec.model_path 解析不出，
+    # 但 Deployment.model_id 是外键，永远可信）；两者都失败再走路径反查
     model = None
+    row_model_id = getattr(source, "model_id", None)
+    if not is_snap and row_model_id:
+        model = db.query(Model).filter(Model.id == int(row_model_id)).first()
     if is_snap and spec.get("_snapshot_model_id"):
         model = db.query(Model).filter(Model.id == int(spec["_snapshot_model_id"])).first()
     if not model:
@@ -432,7 +445,13 @@ def build_clone_payload(
     if gpus:
         gpu_list = [g.strip() for g in gpus.split(",") if g.strip()]
     else:
+        # 降级内容（yaml_content 空/解析失败）时 spec.gpu_count 兜底为 1，
+        # 不能信——用部署行上记录的真实卡数
         need = spec["gpu_count"]
+        if not is_snap and need <= 1:
+            row_gpus = [g for g in (getattr(source, "gpus", "") or "").split(",") if g.strip()]
+            if len(row_gpus) > 1:
+                need = len(row_gpus)
         gpu_list = pick_free_gpus(target_server, need)
     gpus_str = ",".join(str(g) for g in gpu_list)
 

@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
@@ -61,8 +62,31 @@ def _http_get(url: str) -> requests.Response:
     return resp
 
 
+def _github_tree_models() -> list | None:
+    """GitHub git trees API（recursive）一次拿全 models/ 下所有 .yaml 路径。
+
+    比 contents API 快（一次请求），比 jsDelivr data API 新（后者目录缓存常滞后数天，
+    新增 recipe 如 DeepSeek-V4.1-Flash 会漏）。失败返回 None（走 jsDelivr 兜底）。
+    """
+    try:
+        data = _http_get(
+            "https://api.github.com/repos/vllm-project/recipes/git/trees/main?recursive=1"
+        ).json()
+    except Exception as exc:
+        logger.warning("GitHub trees API 失败(%s)，改用 jsDelivr 目录兜底", exc)
+        return None
+    if data.get("truncated"):
+        logger.warning("GitHub trees 截断，改用 jsDelivr 目录兜底")
+        return None
+    paths = [
+        t["path"] for t in (data.get("tree") or [])
+        if str(t.get("path", "")).startswith("models/") and str(t.get("path", "")).endswith(".yaml")
+    ]
+    return paths
+
+
 def _jsdelivr_models_tree() -> list | None:
-    """jsDelivr data API 的 models/ 子树；失败返回 None（走 GitHub 兜底）。"""
+    """jsDelivr data API 的 models/ 子树；失败返回 None（走 GitHub contents 兜底）。"""
     try:
         data = _http_get(RECIPES_SOURCE_API).json()
     except Exception as exc:
@@ -71,6 +95,43 @@ def _jsdelivr_models_tree() -> list | None:
     top = data.get("files") or []
     models_entry = next((item for item in top if item.get("name") == "models" and item.get("type") == "directory"), None)
     return (models_entry or {}).get("files") or []
+
+
+def _catalog_paths() -> list[tuple[str, str]]:
+    """全量 (slug, url) 清单：GitHub trees > jsDelivr 目录树 > GitHub contents 逐目录。
+
+    文件内容始终从 jsDelivr CDN 取（快且国内可达）；仅目录列举优先 GitHub（数据最新）。
+    """
+    # 1) GitHub git trees（最新）
+    gh_paths = _github_tree_models()
+    if gh_paths is not None:
+        targets: list[tuple[str, str]] = []
+        for p in gh_paths:
+            rel = p[len("models/"):]
+            org, _, fname = rel.partition("/")
+            if org and fname:
+                targets.append((_recipe_slug(org, fname), f"{RECIPES_SOURCE}{org}/{fname}"))
+        return targets
+    # 2) jsDelivr 目录树
+    tree = _jsdelivr_models_tree()
+    if tree is not None:
+        targets: list[tuple[str, str]] = []
+        for entry in tree:
+            if entry.get("type") != "directory":
+                continue
+            org = entry["name"]
+            for f in entry.get("files", []):
+                if str(f.get("name", "")).endswith(".yaml"):
+                    slug = _recipe_slug(org, f["name"])
+                    targets.append((slug, f"{RECIPES_SOURCE}{org}/{f['name']}"))
+        return targets
+    # 3) GitHub contents API 兜底（分页取全）
+    targets = []
+    for org in _list_org_dirs():
+        for fname in _list_org_recipe_files(org):
+            slug = _recipe_slug(org, fname)
+            targets.append((slug, f"{RECIPES_SOURCE}{org}/{fname}"))
+    return targets
 
 
 def _list_org_dirs() -> list[str]:
@@ -168,18 +229,8 @@ def refresh_catalog(db: Session, force: bool = False) -> dict[str, Any]:
 
     fetched = 0
     errors: list[str] = []
-    seen_slugs: set[str] = set()
-    targets: list[tuple[str, str]] = []  # (slug, url)
-    for org in _list_org_dirs():
-        try:
-            files = _list_org_recipe_files(org)
-        except Exception as exc:
-            errors.append(f"{org}: {exc}")
-            continue
-        for fname in files:
-            slug = _recipe_slug(org, fname)
-            seen_slugs.add(slug)
-            targets.append((slug, f"{RECIPES_SOURCE}{org}/{fname}"))
+    targets = _catalog_paths()
+    seen_slugs: set[str] = {slug for slug, _ in targets}
 
     # 并发拉全部 YAML（纯 CDN GET，8 并发已够快且不至于触发限流）
     results: dict[str, str] = {}
@@ -251,6 +302,115 @@ def _row_to_brief(row: RecipeCache) -> dict[str, Any]:
     }
 
 
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_THREAD: Optional[threading.Thread] = None
+
+
+def _catalog_is_stale(db: Session) -> bool:
+    newest = db.query(RecipeCache.fetched_at).order_by(RecipeCache.fetched_at.desc()).first()
+    if not newest or not newest[0]:
+        return True
+    return datetime.utcnow() - newest[0] >= CATALOG_TTL
+
+
+def trigger_background_refresh() -> bool:
+    """过期后台刷新（stale-while-revalidate）：已在刷则跳过。
+
+    返回 True 表示本次调用真的启动了刷新线程。
+    刷新线程用独立 session，不阻塞请求；失败只记日志。
+    """
+    global _REFRESH_THREAD
+
+    if _REFRESH_LOCK.locked():
+        return False
+    with _REFRESH_LOCK:
+        if _REFRESH_THREAD and _REFRESH_THREAD.is_alive():
+            return False
+
+        def _worker():
+            from database.models import SessionLocal
+
+            session = SessionLocal()
+            try:
+                result = refresh_catalog(session, force=True)
+                logger.info("recipes 目录后台刷新完成: %s", {k: result.get(k) for k in ("refreshed", "count")})
+            except Exception as exc:
+                logger.warning("recipes 目录后台刷新失败: %s", exc)
+            finally:
+                session.close()
+
+        _REFRESH_THREAD = threading.Thread(target=_worker, daemon=True, name="recipes-refresh")
+        _REFRESH_THREAD.start()
+        return True
+
+
+def _norm_for_search(s: str) -> str:
+    """搜索规范化：去分隔符（-_./ 空格）转小写。'DeepSeek-V4-Flash' → 'deepseekv4flash'。"""
+    return re.sub(r"[-_./\s]+", "", (s or "").lower())
+
+
+def _ngrams(s: str, n: int = 3) -> set[str]:
+    if len(s) < n:
+        return {s} if s else set()
+    return {s[i:i + n] for i in range(len(s) - n + 1)}
+
+
+def _fuzzy_score(needle: str, hay: str) -> float:
+    """n-gram Jaccard 相似度（0~1）。输入均为规范化后的串。"""
+    ng, hg = _ngrams(needle), _ngrams(hay)
+    if not ng or not hg:
+        return 0.0
+    return len(ng & hg) / len(ng | hg)
+
+
+def _prefix_concat_match(needle: str, words: list[str]) -> bool:
+    """needle 能否由若干词的前缀按顺序拼接而成（覆盖缩写：'dsv4flash' = 'ds'+'v4'+'flash'）。"""
+    def backtrack(pos: int, wi: int) -> bool:
+        if pos == len(needle):
+            return True
+        if wi >= len(words):
+            return False
+        word = words[wi]
+        for take in range(min(len(word), len(needle) - pos), 0, -1):
+            if needle[pos:pos + take] == word[:take] and backtrack(pos + take, wi + 1):
+                return True
+        # 跳过当前词不用
+        return backtrack(pos, wi + 1)
+
+    return backtrack(0, 0)
+
+
+def _recipe_matches(brief: dict[str, Any], needle: str) -> bool:
+    """搜索匹配：规范化子串 > 词前缀拼接（缩写）> n-gram 相似度兜底。
+
+    'deepseekv4flash' 命中 'DeepSeek-V4-Flash'（去连字符后子串）；
+    'deepseekv4.1flash' 近似命中（相似度 ~0.69，容忍版本号差一位/少量拼写差）；
+    'dsv4flash' 经词前缀拼接命中。
+    """
+    if not needle:
+        return True
+    title = brief.get("title") or ""
+    slug = brief.get("slug") or ""
+    provider = brief.get("provider") or ""
+    fields = [
+        _norm_for_search(title),
+        _norm_for_search(slug),
+        _norm_for_search(provider),
+    ]
+    # 1) 规范化子串（去连字符/点后直接命中）
+    if any(needle in f for f in fields):
+        return True
+    # 2) 词前缀拼接：slug/title 按分隔符分词，needle 是词前缀序列的拼接（缩写）
+    words = [_norm_for_search(w) for w in re.split(r"[-_./\s]+", f"{slug} {title}") if w]
+    if len(words) >= 2 and _prefix_concat_match(needle, words):
+        return True
+    # 3) 相似度兜底：输入足够长（>=6 字符）时，n-gram 重叠够高即命中
+    if len(needle) < 6:
+        return False
+    best = max((_fuzzy_score(needle, f) for f in fields), default=0.0)
+    return best >= 0.55
+
+
 def list_recipes(
     db: Session,
     provider: Optional[str] = None,
@@ -270,6 +430,9 @@ def list_recipes(
             refresh_catalog(db, force=True)
         except Exception as exc:
             return {"recipes": [], "error": f"目录为空且拉取失败: {exc}"}
+    elif _catalog_is_stale(db):
+        # 过期：先返回旧缓存，后台静默刷新（下次访问可见新方案）
+        trigger_background_refresh()
 
     query = db.query(RecipeCache)
     if provider:
@@ -279,13 +442,8 @@ def list_recipes(
     if task:
         briefs = [b for b in briefs if task in (b.get("tasks") or [])]
     if search:
-        needle = search.lower()
-        briefs = [
-            b for b in briefs
-            if needle in (b.get("title") or "").lower()
-            or needle in (b.get("slug") or "").lower()
-            or needle in (b.get("provider") or "").lower()
-        ]
+        needle = _norm_for_search(search)
+        briefs = [b for b in briefs if _recipe_matches(b, needle)]
     return {
         "recipes": briefs,
         "providers": sorted({b["provider"] for b in briefs if b.get("provider")}),
@@ -325,6 +483,53 @@ def _model_source_for(model_id: str) -> dict[str, str]:
         "url": f"https://www.modelscope.cn/models/{mid}",
         "note": "ModelScope 同名仓库不存在时可在下载时改用 hf-mirror",
     }
+
+
+def _version_tuple(v: str | None) -> tuple:
+    """'v0.30.0'/'0.30' → (0,30,0)；非版本串（'nightly'/'latest'）→ 无穷大（视为最新）。"""
+    s = str(v or "").strip().lstrip("vV")
+    if not s or not re.match(r"^\d+(\.\d+)*", s):
+        return (float("inf"),)
+    return tuple(int(p) for p in re.match(r"^\d+(\.\d+)*", s).group(0).split("."))
+
+
+def _local_image_alternatives(db: Session, server_id: int, min_vllm_version: str | None) -> list[dict[str, Any]]:
+    """目标机上满足最低 vLLM 版本、且已实际存在的 vllm-openai 镜像备选。
+
+    从镜像分布（ImageLocation，discovered/登记过）中选 image_ref_key 归一后为
+    vllm/vllm-openai:<tag> 的项；tag 版本 >= min_vllm_version 才可选。
+    返回按版本降序（新在前）。
+    """
+    from database.models import ImageLocation, ImageVersion
+    from services.deploy_service import image_ref_key
+
+    rows = (
+        db.query(ImageLocation, ImageVersion)
+        .join(ImageVersion, ImageVersion.id == ImageLocation.image_id)
+        .filter(ImageLocation.server_id == int(server_id))
+        .all()
+    )
+    min_vt = _version_tuple(min_vllm_version)
+    seen: dict[str, dict[str, Any]] = {}
+    for loc, img in rows:
+        key = image_ref_key(loc.image_ref or img.image_url or "")
+        if not key.startswith("vllm/vllm-openai:"):
+            continue
+        tag = key.split(":", 1)[1]
+        vt = _version_tuple(tag)
+        if vt < min_vt:
+            continue
+        if key in seen:
+            continue
+        seen[key] = {
+            "image": img.image_url or loc.image_ref,
+            "tag": tag,
+            "image_id": img.id,
+            "satisfies_min_version": True,
+            "note": "本机已有，无需拉取",
+        }
+    out = sorted(seen.values(), key=lambda x: _version_tuple(x["tag"]), reverse=True)
+    return out
 
 
 def build_deploy_suggestion(
@@ -406,6 +611,24 @@ def build_deploy_suggestion(
 
     model_name = (chosen.get("model_id") or model_info.get("model_id") or "").rsplit("/", 1)[-1]
 
+    # 本机已有的可用镜像备选（满足 min_vllm_version；默认镜像不在其中时置于提示）
+    min_vllm_version = model_info.get("min_vllm_version")
+    local_alts = _local_image_alternatives(db, server.id, min_vllm_version)
+    image_warnings: list[str] = []
+    from services.image_location_service import server_has_image
+    default_on_server = server_has_image(db, server.id, image_ref) is not None
+    if not default_on_server:
+        if local_alts:
+            image_warnings.append(
+                f"默认镜像 {image_ref} 在 {server.name} 上不存在；下方本机镜像已按版本过滤（>= vLLM {min_vllm_version}），"
+                "可直接切换使用，无需拉取。"
+            )
+        else:
+            image_warnings.append(
+                f"默认镜像 {image_ref} 在 {server.name} 上不存在，且本机没有满足 vLLM >= {min_vllm_version} 的 "
+                "vllm-openai 镜像；请先经「下载管理」拉取镜像或换服务器。"
+            )
+
     return {
         "slug": slug,
         "server_id": server.id,
@@ -418,6 +641,9 @@ def build_deploy_suggestion(
         "precision": chosen.get("precision"),
         "image": image_ref,
         "image_tag": image_tag,
+        "image_on_server": default_on_server,
+        "local_image_alternatives": local_alts,
+        "image_warnings": image_warnings,
         "model_source": _model_source_for(chosen.get("model_id") or model_info.get("model_id") or ""),
         "model_name": model_name,
         "cards": cards,
@@ -435,5 +661,5 @@ def build_deploy_suggestion(
         "compatible_strategies": recipe.get("compatible_strategies") or [],
         "hardware_gaps": hardware_gaps,
         "context_length": model_info.get("context_length"),
-        "min_vllm_version": model_info.get("min_vllm_version"),
+        "min_vllm_version": min_vllm_version,
     }

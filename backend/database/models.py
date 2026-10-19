@@ -135,6 +135,42 @@ class Deployment(Base):
     missing_count = Column(Integer, default=0)
 
 
+class StandardProfile(Base):
+    """标准方案档案：以 (模型, 机型, 镜像) 为唯一键的部署参数真值。
+
+    项目初衷：不熟悉部署的人只选模型即可部署稳定服务。
+    - 参数来自成功部署的自动沉淀（sediment）或人工维护（manual）
+    - success_count > 0 或 is_locked 视为「已验证」，可供标准部署一键使用
+    - 纯规则推导（source=derived）不落库即用，需一次成功部署转正
+    """
+
+    __tablename__ = "standard_profiles"
+    __table_args__ = (
+        UniqueConstraint("model_id", "gpu_type", "image_key", name="uq_profile_3d"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    model_id = Column(Integer, nullable=False, index=True)
+    gpu_type = Column(String(50), nullable=False)              # 机型短名：A800 / L20 / 4090D
+    image_ref = Column(String(500), nullable=False)            # 完整镜像引用（含 registry 前缀）
+    image_key = Column(String(300), nullable=False)            # image_ref_key() 归一化键
+    template_name = Column(String(100), nullable=True)
+    service_type = Column(String(20), default="chat")
+    gpu_count = Column(Integer, default=1)                     # tensor parallel 卡数（按机型）
+    vllm_command = Column(Text, nullable=True)                 # JSON: 真实 vLLM 启动参数
+    vllm_flags = Column(Text, nullable=True)                   # JSON: tensor_parallel/max_model_len/...
+    extra_env = Column(Text, nullable=True)                    # JSON: 容器 env（同快照过滤口径）
+    extra_volumes = Column(Text, nullable=True)                # JSON: 额外挂载
+    is_vllm_serve_style = Column(Integer, default=0)           # 1 = 镜像 ENTRYPOINT 是 ["vllm","serve"]
+    base_port = Column(Integer, default=34001)                 # 端口分配基准
+    is_locked = Column(Integer, default=0)                     # 人工锁定后 sediment 只加计数不改参数
+    source = Column(String(20), default="sediment")            # sediment | manual | recipe_adapted
+    success_count = Column(Integer, default=0)
+    last_success_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class DeploymentSnapshot(Base):
     """部署方案库：部署删除时自动落库，也可手动保存；可一键实例化到其他服务器/GPU。"""
 
@@ -160,6 +196,7 @@ class DeploymentSnapshot(Base):
     source_service_name = Column(String(200), nullable=True)
     source_server_id = Column(Integer, nullable=True)
     yaml_content = Column(Text, nullable=True)                # 完整 docker inspect JSON（兜底）
+    content_fingerprint = Column(String(64), nullable=True, index=True)  # 内容指纹：同部署方式去重
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -453,6 +490,22 @@ def init_db():
             except Exception:
                 pass  # 列已存在
 
+        # deployment_snapshots 新增列：内容指纹（同一部署方式去重的依据）
+        try:
+            conn.execute(text("ALTER TABLE deployment_snapshots ADD COLUMN content_fingerprint VARCHAR(64)"))
+            conn.commit()
+            logger.info("添加列 deployment_snapshots.content_fingerprint")
+        except Exception:
+            pass  # 列已存在
+        try:
+            conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_deployment_snapshots_content_fingerprint "
+                "ON deployment_snapshots(content_fingerprint)"
+            ))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+
         # deployments 新增列：自动清理用的连续缺失计数
         try:
             conn.execute(text("ALTER TABLE deployments ADD COLUMN missing_count INTEGER DEFAULT 0"))
@@ -512,6 +565,17 @@ def init_db():
             conn.commit()
         except Exception as e:
             logger.warning(f"创建 uq_recipe_cache_slug 失败（可能已存在）: {e}")
+            conn.rollback()
+
+        # StandardProfile 复合唯一：同一 (model, gpu_type, image) 只允许一条
+        try:
+            conn.execute(text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_profile_3d "
+                "ON standard_profiles(model_id, gpu_type, image_key)"
+            ))
+            conn.commit()
+        except Exception as e:
+            logger.warning(f"创建 uq_profile_3d 失败（可能已存在）: {e}")
             conn.rollback()
 
         # DownloadTask 无唯一约束（允许多条历史 done/canceled），无需索引迁移
@@ -588,3 +652,41 @@ def init_db():
             conn.commit()
         except Exception:
             conn.rollback()
+
+    # 方案库去重：回填历史行内容指纹 + 合并同部署方式的重复方案（幂等，二次启动无重复即空跑）
+    try:
+        from services.deployment_snapshot_service import (
+            backfill_fingerprints, merge_duplicate_snapshots,
+        )
+        session = SessionLocal()
+        try:
+            patched = backfill_fingerprints(session)
+            merged = merge_duplicate_snapshots(session)
+            if patched or merged.get("deleted_rows"):
+                logger.info(
+                    "方案库启动去重完成: 补算指纹 %s 条, 合并 %s 组/删 %s 行, 剩余 %s 条",
+                    patched, merged.get("merged_groups", 0),
+                    merged.get("deleted_rows", 0), merged.get("final_count"),
+                )
+        finally:
+            session.close()
+    except Exception as exc:
+        logger.warning("方案库启动去重失败（不阻断启动）: %s", exc)
+
+    # 存量快照回填 StandardProfile：按 (model, gpu_type, image) 分组，
+    # 每组取最新快照参数建档案，success_count 取组内快照数（都是历史成功部署的证据）。
+    # 幂等：已有同键档案则跳过；gpu_type 未知（源服务器已删）的快照丢弃。
+    try:
+        session = SessionLocal()
+        try:
+            from services.standard_profile_service import backfill_from_snapshots
+            result = backfill_from_snapshots(session)
+            if result.get("created"):
+                logger.info(
+                    "标准方案存量回填完成: 新建 %s 条档案, 跳过 %s 组（已存在）, 丢弃 %s 组（机型未知）",
+                    result["created"], result.get("skipped", 0), result.get("dropped", 0),
+                )
+        finally:
+            session.close()
+    except Exception as exc:
+        logger.warning("标准方案存量回填失败（不阻断启动）: %s", exc)

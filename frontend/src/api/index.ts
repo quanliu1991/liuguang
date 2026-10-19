@@ -158,6 +158,106 @@ export const previewDeployFromPlan = (id: number, req: DeployPlanRequest) =>
 export const deployFromPlan = (id: number, req: DeployPlanRequest) =>
   API.post<Deployment>(`/deployment-snapshots/${id}/deploy`, req);
 
+// 标准方案（StandardProfile：模型×机型×镜像 → 验证过的部署参数）
+export interface StandardProfile {
+  id: number;
+  model_id: number;
+  model_name: string;
+  gpu_type: string;
+  image_ref: string;
+  image_key: string;
+  template_name: string;
+  service_type: string;
+  gpu_count: number;
+  vllm_command: string[];
+  vllm_flags: Record<string, unknown>;
+  extra_env: Record<string, unknown>;
+  extra_volumes: string[];
+  is_vllm_serve_style: boolean;
+  base_port: number;
+  is_locked: boolean;
+  source: string;
+  success_count: number;
+  last_success_at: string | null;
+  verified: boolean;
+  created_at: string | null;
+  updated_at: string | null;
+}
+export interface MountCheck {
+  source: string;
+  target: string;
+  kind: 'model' | 'key_dir' | 'extra';
+  exists: boolean;
+}
+export interface CommandPreview {
+  docker_run: string;
+  yaml_content: string;
+  mounts: MountCheck[];
+  gpu_mode: string;
+  warnings: string[];
+  service_name: string;
+  port: number;
+  gpus: string;
+  error?: string;
+}
+export interface StandardDeployPreview {
+  profile_id: number;
+  model_name: string;
+  gpu_type: string;
+  image: string;
+  template_name: string;
+  service_type: string;
+  gpu_count: number;
+  gpus: string;
+  port: number;
+  service_name: string;
+  target_server: { id: number; name: string; ip: string };
+  resolved_from: string;
+  success_count: number | undefined;
+  verified: boolean | undefined;
+  vllm_command: string[];
+  docker_run?: string;
+  yaml_content?: string;
+  mounts?: MountCheck[];
+  mount_warnings?: string[];
+  gpu_mode?: string;
+  command_error?: string;
+}
+export interface StandardDeployRequest {
+  model_id: number;
+  profile_id?: number;
+  gpu_type?: string;
+  target_server_id?: number;
+  service_name?: string;
+  preview_only?: boolean;
+}
+export interface RecommendResult {
+  found: boolean;
+  needs_verification?: boolean;
+  hint?: string;
+  profile?: StandardProfile;
+}
+export const listStandardProfiles = (params?: { model_id?: number; gpu_type?: string }) =>
+  API.get<StandardProfile[]>('/standard-profiles', { params });
+export const getStandardProfile = (id: number) => API.get<StandardProfile>(`/standard-profiles/${id}`);
+export const updateStandardProfile = (id: number, data: Partial<StandardProfile>) =>
+  API.put<StandardProfile>(`/standard-profiles/${id}`, data);
+export const lockStandardProfile = (id: number) =>
+  API.post<StandardProfile>(`/standard-profiles/${id}/lock`);
+export const unlockStandardProfile = (id: number) =>
+  API.post<StandardProfile>(`/standard-profiles/${id}/unlock`);
+export const deleteStandardProfile = (id: number) => API.delete(`/standard-profiles/${id}`);
+export const recommendStandardProfile = (modelId: number) =>
+  API.get<RecommendResult>(`/standard-profiles-recommend/${modelId}`);
+export const previewStandardDeploy = (req: StandardDeployRequest) =>
+  API.post<{ preview: StandardDeployPreview }>('/standard-deploy', { ...req, preview_only: true });
+export const standardDeploy = (req: StandardDeployRequest) =>
+  API.post<{ deployment: Deployment; preview: StandardDeployPreview }>('/standard-deploy', req);
+export const profileCommandPreview = (
+  profileId: number,
+  req: { target_server_id?: number; gpus?: string; port?: number; service_name?: string; check_mounts?: boolean } = {},
+) => API.post<CommandPreview>(`/standard-profiles/${profileId}/command-preview`, req);
+
 // v0.0.3 new deployment APIs
 export const getDeploymentCurl = (id: number) => API.get(`/deployments/${id}/curl`);
 export const triggerHealthCheck = (id: number) => API.post(`/deployments/${id}/health-check`);
@@ -232,6 +332,9 @@ export interface RecipeSuggestion {
   precision?: string;
   image: string;
   image_tag: string;
+  image_on_server?: boolean;
+  local_image_alternatives?: { image: string; tag: string; image_id?: number; satisfies_min_version?: boolean; note?: string }[];
+  image_warnings?: string[];
   model_source: { hub: string; repo_id: string; url: string; note?: string };
   model_name: string;
   cards?: number | null;

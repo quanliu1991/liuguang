@@ -9,9 +9,10 @@ const SIDEBAR_WIDTH = 260;
 
 const PAGE_TITLES: Record<string, string> = {
   '/dashboard': '流光',
-  '/deploy': '创建部署 · 流光',
+  '/deploy': '标准部署 · 流光',
+  '/deploy-advanced': '高级部署 · 流光',
   '/status': '部署列表 · 流光',
-  '/plans': '部署方案 · 流光',
+  '/plans': '标准方案 · 流光',
   '/servers': '服务器 · 流光',
   '/models': '模型 · 流光',
   '/images': '镜像版本 · 流光',

@@ -3,9 +3,10 @@ import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ConfigProvider, theme } from 'antd';
 import { getTheme, subscribeTheme, type ThemeMode } from './theme';
 import Layout from './components/Layout';
+import StandardDeployPage from './pages/StandardDeployPage';
+import StandardProfilesPage from './pages/StandardProfilesPage';
 import DeployFormPage from './pages/DeployFormPage';
 import DeployListPage from './pages/DeployListPage';
-import DeploymentPlansPage from './pages/DeploymentPlansPage';
 import RecipesPage from './pages/RecipesPage';
 import StatusPage from './pages/StatusPage';
 import ServerPage from './pages/ServerPage';
@@ -121,9 +122,10 @@ function App() {
           <Route path="/" element={<Layout />}>
             <Route index element={<Navigate to="/dashboard" replace />} />
             <Route path="dashboard" element={<StatusPage />} />
-            <Route path="deploy" element={<DeployFormPage />} />
+            <Route path="deploy" element={<StandardDeployPage />} />
+            <Route path="deploy-advanced" element={<DeployFormPage />} />
             <Route path="status" element={<DeployListPage />} />
-            <Route path="plans" element={<DeploymentPlansPage />} />
+            <Route path="plans" element={<StandardProfilesPage />} />
             <Route path="recipes" element={<RecipesPage />} />
             <Route path="servers" element={<ServerPage />} />
             <Route path="models" element={<ModelPage />} />

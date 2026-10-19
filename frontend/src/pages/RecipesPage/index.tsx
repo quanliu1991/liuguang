@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { motion } from 'framer-motion';
-import { Alert, Button, Card, Drawer, Input, message, Modal, Select, Space, Tag } from 'antd';
+import { Alert, Button, Card, Drawer, Input, InputNumber, message, Modal, Select, Space, Tag, Tooltip } from 'antd';
 import {
   BookOpen,
   CheckCircle,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Rocket,
   Search,
+  Settings2,
   Sparkles,
   AlertCircle,
   ExternalLink,
@@ -25,10 +26,18 @@ import {
 } from '../../api';
 import type { Model, Server as ServerType } from '../../types';
 import DownloadTaskPanel, { ModelDownloadButton } from '../../components/DownloadTaskPanel';
+import DeploymentProgressModal from '../../components/DeploymentProgressModal';
+import { useNavigate } from 'react-router-dom';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { quoteAgentFormDraft } from '../../components/agent/useAgentPageContext';
 
 const { Option } = Select;
+const { TextArea } = Input;
+
+// 特性下拉的内联提示（勾选前就能看到代价）
+const FEATURE_HINTS: Record<string, string> = {
+  spec_decoding: '投机解码：主机内存每卡 +10GB 级',
+};
 
 const RecipesPage: React.FC = () => {
   const [recipes, setRecipes] = useState<RecipeBrief[]>([]);
@@ -55,6 +64,19 @@ const RecipesPage: React.FC = () => {
   const [wizardFeatures, setWizardFeatures] = useState<string[]>([]);
   const [models, setModels] = useState<Model[]>([]);
   const [deploying, setDeploying] = useState(false);
+  const [wizardImage, setWizardImage] = useState<string>('');
+  // 高级配置（手动模式）：空值 = 跟随建议
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [wizardCards, setWizardCards] = useState<number | null>(null);
+  const [wizardGpus, setWizardGpus] = useState<string>('');      // 空 = 自动 0..N-1
+  const [wizardPort, setWizardPort] = useState<number | null>(null); // 空 = 随机分配
+  const [wizardArgs, setWizardArgs] = useState<string>('');       // 空 = 建议 vllm_args
+  const [wizardServiceName, setWizardServiceName] = useState<string>('');
+  // 部署进度弹窗（验证部署 → 标准方案沉淀）
+  const [progressDeployId, setProgressDeployId] = useState<number | undefined>();
+  const [progressOpen, setProgressOpen] = useState(false);
+
+  const navigate = useNavigate();
 
   const openAgentPanel = useAgentPanelStore((s) => s.setOpen);
 
@@ -104,6 +126,7 @@ const RecipesPage: React.FC = () => {
     setWizardVariant('default');
     setWizardFeatures([]);
     setWizardServerId(undefined);
+    setAdvancedOpen(false);
   };
 
   const loadSuggestion = useCallback(
@@ -115,6 +138,19 @@ const RecipesPage: React.FC = () => {
           features: features.join(',') || undefined,
         });
         setSuggestion(resp.data);
+        // 默认镜像不在目标机且本机有更高版本备选时，自动切到最新可用备选
+        const alts = resp.data.local_image_alternatives || [];
+        if (!resp.data.image_on_server && alts.length > 0) {
+          setWizardImage(alts[0].image);
+        } else {
+          setWizardImage(resp.data.image);
+        }
+        // 手动值跟随建议重置（服务器/变体变了，旧覆盖无意义）
+        setWizardCards(resp.data.cards || null);
+        setWizardGpus('');
+        setWizardPort(null);
+        setWizardArgs((resp.data.vllm_args || []).join(' '));
+        setWizardServiceName(`${(resp.data.model_name || 'model').toLowerCase().replace(/[^a-z0-9]/g, '')}-recipe`);
       } catch (err: any) {
         message.error(err?.response?.data?.detail || '建议计算失败');
       } finally {
@@ -147,16 +183,28 @@ const RecipesPage: React.FC = () => {
     }
     const server = servers.find((s) => s.id === wizardServerId);
     if (!server) return;
-    const cards = suggestion.cards || 1;
-    const gpus = Array.from({ length: cards }, (_, i) => i).join(',');
-    const port = 34000 + Math.floor(Math.random() * 500);
+    const cards = wizardCards ?? suggestion.cards ?? 1;
+    // GPU 序号：手动填写优先；否则自动 0..N-1
+    const gpus = (wizardGpus || '').trim()
+      || Array.from({ length: cards }, (_, i) => i).join(',');
+    const gpuCount = gpus.split(',').filter(Boolean).length;
+    if (gpuCount !== cards) {
+      message.warning(`卡数(${cards})与 GPU 序号数量(${gpuCount})不一致，请检查高级配置`);
+      return;
+    }
+    const port = wizardPort || 34000 + Math.floor(Math.random() * 500);
+    // vLLM 参数：手动编辑优先
+    const args = (wizardArgs || '').trim()
+      ? wizardArgs.trim().split(/\s+/).filter(Boolean)
+      : suggestion.vllm_args;
     setDeploying(true);
     try {
-      await createDeployment({
-        service_name: `${suggestion.model_name.toLowerCase().replace(/[^a-z0-9]/g, '')}-recipe`,
+      const res = await createDeployment({
+        service_name: (wizardServiceName || '').trim()
+          || `${suggestion.model_name.toLowerCase().replace(/[^a-z0-9]/g, '')}-recipe`,
         server_id: wizardServerId,
         model_id: model.id,
-        image: suggestion.image,
+        image: wizardImage || suggestion.image,
         port,
         gpus,
         template_name: 'vllm-chat',
@@ -166,13 +214,16 @@ const RecipesPage: React.FC = () => {
             `/workspace/${suggestion.model_name}`,
             '--served-model-name',
             suggestion.model_name,
-            ...suggestion.vllm_args.filter((a) => !a.startsWith('--tensor-parallel-size')),
+            ...args.filter((a) => !a.startsWith('--tensor-parallel-size')),
             `--tensor-parallel-size=${cards}`,
           ],
           is_vllm_serve_style: true,
         },
       });
-      message.success('部署已创建，正在执行；请到部署列表查看进度');
+      // 关闭向导，弹出部署进度；成功后提示沉淀结果并引导去标准部署
+      setWizardOpen(false);
+      setProgressDeployId(res.data?.id);
+      setProgressOpen(true);
     } catch (err: any) {
       message.error(err?.response?.data?.detail || '部署失败');
     } finally {
@@ -192,8 +243,12 @@ const RecipesPage: React.FC = () => {
       server_name: suggestion.server_name,
       variant: suggestion.variant,
       features: suggestion.selected_features,
-      suggested_cards: suggestion.cards,
-      suggested_image: suggestion.image,
+      suggested_cards: wizardCards ?? suggestion.cards,
+      suggested_image: wizardImage || suggestion.image,
+      image_switched: (wizardImage || suggestion.image) !== suggestion.image,
+      vllm_args: (wizardArgs || '').trim() ? wizardArgs.trim() : suggestion.vllm_args.join(' '),
+      custom_gpus: (wizardGpus || '').trim() || undefined,
+      custom_port: wizardPort || undefined,
       model_name: suggestion.model_name,
       model_source_repo: suggestion.model_source.repo_id,
       hardware_gaps: suggestion.hardware_gaps,
@@ -218,7 +273,7 @@ const RecipesPage: React.FC = () => {
               部署方案市场
             </h1>
             <p className="text-sm" style={{ color: 'var(--text-secondary)' }}>
-              来自 recipes.vllm.ai 的官方部署方案，一键适配到自有服务器
+              新模型引入入口：官方 recipe 适配验证，部署成功后自动沉淀为标准方案
             </p>
           </div>
         </div>
@@ -453,11 +508,22 @@ const RecipesPage: React.FC = () => {
                     onChange={setWizardFeatures}
                   >
                     {(suggestion?.available_features || []).map((f) => (
-                      <Option key={f} value={f}>
+                      <Option key={f} value={f} title={FEATURE_HINTS[f] || undefined}>
                         {f}
+                        {FEATURE_HINTS[f] ? <span className="ml-1 text-[10px]" style={{ color: 'var(--text-secondary)' }}>（{FEATURE_HINTS[f]}）</span> : null}
                       </Option>
                     ))}
                   </Select>
+                  {wizardFeatures.includes('spec_decoding') && (
+                    <Alert
+                      type="warning"
+                      showIcon
+                      icon={<AlertCircle size={14} />}
+                      className="mt-1"
+                      message="投机解码内存提示"
+                      description="投机解码的主机侧缓存（Engram 表）每张卡可达 10GB+，多卡张量并行时合计可打爆宿主机内存（容器会被 OOM Killer 杀掉，日志只显示 EngineCore 初始化失败）。宿主机内存不足时请勿勾选。"
+                    />
+                  )}
                 </div>
               </div>
 
@@ -477,18 +543,58 @@ const RecipesPage: React.FC = () => {
                     />
                   )}
                   <div className="rounded-lg border border-[var(--border)] p-3 flex flex-col gap-2 text-xs">
-                    <div className="flex justify-between">
-                      <span style={{ color: 'var(--text-secondary)' }}>推荐卡数</span>
-                      <span>
-                        {suggestion.cards ?? '未知'} <span style={{ color: 'var(--text-secondary)' }}>({suggestion.cards_basis})</span>
+                    <div className="flex justify-between items-center gap-2">
+                      <span style={{ color: 'var(--text-secondary)' }}>张数（含换算依据）</span>
+                      <span className="flex items-center gap-2">
+                        <InputNumber
+                          size="small"
+                          min={1}
+                          max={16}
+                          value={wizardCards ?? suggestion.cards ?? 1}
+                          onChange={(v) => setWizardCards(v ?? null)}
+                          className="!w-16"
+                        />
+                        <span className="text-[10px] truncate" style={{ color: 'var(--text-secondary)' }} title={suggestion.cards_basis}>
+                          {suggestion.cards_basis}
+                        </span>
                       </span>
                     </div>
-                    <div className="flex justify-between gap-4">
-                      <span style={{ color: 'var(--text-secondary)' }}>镜像</span>
-                      <span className="truncate" title={suggestion.image}>
-                        {suggestion.image}
-                      </span>
+                    <div className="flex flex-col gap-1">
+                      <div className="flex justify-between">
+                        <span style={{ color: 'var(--text-secondary)' }}>镜像</span>
+                        <span className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                          需 vLLM ≥ {suggestion.min_vllm_version || '?'}，可切换到本机已有镜像
+                        </span>
+                      </div>
+                      <Select
+                        className="w-full"
+                        value={wizardImage || suggestion.image}
+                        onChange={setWizardImage}
+                        showSearch
+                        optionFilterProp="children"
+                      >
+                        <Option value={suggestion.image}>
+                          {suggestion.image}
+                          {suggestion.image_on_server ? ' （本机已有）' : ' （默认，本机未检出）'}
+                        </Option>
+                        {(suggestion.local_image_alternatives || [])
+                          .filter((a) => a.image !== suggestion.image)
+                          .map((a) => (
+                            <Option key={a.image} value={a.image} title={a.image}>
+                              {a.image} （本机已有，满足版本）
+                            </Option>
+                          ))}
+                      </Select>
                     </div>
+                    {(suggestion.image_warnings || []).length > 0 && (
+                      <Alert
+                        type={suggestion.image_on_server || (suggestion.local_image_alternatives || []).length > 0 ? 'info' : 'warning'}
+                        showIcon
+                        icon={<AlertCircle size={14} />}
+                        message="镜像提示"
+                        description={suggestion.image_warnings!.join('；')}
+                      />
+                    )}
                     <div className="flex justify-between gap-4">
                       <span style={{ color: 'var(--text-secondary)' }}>模型</span>
                       <span>
@@ -504,11 +610,74 @@ const RecipesPage: React.FC = () => {
                       </span>
                     </div>
                     <div>
-                      <span style={{ color: 'var(--text-secondary)' }}>vLLM 参数</span>
-                      <code className="block mt-1 p-2 rounded bg-[var(--hover)] break-all">
-                        vllm serve /workspace/{suggestion.model_name} {suggestion.vllm_args.join(' ')}
-                      </code>
+                      <div className="flex items-center justify-between">
+                        <span style={{ color: 'var(--text-secondary)' }}>vLLM 参数（可编辑）</span>
+                        <span className="text-[10px]" style={{ color: 'var(--text-secondary)' }}>来自 recipe 建议，可直接修改</span>
+                      </div>
+                      <TextArea
+                        className="mt-1"
+                        rows={4}
+                        value={wizardArgs}
+                        onChange={(e) => setWizardArgs(e.target.value)}
+                        style={{ fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace', fontSize: 11 }}
+                      />
+                      <div className="mt-1 text-[10px]" style={{ color: 'var(--text-secondary)' }}>
+                        完整命令：<code>vllm serve /workspace/{suggestion.model_name} {wizardArgs} --tensor-parallel-size={wizardCards ?? suggestion.cards ?? 1}</code>
+                      </div>
                     </div>
+                  </div>
+
+                  {/* 高级配置：GPU 序号 / 端口 / 服务名 */}
+                  <div className="rounded-lg border border-[var(--border)]">
+                    <button
+                      type="button"
+                      className="w-full flex items-center justify-between px-3 py-2 text-xs"
+                      style={{ color: 'var(--text-secondary)' }}
+                      onClick={() => setAdvancedOpen(!advancedOpen)}
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        <Settings2 size={13} /> 高级配置（GPU 序号 / 端口 / 服务名）
+                      </span>
+                      <span>{advancedOpen ? '收起' : '展开'}</span>
+                    </button>
+                    {advancedOpen && (
+                      <div className="px-3 pb-3 flex flex-col gap-3 text-xs">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block mb-1" style={{ color: 'var(--text-secondary)' }}>GPU 序号</label>
+                            <Input
+                              size="small"
+                              placeholder={Array.from({ length: wizardCards ?? suggestion.cards ?? 1 }, (_, i) => i).join(',')}
+                              value={wizardGpus}
+                              onChange={(e) => setWizardGpus(e.target.value)}
+                            />
+                            <div className="mt-1 text-[10px]" style={{ color: 'var(--text-secondary)' }}>如 0,1,2,3；空=自动</div>
+                          </div>
+                          <div>
+                            <label className="block mb-1" style={{ color: 'var(--text-secondary)' }}>端口</label>
+                            <InputNumber
+                              size="small"
+                              className="w-full"
+                              min={1024}
+                              max={65535}
+                              placeholder="自动随机"
+                              value={wizardPort}
+                              onChange={(v) => setWizardPort(v ?? null)}
+                            />
+                            <div className="mt-1 text-[10px]" style={{ color: 'var(--text-secondary)' }}>空=34000-34499 随机</div>
+                          </div>
+                          <div>
+                            <label className="block mb-1" style={{ color: 'var(--text-secondary)' }}>服务名</label>
+                            <Input
+                              size="small"
+                              value={wizardServiceName}
+                              onChange={(e) => setWizardServiceName(e.target.value)}
+                            />
+                            <div className="mt-1 text-[10px]" style={{ color: 'var(--text-secondary)' }}>容器名，全局唯一</div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="flex items-center gap-2 text-xs">
@@ -527,15 +696,17 @@ const RecipesPage: React.FC = () => {
                     <Button icon={<Sparkles size={14} />} onClick={handleAgentAdapt} disabled={!modelRegistered}>
                       AI 适配部署
                     </Button>
-                    <Button
-                      type="primary"
-                      icon={<Rocket size={14} />}
-                      loading={deploying}
-                      disabled={!modelRegistered || !suggestion.cards}
-                      onClick={handleDirectDeploy}
-                    >
-                      直接部署
-                    </Button>
+                    <Tooltip title="部署验证成功后，参数自动沉淀为标准方案；之后在「标准部署」页可一键部署">
+                      <Button
+                        type="primary"
+                        icon={<Rocket size={14} />}
+                        loading={deploying}
+                        disabled={!modelRegistered || !(wizardCards ?? suggestion.cards)}
+                        onClick={handleDirectDeploy}
+                      >
+                        验证部署（转标准方案）
+                      </Button>
+                    </Tooltip>
                   </div>
                   {!modelRegistered && (
                     <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
@@ -550,6 +721,21 @@ const RecipesPage: React.FC = () => {
           )}
         </div>
       </Modal>
+
+      {/* 部署进度弹窗：验证部署全程可视，成功后引导去标准部署 */}
+      <DeploymentProgressModal
+        open={progressOpen}
+        deployId={progressDeployId}
+        title="验证部署进度"
+        doneHint={(
+          <span>
+            部署参数已自动沉淀为标准方案（模型 × 显卡 × 镜像），后续可在
+            <a className="mx-1 underline" onClick={() => navigate('/deploy')} style={{ cursor: 'pointer' }}>标准部署</a>
+            页一键部署。
+          </span>
+        )}
+        onClose={() => setProgressOpen(false)}
+      />
     </motion.div>
   );
 };

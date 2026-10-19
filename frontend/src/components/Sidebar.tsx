@@ -30,7 +30,7 @@ type NavItem = {
 };
 
 const primaryItems: NavItem[] = [
-  { key: '/deploy', icon: Rocket, label: '创建部署' },
+  { key: '/deploy', icon: Rocket, label: '标准部署' },
   { key: '/status', icon: ListChecks, label: '部署列表' },
   { key: '/twin', icon: Cpu, label: '算力孪生' },
 ];
@@ -38,11 +38,12 @@ const primaryItems: NavItem[] = [
 const resourceItems: NavItem[] = [
   { key: '/servers', icon: Server, label: '服务器' },
   { key: '/models', icon: Brain, label: '模型' },
-  { key: '/plans', icon: BookMarked, label: '部署方案' },
+  { key: '/plans', icon: BookMarked, label: '标准方案' },
   { key: '/recipes', icon: BookOpen, label: '方案市场' },
 ];
 
 const moreItems: NavItem[] = [
+  { key: '/deploy-advanced', icon: Rocket, label: '高级部署' },
   { key: '/images', icon: Network, label: '镜像版本' },
   { key: '/code-audit', icon: ShieldCheck, label: '代码审计' },
 ];

@@ -429,41 +429,15 @@ def _run_deployment_impl(
                         "extra_env_list": [],
             }
             # extra_env 中带 vllm_command / is_vllm_serve_style / source_model_path 等时优先使用
-            # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot 组装的 payload）
+            # （来自 prepare_clone_deployment / prepare_deploy_from_snapshot / 标准方案部署组装的 payload）
             if extra_env and isinstance(extra_env, dict):
-                vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
-                iss = extra_env.pop("is_vllm_serve_style", None)
-                # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
-                # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
-                src_model_path = extra_env.pop("source_model_path", None) or ""
-                extra_vol = extra_env.pop("extra_volumes", None) or []
-                if isinstance(extra_vol, list):
-                    params["extra_volumes"] = [str(v) for v in extra_vol if v]
-                # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
-                # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
-                template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
-                                          "GPU_MEMORY_UTILIZATION", "MAX_MODEL_LEN",
-                                          "DTYPE", "ENFORCE_EAGER", "VLLM_API_KEY",
-                                          # 内部透传字段（非真实容器 env）
-                                          "vllm_command", "is_vllm_serve_style",
-                                          "source_model_path", "extra_volumes",
-                                          "VLLM_COMMAND"}
-                kv_lines = [
-                    f"{k}={v}" for k, v in extra_env.items()
-                    if k not in template_rendered_keys and v is not None
-                ]
-                if kv_lines:
-                    params["extra_env_list"] = kv_lines
-                if isinstance(vc, list) and vc:
-                    container_model = f"/workspace/{model_name_for_render}"
-                    src_container_prefix = src_model_path or remote_model_path
-                    params["vllm_command"] = _rewrite_vllm_command(
-                        vc, src_container_prefix, container_model, port
-                    )
-                if isinstance(iss, bool):
-                    params["is_vllm_serve_style"] = iss
-                elif isinstance(iss, str):
-                    params["is_vllm_serve_style"] = iss.lower() in ("1", "true", "yes")
+                apply_extra_env_to_params(
+                    params,
+                    extra_env,
+                    model_name=model_name_for_render,
+                    src_model_host_path=remote_model_path,
+                    port=port,
+                )
             if extra_env:
                 params.update(extra_env)
 
@@ -497,7 +471,7 @@ def _run_deployment_impl(
         # docker run 返回 0 只说明容器被创建。--restart always 时进程已崩溃也会短暂显示 running。
         # 必须看到一次真实请求成功，才算部署完成。
         set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 92)
-        wait_until_service_ready(
+        served_model_id = wait_until_service_ready(
             ssh,
             deploy_id=deploy_id,
             service_name=service_name,
@@ -520,11 +494,36 @@ def _run_deployment_impl(
             deploy_record.model_name = model.name
             deploy_record.protocol = protocol
             deploy_record.probe_endpoint = health_url
+            # 探测真实可用的 served-model-name（可能与登记名不同，如克隆部署的
+            # --served-model-name qwen3.6-35b-a3b）。回写后健康检查 / curl 生成
+            # 直接用它，不再猜名字。
+            if served_model_id:
+                deploy_record.detected_model_name = served_model_id
 
         # 8. 更新状态
         set_deploy_progress(deploy_id, "done", "请求测试通过，服务已就绪", 100, "done")
-        update_deployment_status(db, deploy_id, "running", yaml_content)
+        # 成功后用容器真实 inspect JSON 落 yaml_content（与容器扫描 _sync_deployment_status
+        # 同口径）：方案库保存 / 克隆 / 标准方案沉淀都从这里解析 argv/env/mounts，
+        # 渲染模板解析不出 vLLM 参数，会让沉淀档案的参数被空值覆盖。抓取失败时保留模板兜底。
+        final_yaml = yaml_content
+        try:
+            inspect_info = ssh.inspect_container(service_name)
+            if inspect_info:
+                inspect_info["gpu_ids"] = [str(g).strip() for g in gpu_list if str(g).strip()]
+                final_yaml = json.dumps(inspect_info, indent=2, ensure_ascii=False)
+        except Exception as exc:
+            logger.warning("[部署 %s] 容器 inspect 抓取失败，保留渲染模板: %s", deploy_id, exc)
+        update_deployment_status(db, deploy_id, "running", final_yaml)
         db.commit()
+        # 标准方案沉淀：成功部署的参数回写 StandardProfile（锁定档案只加计数）。
+        # 失败不阻断部署主流程。
+        try:
+            from services.standard_profile_service import sediment_from_success
+            deploy_record = deploy_record or db.query(Deployment).filter(Deployment.id == deploy_id).first()
+            if deploy_record:
+                sediment_from_success(db, deploy_record, server)
+        except Exception as exc:
+            logger.warning("标准方案沉淀失败 deploy=%s: %s", deploy_id, exc)
         # 协同：部署成功使用过登记路径 → Model.path 若为空，从 ModelLocation 回填
         # （保证"模型路径"在 UI / 后续部署里立即可见）
         try:
@@ -552,6 +551,7 @@ _STARTUP_HINTS = (
     ("could not select device driver", "这台机器的 Docker 不支持 --gpus。应使用 --runtime nvidia。"),
     ("CUDA out of memory", "显存不足。请换一张空闲 GPU，或先停掉占用这张卡的其他容器。"),
     ("OutOfMemoryError", "显存不足。请换一张空闲 GPU，或先停掉占用这张卡的其他容器。"),
+    ("Engine core initialization failed", "vLLM 引擎初始化失败（worker 常被系统直接杀死而不留日志）。最常见原因是宿主机内存不足被 OOM Killer 杀掉——请检查 dmesg 中 'Killed process' 记录与容器 OOMKilled 状态；若用了投机解码(--speculative-config)，其主机侧缓存每张卡可达 10GB+，可先去掉该参数重试。"),
 )
 
 
@@ -617,15 +617,8 @@ def extract_problem_log(log_text: str, limit: int = 1200) -> str:
 def format_startup_failure(log_text: str, *, port: int | None = None) -> str:
     """失败说明把修改建议放在前面，后面附上能定位问题的日志。"""
     advice = startup_failure_advice(log_text, port=port)
-    if not advice and port:
-        advice = (
-            f"容器没有启动成功。当前端口是 {int(port)}。"
-            "请换一个端口后重新部署。"
-            "Kubernetes 节点上，这个端口可能被 kube-apiserver 当作连接 etcd 的源端口，"
-            "不一定显示成正在监听。"
-        )
     if not advice:
-        advice = "请根据问题日志修改端口、启动参数、镜像或 GPU 后再重新部署。"
+        advice = "请根据问题日志检查启动参数、镜像、GPU 与宿主机内存后再重新部署。"
     excerpt = extract_problem_log(log_text) or "（没有抓到容器日志）"
     return f"修改建议:\n{advice}\n\n问题日志:\n{excerpt}"
 
@@ -635,9 +628,52 @@ def _read_container_logs(ssh, quoted_name: str, tail: int = 400) -> str:
     return "\n".join(part.strip() for part in ((logs or ""), (err or "")) if part and part.strip())
 
 
-def _probe_service_request(ssh, port: int, service_type: str, model_name: str, api_key: str) -> bool:
-    """在目标机器本机打一次真实请求。模型还在加载时连接失败，返回 False。"""
-    model_ids = [f"/workspace/{model_name}", model_name]
+def _discover_served_model_ids(ssh, port: int, api_key: str) -> list[str]:
+    """GET /v1/models 拿服务真实注册的模型 id（served-model-name 可能与平台登记名不同）。
+
+    模型还在加载时接口不存在/连不上 → 返回 []（调用方继续轮询）。
+    """
+    headers = ""
+    if api_key:
+        headers = "-H " + shlex.quote(f"Authorization: Bearer {api_key}")
+    cmd = (
+        f"curl -sS -m 10 {headers} "
+        f"http://127.0.0.1:{int(port)}/v1/models"
+    )
+    try:
+        code, out, _ = ssh.exec_command(cmd, timeout=20)
+    except Exception:
+        return []
+    if code != 0 or not (out or "").strip():
+        return []
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return []
+    items = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    ids = []
+    for item in items:
+        if isinstance(item, dict):
+            mid = item.get("id")
+            if isinstance(mid, str) and mid.strip():
+                ids.append(mid.strip())
+    return ids
+
+
+def _probe_service_request(ssh, port: int, service_type: str, model_name: str, api_key: str) -> str | None:
+    """在目标机器本机打一次真实请求。模型还在加载时连接失败，返回 None。
+
+    先 GET /v1/models 拿真实 served id（克隆部署常带 --served-model-name，
+    与平台登记名不同；此前用登记名探测 404 → 600s 超时误删好容器）。
+    /v1/models 不可用时退回旧候选 ["/workspace/<name>", name]。
+
+    返回探测成功的模型 id（用于回写 detected_model_name），失败返回 None。
+    """
+    model_ids = _discover_served_model_ids(ssh, port, api_key)
+    if not model_ids:
+        model_ids = [f"/workspace/{model_name}", model_name]
     kind = (service_type or "chat").strip().lower()
     headers = "-H 'Content-Type: application/json'"
     if api_key:
@@ -662,10 +698,10 @@ def _probe_service_request(ssh, port: int, service_type: str, model_name: str, a
         try:
             code, out, _ = ssh.exec_command(cmd, timeout=30)
         except Exception:
-            return False
+            return None
         if code == 0 and (out or "").strip() == "200":
-            return True
-    return False
+            return model_id
+    return None
 
 
 def wait_until_service_ready(
@@ -678,8 +714,12 @@ def wait_until_service_ready(
     model_name: str,
     api_key: str = "",
     timeout_seconds: int = 600,
-) -> None:
-    """轮询容器日志和一次请求，直到服务真的可用，或日志里已经是启动失败。"""
+) -> str:
+    """轮询容器日志和一次请求，直到服务真的可用，或日志里已经是启动失败。
+
+    返回探测成功使用的模型 id（真实 served-model-name）；调用方应回写
+    deployment.detected_model_name，后续健康检查 / curl 生成不再依赖登记名。
+    """
     quoted_name = shlex.quote(service_name)
     deadline = time.time() + timeout_seconds
     restarting_polls = 0
@@ -709,19 +749,59 @@ def wait_until_service_ready(
                 )
         else:
             restarting_polls = 0
-        if status_code == 0 and container_status == "running" and _probe_service_request(
-            ssh, port, service_type, model_name, api_key
-        ):
-            return
+        if status_code == 0 and container_status == "running":
+            probe_model_id = _probe_service_request(
+                ssh, port, service_type, model_name, api_key
+            )
+            if probe_model_id:
+                return probe_model_id
         set_deploy_progress(deploy_id, "wait_ready", "正在等待模型启动，并做一次请求测试...", 95)
         time.sleep(5)
     fatal_log = fatal_log or _read_container_logs(ssh, quoted_name, tail=800)
     _fail_unready_container(ssh, quoted_name, deploy_id, fatal_log or "等待超时，请求测试没有成功", port=port)
 
 
+def _detect_host_oom(ssh, quoted_name: str) -> str:
+    """容器 worker 被宿主机 OOM Killer 杀掉时不留 Python 日志，需主动探测。
+
+    依据：docker inspect OOMKilled=true，或 dmesg 里有 Killed process 且命中
+    vLLM worker 进程名。返回诊断文本（空串 = 非 OOM）。
+    """
+    _, inspect_out, _ = ssh.exec_command(
+        f"docker inspect -f '{{{{.State.OOMKilled}}}} {{{{.State.Status}}}}' {quoted_name}", timeout=15
+    )
+    parts = (inspect_out or "").split()
+    oom_killed = bool(parts) and parts[0].lower() == "true"
+    status = parts[1] if len(parts) > 1 else ""
+    if not oom_killed and status != "running":
+        # 已退出但未标记 OOM：查内核日志确认（docker inspect 在重启间隙可能漏标）
+        _, dmesg_out, _ = ssh.exec_command(
+            "dmesg -T 2>/dev/null | grep -i 'killed process' | tail -3", timeout=15
+        )
+        if "VLLM" in (dmesg_out or "") or "vllm" in (dmesg_out or ""):
+            oom_killed = True
+    if not oom_killed:
+        return ""
+    _, mem_out, _ = ssh.exec_command(
+        "free -g | awk 'NR==2{print \"总内存 \" $2 \"GB, 已用 \" $3 \"GB, 可用 \" $7 \"GB\"}'", timeout=15
+    )
+    return (
+        "宿主机内存不足：容器 worker 进程被系统 OOM Killer 杀死（容器日志只会显示"
+        " 'Engine core initialization failed'，没有具体原因）。"
+        f"宿主机内存: {(mem_out or '').strip() or '未知'}。"
+        "若启动参数带 --speculative-config（投机解码），其主机侧缓存每张卡可达 10GB+，"
+        "TP=8 时合计可达 90GB+，建议先去掉投机解码参数重新部署，或换更大内存的机器。"
+    )
+
+
 def _fail_unready_container(ssh, quoted_name: str, deploy_id: int, log_text: str, port: int | None = None) -> None:
     ssh.exec_command(f"docker rm -f {quoted_name}", timeout=60)
-    detail = format_startup_failure(log_text, port=port)
+    oom_detail = ""
+    try:
+        oom_detail = _detect_host_oom(ssh, quoted_name)
+    except Exception as exc:  # OOM 探测失败不影响主错误
+        logger.warning("[部署 %s] OOM 探测失败: %s", deploy_id, exc)
+    detail = oom_detail or format_startup_failure(log_text, port=port)
     logger.error("[部署 %s] 模型未就绪: %s", deploy_id, detail)
     raise RuntimeError(detail)
 
@@ -813,6 +893,57 @@ def build_docker_run_command(yaml_content: str, gpu_mode: str = "runtime") -> st
     remove = " ".join(shlex.quote(part) for part in ["docker", "rm", "-f", name])
     run = " ".join(shlex.quote(part) for part in run_args)
     return f"{remove} >/dev/null 2>&1 || true; {run}"
+
+
+def apply_extra_env_to_params(
+    params: dict,
+    extra_env: dict,
+    *,
+    model_name: str,
+    src_model_host_path: str,
+    port: int,
+) -> None:
+    """把 extra_env（克隆/快照/标准方案来源）合并进模板渲染参数。
+
+    真实部署与命令预览共用此函数，保证渲染出的 YAML 完全一致：
+    - vllm_command / is_vllm_serve_style / source_model_path / extra_volumes 从 dict 中弹出，
+      不进入最终 params.update；
+    - 其余键转 "K=V" 塞给模板 extra_env_list（模板自身渲染的键除外）；
+    - vllm_command 会做路径重写（源模型前缀 → /workspace/<name>）与端口对齐。
+    """
+    vc = extra_env.pop("vllm_command", None) or extra_env.get("VLLM_COMMAND")
+    iss = extra_env.pop("is_vllm_serve_style", None)
+    # 源部署的模型宿主路径前缀（容器内可能挂到 /opt/models/...），
+    # 用于把 --chat-template 等子路径重写为新容器内 /workspace/<name> 路径
+    src_model_path = extra_env.pop("source_model_path", None) or ""
+    extra_vol = extra_env.pop("extra_volumes", None) or []
+    if isinstance(extra_vol, list):
+        params["extra_volumes"] = [str(v) for v in extra_vol if v]
+    # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
+    # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
+    template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
+                              "GPU_MEMORY_UTILIZATION", "MAX_MODEL_LEN",
+                              "DTYPE", "ENFORCE_EAGER", "VLLM_API_KEY",
+                              # 内部透传字段（非真实容器 env）
+                              "vllm_command", "is_vllm_serve_style",
+                              "source_model_path", "extra_volumes",
+                              "VLLM_COMMAND"}
+    kv_lines = [
+        f"{k}={v}" for k, v in extra_env.items()
+        if k not in template_rendered_keys and v is not None
+    ]
+    if kv_lines:
+        params["extra_env_list"] = kv_lines
+    if isinstance(vc, list) and vc:
+        container_model = f"/workspace/{model_name}"
+        src_container_prefix = src_model_path or src_model_host_path
+        params["vllm_command"] = _rewrite_vllm_command(
+            vc, src_container_prefix, container_model, port
+        )
+    if isinstance(iss, bool):
+        params["is_vllm_serve_style"] = iss
+    elif isinstance(iss, str):
+        params["is_vllm_serve_style"] = iss.lower() in ("1", "true", "yes")
 
 
 def _rewrite_vllm_command(

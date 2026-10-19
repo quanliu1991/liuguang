@@ -6,11 +6,14 @@ LiuGuang (流光) is an internal web platform for one-click deployment of AI mod
 
 ## Features
 
+- **Standard Deploy (one-click)**: Pick a model only — template, GPU count, image, port all come from the verified `StandardProfile` keyed by (model × GPU type × image). Zero parameters for newcomers
+- **Standard Profiles**: Successful deployments automatically sediment into standard profiles (locked ones are never overwritten); experts can lock / edit / delete them
+- **Agent Copilot defaults to standard profiles**: `prepare_deployment` accepts only `model_id` + `server_id`; every other parameter is optional and defaults to the verified profile, with explicit overrides surfaced as `deviations`
 - **Server Management**: Add, edit, and remove GPU servers with SSH connectivity
 - **GPU Status Monitoring**: Real-time GPU memory usage visualization via `nvidia-smi`
 - **Model Registry**: Register models with path, GPU requirements, and size metadata
-- **One-Click Deployment**: Form-based deployment with GPU selection and automatic validation
-- **Agent Copilot**: Collapsible right-hand panel that can query resources and confirm deploy/undeploy actions
+- **Advanced Deploy**: Full-parameter form (pre-filled from standard profiles) for experts and recipe verification
+- **Recipe Market**: New-model onboarding via official vLLM recipes; a successful verification deployment sediments into a standard profile automatically
 - **Automatic YAML Generation**: Jinja2 template renders `deploy_chat.yaml` automatically
 - **Model Syncing**: Automatic `rsync` model transfer to target servers
 - **Image Version Management**: Track and select deployment image versions
@@ -23,7 +26,25 @@ LiuGuang (流光) is an internal web platform for one-click deployment of AI mod
 | Backend    | FastAPI, SQLAlchemy, Jinja2         |
 | Database   | SQLite                              |
 | SSH        | Paramiko                            |
-| Deployment | `das-start start deploy_chat.yaml`  |
+| Deployment | `docker run` (from rendered YAML)   |
+
+## Standard Profile Workflow
+
+The platform's guiding principle: people unfamiliar with deployment should be able to deploy **stable** models without touching any parameter.
+
+```
+expert onboarding                verification                consumer one-click
+────────────────► Recipe Market ───────► Advanced Deploy ───────► Standard Deploy page
+                    │                        │                          │
+                    │  adapt / AI adapt      │  success sediments       │  pick a model only
+                    ▼                        ▼                          ▼
+              derived (unverified)    StandardProfile (verified)   auto server/GPU/port/name
+```
+
+- Key: `(model, gpu_type, image)` → one set of fixed deploy parameters (`template / gpu_count / vllm_command / base_port / ...`)
+- Resolution order: **locked profile > sedimented profile > rule-derived** (derived-only is rejected by `/api/standard-deploy`)
+- Every successful deployment (UI, agent, clone, snapshot, recipe) calls `sediment_from_success`; locked profiles only bump `success_count`
+- Agent `prepare_deployment` keeps free parameters but defaults everything from the profile; overrides are reported as `deviations`
 
 ## Project Structure
 
