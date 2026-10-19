@@ -82,7 +82,7 @@ pip install fastapi uvicorn sqlalchemy paramiko jinja2 pydantic
 python app.py
 ```
 
-Backend runs on `http://localhost:8000`.
+In production the backend runs as the systemd unit `liuguang.service` (`uvicorn app:app --host 127.0.0.1 --port 8100`), with nginx serving `frontend/dist` and reverse-proxying `/api/` and `/ws/` to port 8100. For local development the API listens on `http://localhost:8000`.
 
 ### Frontend
 
@@ -106,9 +106,21 @@ The platform will:
 1. Validate GPU availability and port conflicts
 2. Check if model exists on target server
 3. Sync model via `rsync` if needed
-4. Generate `deploy_chat.yaml` from template
-5. Upload YAML and execute `das-start start deploy_chat.yaml`
-6. Record deployment status in database
+4. Generate deployment config from Jinja2 template
+5. Upload config and execute `docker run` directly on the target server (the legacy `das-start` launcher is no longer used — it injected invalid extra hosts)
+6. Wait for the service to pass one real inference request (tiered readiness timeout by model size), then record deployment status in database
+
+## Service Monitoring (code-audit)
+
+The platform ships a service monitoring page at `/code-audit` (`GET /api/code-audit/monitor`): it probes each running deployment's `/metrics` and `/v1/models` endpoints and links to per-instance Grafana dashboards.
+
+- Targets are **derived automatically from running deployments** — deploy or undeploy and the monitor follows within one refresh, no restart needed.
+- Exceptions live in `backend/config/code_audit_monitor.json` (`extra_targets` for services outside the platform, `exclude_urls` to hide specific instances); the file hot-reloads on change.
+- Unreachable servers are circuit-broken (see below) so a dead host doesn't flood the logs.
+
+## Server Reachability (SSH circuit breaker)
+
+Background collectors (digital twin, container scan, GPU status) share an SSH circuit breaker: after 3 consecutive failures a server enters backoff (1 min → 5 min → 15 min cap) and probes fast-fail instead of hammering the host. The server list shows `不可达 · 上次成功 X 分钟前` — unreachable does not mean deregistered; the server recovers automatically on the next successful connection. User-initiated actions (deploy/undeploy) always run for real and surface genuine SSH errors.
 
 ## API Endpoints
 
@@ -142,14 +154,25 @@ The `deploy_chat.yaml` template lives at `backend/templates/deploy_chat.yaml.j2`
 
 ## Roadmap
 
-### Phase 2 (Planned)
+### Shipped after Phase 1 (v0.0.2 – v0.0.6)
 
-- [ ] WebSocket real-time deployment logs
-- [ ] Consul service health monitoring
-- [ ] Automatic port allocation
-- [ ] Auto-restart on failure
-- [ ] Multi image registry support
-- [ ] Image pre-warming
+- [x] SSE real-time agent conversation streaming (`/api/agent/conversations/{id}/stream`)
+- [x] Standard profiles: successful deployments sediment into verified one-click parameters
+- [x] Agent copilot with whitelisted tools and confirm-before-execute proposals
+- [x] Recipe market for new-model onboarding
+- [x] Digital twin resource visualization
+- [x] Service monitoring page derived from live deployments (v0.0.6)
+- [x] SSH failure circuit breaker for background collectors (v0.0.6)
+- [x] Tiered deployment readiness timeouts + stale-action reaping (v0.0.6)
+- [x] Connection info cards for third-party integrations (v0.0.6)
+- [x] Secret redaction in stored conversations (v0.0.6)
+
+### Not planned for now (no usage evidence — see docs/PRD-v0.0.6.md)
+
+- [ ] WebSocket transport (SSE covers current needs)
+- [ ] PostgreSQL migration
+- [ ] Platform authentication / multi-tenancy (intranet by design)
+- [ ] Auto-restart, image pre-warming, multi registry
 
 ## License
 
