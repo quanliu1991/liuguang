@@ -57,11 +57,13 @@ def get_transfer(transfer_id: str) -> Optional[TransferProgress]:
 def set_transfer(transfer_id: str, progress: TransferProgress):
     with _state_lock:
         _transfer_state[transfer_id] = progress
-        for cb in progress.callbacks:
-            try:
-                cb(progress.to_dict())
-            except Exception:
-                pass
+        # 回调在锁外调用：回调里若调 cancel_transfer（同一把不可重入锁）会死锁
+        callbacks = list(progress.callbacks)
+    for cb in callbacks:
+        try:
+            cb(progress.to_dict())
+        except Exception:
+            pass
 
 
 def cancel_transfer(transfer_id: str) -> bool:
@@ -238,6 +240,11 @@ def sync_model_rsync(
 
                 if tp.status == "cancelled":
                     process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
                     tp.status = "cancelled"
                     tp.error = "用户取消传输"
                     tp.finished_at = time.time()

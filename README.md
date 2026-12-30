@@ -154,7 +154,7 @@ The `deploy_chat.yaml` template lives at `backend/templates/deploy_chat.yaml.j2`
 
 ## Roadmap
 
-### Shipped after Phase 1 (v0.0.2 – v0.0.6)
+### Shipped after Phase 1 (v0.0.2 – v0.0.7)
 
 - [x] SSE real-time agent conversation streaming (`/api/agent/conversations/{id}/stream`)
 - [x] Standard profiles: successful deployments sediment into verified one-click parameters
@@ -166,6 +166,7 @@ The `deploy_chat.yaml` template lives at `backend/templates/deploy_chat.yaml.j2`
 - [x] Tiered deployment readiness timeouts + stale-action reaping (v0.0.6)
 - [x] Connection info cards for third-party integrations (v0.0.6)
 - [x] Secret redaction in stored conversations (v0.0.6)
+- [x] Deployment lifecycle, port heartbeat, health probe, and GPU history (v0.0.7)
 
 ### Not planned for now (no usage evidence — see docs/PRD-v0.0.6.md)
 

@@ -41,21 +41,23 @@ export default function CodeAuditMonitorPage() {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
+  const fetchData = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     try {
       const res = await getCodeAuditMonitor();
       setData(res.data);
     } catch {
-      message.error('获取监控数据失败');
+      // 定时轮询失败静默（后端不可达时每 10s 一个 toast 会刷屏）；
+      // 手动刷新才提示
+      if (!silent) message.error('获取监控数据失败');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     fetchData();
-    const interval = setInterval(fetchData, POLL_INTERVAL_MS);
+    const interval = setInterval(() => fetchData(true), POLL_INTERVAL_MS);
     return () => clearInterval(interval);
   }, [fetchData]);
 
@@ -214,8 +216,21 @@ export default function CodeAuditMonitorPage() {
     filters: Record<string, FilterValue | null>,
     _sorter: SorterResult<CodeAuditServiceStatus> | SorterResult<CodeAuditServiceStatus>[],
   ) => {
-    if (pagination.current) setPage(pagination.current);
-    if (pagination.pageSize) setPageSize(pagination.pageSize);
+    if (pagination.pageSize && pagination.pageSize !== pageSize) {
+      // 页大小变化后总页数变少时，保持当前页会停在空页，回到第一页
+      setPageSize(pagination.pageSize);
+      setPage(1);
+    } else if (pagination.current) {
+      setPage(pagination.current);
+    }
+
+    // 筛选变化后数据可能只剩一两页，回到第一页避免停留在空页
+    const filtersChanged = (Object.keys(filters) as (keyof TableFilters)[]).some((key) => {
+      const next = filters[key] ?? null;
+      const prev = tableFilters[key] ?? null;
+      return JSON.stringify(prev) !== JSON.stringify(next);
+    });
+    if (filtersChanged) setPage(1);
 
     setTableFilters({
       model_name: filters.model_name ?? null,
@@ -266,7 +281,7 @@ export default function CodeAuditMonitorPage() {
           )}
           <Button
             icon={<RefreshCw size={16} />}
-            onClick={fetchData}
+            onClick={() => fetchData()}
             loading={loading}
           >
             刷新

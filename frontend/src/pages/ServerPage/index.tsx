@@ -38,7 +38,9 @@ const ServerPage: React.FC = () => {
   }, []);
 
   const handleSubmit = async () => {
-    const values = await form.validateFields();
+    // antd 校验失败 reject error 对象，不捕获会变成 unhandledrejection
+    const values = await form.validateFields().catch(() => null);
+    if (!values) return;
     try {
       if (editingServer) {
         await updateServer(editingServer.id, values);
@@ -99,11 +101,15 @@ const ServerPage: React.FC = () => {
   };
 
   const handleAutoSetup = async (id: number) => {
+    // 校验失败 reject error 对象：不判空直接进 catch 会把「没填密码」
+    // 误报成「自动配置失败」
+    const values = await autoSetupForm.validateFields().catch(() => null);
+    if (!values) return;
     try {
-      const values = await autoSetupForm.validateFields();
       const res = await serverAutoSetup(id, { ssh_password: values.password, ssh_port: values.port || 22 });
       message.success(res.data.message);
       setAutoSetupVisible(false);
+      autoSetupForm.resetFields();
       fetchServers();
     } catch (e: any) {
       message.error(e.response?.data?.detail || '自动配置失败');
@@ -172,7 +178,7 @@ const ServerPage: React.FC = () => {
       key: 'action',
       render: (_: any, record: ServerType) => (
         <Space size={4}>
-          <Button type="text" size="small" icon={<Settings size={14} />} onClick={() => { setAutoSetupServer(record); setAutoSetupVisible(true); autoSetupForm.setFieldsValue({ port: record.ssh_port || 22 }); }}>
+          <Button type="text" size="small" icon={<Settings size={14} />} onClick={() => { setAutoSetupServer(record); setAutoSetupVisible(true); autoSetupForm.resetFields(); autoSetupForm.setFieldsValue({ port: record.ssh_port || 22 }); }}>
             配置
           </Button>
           <Button type="text" size="small" icon={<Activity size={14} />} onClick={() => handleHealthCheck(record.id)}>

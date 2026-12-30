@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Alert, Button, Card, Input, Select, Spin, Tag, message,
@@ -107,9 +107,14 @@ const StandardDeployPage: React.FC = () => {
     return servers.filter((s) => (s.gpu_name || '').toLowerCase().includes(activeProfile.gpu_type.toLowerCase()));
   }, [servers, activeProfile]);
 
+  // 预览请求序号：快速切换模型 A→B 时丢弃 A 的慢响应，
+  // 防止预览区短暂显示上一个模型的服务器/端口/GPU 参数
+  const previewSeq = useRef(0);
+
   // 拉预览（选择变化后自动）
   const refreshPreview = useCallback(async () => {
     if (!selectedModelId || !activeProfile) { setPreview(null); return; }
+    const seq = ++previewSeq.current;
     setPreviewLoading(true);
     try {
       const res = await previewStandardDeploy({
@@ -118,14 +123,16 @@ const StandardDeployPage: React.FC = () => {
         target_server_id: targetServerId,
         service_name: serviceName || undefined,
       });
+      if (seq !== previewSeq.current) return; // 已发起新预览，丢弃过期响应
       setPreview(res.data.preview);
     } catch (e: any) {
+      if (seq !== previewSeq.current) return;
       setPreview(null);
       // 400 带具体原因（机型不匹配/无空闲卡等），展示但不算致命
       const detail = e?.response?.data?.detail;
       if (detail) message.warning(typeof detail === 'string' ? detail : '预览失败');
     } finally {
-      setPreviewLoading(false);
+      if (seq === previewSeq.current) setPreviewLoading(false);
     }
   }, [selectedModelId, activeProfile, targetServerId, serviceName]);
 

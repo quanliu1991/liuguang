@@ -6,12 +6,21 @@ import shlex
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from database.models import Deployment, Model
+from services.deployment_runtime_service import (
+    is_generic_model_token,
+    merge_gpu_spec,
+    served_alias_from_container,
+    served_names_from_container,
+    tls_enabled_in_container,
+    weights_basename,
+)
 from services.deployment_snapshot_service import save_snapshot
 from services.ssh_service import SSHService
 from services.ssh_circuit_breaker import (
     SSHCircuitOpen,
     circuit_breaker,
     guard_background_ssh,
+    is_ssh_failure,
 )
 from services.digital_twin_service import _mark_server_ssh_result
 
@@ -25,9 +34,20 @@ MODEL_PATH_PATTERNS = [
 ]
 
 
-def scan_server_containers(db: Session, server) -> dict:
+def scan_server_containers(
+    db: Session,
+    server,
+    missing_threshold: int | None = None,
+    bypass_circuit: bool = False,
+) -> dict:
     """
     通过 GPU PID 扫描服务器上的模型服务, 补录到部署表
+
+    missing_threshold: 残留清理阈值（容器连续 N 轮不存在才删记录）。
+        None = 读环境变量 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD（默认 2）。
+        心跳触发/watch 路径传 1（端口翻转 + inspect 确认已是双重信号）；
+        用户手动扫描传 1（点了扫描就是要看真实状态）；
+        每小时兜底扫描用默认值（保守，防 SSH 抖动误删）。
 
     流程:
     1. nvidia-smi 获取所有使用 GPU 的进程 (PID + GPU ID + 显存)
@@ -46,14 +66,18 @@ def scan_server_containers(db: Session, server) -> dict:
     # 入口先尝试连接，连不上再标记错误，避免误杀走 ssh-agent 的服务器。
     ssh = None
     try:
-        # R2 熔断：后台扫描在退避窗口内快速失败
-        guard_background_ssh(server.ip)
+        # R2 熔断：后台扫描在退避窗口内快速失败；用户手动扫描不拦截
+        if not bypass_circuit:
+            guard_background_ssh(server.ip)
         ssh = SSHService(
             host=server.ip,
             username=server.ssh_user,
             key_content=server.ssh_key or None,
             port=server.ssh_port or 22,
         )
+        # SSH 连接成功即重置进程内熔断器（与 DB 侧 _mark_server_ssh_result 对齐；
+        # 否则 consecutive_failures 只增不减，一次抖动后单次失败就会触发长退避）
+        circuit_breaker.record_success(server.ip)
         _mark_server_ssh_result(db, server.id, success=True)
 
         # Step 1: Get GPU processes via nvidia-smi
@@ -122,7 +146,12 @@ def scan_server_containers(db: Session, server) -> dict:
                         continue
                 else:
                     # Docker container
-                    container_info = ssh.inspect_container(container_name)
+                    try:
+                        container_info = ssh.inspect_container(container_name)
+                    except Exception as inspect_exc:
+                        logger.warning(f"检查容器 {container_name} 失败, 跳过: {inspect_exc}")
+                        result["skipped"] += 1
+                        continue
                     if not container_info:
                         logger.warning(f"无法检查容器 {container_name}, 跳过")
                         result["skipped"] += 1
@@ -145,6 +174,12 @@ def scan_server_containers(db: Session, server) -> dict:
                 )
                 if startup_model_path:
                     container_info["model_path"] = startup_model_path
+                    # 父目录挂载解析出的子目录可能是同级的另一个模型
+                    # （/data/models 下既有 Qwen 也有 bge）。启动命令已经指明权重时，
+                    # 用它覆盖 model_name_from_host，避免快照和列表各写一个名字。
+                    base = startup_model_path.rstrip("/").split("/")[-1]
+                    if not is_generic_model_token(base):
+                        container_info["model_name_from_host"] = base
                 # 否则保留 inspect_container 从挂载还原的 model_path
                 container_info["model_name"] = startup_info.get("model_name")
 
@@ -161,6 +196,8 @@ def scan_server_containers(db: Session, server) -> dict:
                 # 也没有对外端口（published_ports 空 / PORT env 缺失）。
                 # 误登记会让部署列表出现 upbeat_lamport 这类 Docker 随机命名的"假部署"。
                 if _is_non_service_container(container_info):
+                    # 不计入本轮存活集合，已误登记的记录走缺失清理
+                    found_container_names.discard(container_name)
                     logger.info(
                         f"跳过非服务容器 {container_name}: "
                         f"启动命令为测试/基准脚本 (cmd={container_info.get('command') or []})"
@@ -186,6 +223,12 @@ def scan_server_containers(db: Session, server) -> dict:
                         )
                         result["added"] += 1
                         logger.info(f"自动补录部署: {container_name} (model_id={model_id})")
+                        from services import event_bus
+                        event_bus.emit(
+                            "deployment.discovered", None,
+                            {"service_name": container_name, "server_id": server.id,
+                             "model_id": model_id, "reason": "scan_added"},
+                        )
                     else:
                         result["skipped"] += 1
                         model_path_info = container_info.get("model_path", "") or container_info.get("model_name", "")
@@ -194,23 +237,32 @@ def scan_server_containers(db: Session, server) -> dict:
                             f"(模型路径: {model_path_info})"
                         )
             except Exception as e:
+                # 必须先回滚再继续：并发扫描撞唯一约束时 session 进入
+                # pending-rollback 状态，不回滚会让本轮后续所有查询全部炸掉
+                try:
+                    db.rollback()
+                except Exception:
+                    pass
                 result["errors"].append(f"处理容器 {container_name} 时出错: {str(e)}")
                 logger.error(f"处理容器 {container_name} 时出错: {str(e)}")
 
         # Step 5: 残留部署自动清理（保持服务列表与真实 Running 容器一致）
         #
         # 旧版过滤 from_source=='scan'，实际写入 'scanned'，清理器从未工作。
-        # 现对全部非 pending 部署：docker inspect 确认已退出/不存在 → 立刻
-        # 落库方案并删除，列表不再留 stopped 残留行。
+        # 现对全部非 pending 部署：docker inspect 确认已退出/不存在 →
+        # 落库方案并删除（阈值内先标 stopped，达到阈值才删），列表不留 stopped 残留行。
         clean_result = _cleanup_missing_deployments(
             db, server, found_container_names, ssh=ssh,
+            missing_threshold=missing_threshold,
         )
         result["removed"] += clean_result["removed"]
         result["marked_stopped"] = clean_result.get("marked_stopped", 0)
 
     except Exception as e:
         logger.error(f"扫描服务器 {server.name} 失败: {str(e)}")
-        if not isinstance(e, SSHCircuitOpen):
+        # 只有 SSH 连接/执行类异常才计入熔断——DB 锁冲突、解析错误等
+        # 与服务器可达性无关的故障不该把服务器误标为不可达
+        if not isinstance(e, SSHCircuitOpen) and is_ssh_failure(e):
             circuit_breaker.record_failure(server.ip)
             _mark_server_ssh_result(db, server.id, success=False)
         result["errors"].append(f"扫描服务器 {server.name} 失败: {str(e)}")
@@ -226,25 +278,31 @@ def _cleanup_missing_deployments(
     server,
     found_container_names: set[str],
     ssh=None,
+    missing_threshold: int | None = None,
 ) -> dict[str, int]:
     """清理残留部署，使列表与真实 Running 容器一致。
 
-    确认已死（不在 GPU 进程列表，且 docker inspect 不是 Running / 容器已不存在）
-    → 立刻自动落库方案并删除记录，不再在列表里留 stopped 行。
+    容器确认已死（不在 GPU 进程列表，且 docker inspect 不是 Running /
+    容器已不存在）→ 阈值轮内先标 stopped，达到阈值后落库方案并删除记录。
 
     inspect 抛异常（SSH 抖动）→ 本轮跳过该条，避免误删。
     nvidia-smi 失败时调用方不会走进这里。
 
-    阈值 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD 默认 2（标 stopped 后再等一个周期确认）。
-    设为 1 可改回「确认即删」；3+ 更保守。
+    missing_threshold 阈值：None = 环境变量 LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD
+    （默认 2，标 stopped 后再等一个周期确认）。
+    1 = 确认即删（watch 深扫 / 用户手动扫描）；3+ 更保守。
     LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭删除前落库。
 
     返回 {"removed": N, "marked_stopped": N}
     """
-    threshold = int(os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "2"))
+    threshold = missing_threshold if missing_threshold is not None else int(
+        os.environ.get("LIUGUANG_AUTOCLEAN_MISSING_THRESHOLD", "2")
+    )
     auto_snapshot = os.environ.get("LIUGUANG_SNAPSHOT_ON_DELETE", "1") != "0"
 
     out = {"removed": 0, "marked_stopped": 0}
+
+    from services import event_bus
 
     all_deploys = db.query(Deployment).filter(
         Deployment.server_id == server.id,
@@ -269,11 +327,18 @@ def _cleanup_missing_deployments(
     for dep in all_deploys:
         alive = dep.service_name in found_container_names
         inspect_uncertain = False
+        # 容器仍存在于 docker（含 exited）→ 保留记录：
+        # - running：正常存活
+        # - exited：用户 stop 的服务（平台 stop / 手动 docker stop），
+        #   记录标 stopped 但绝不走 missing 清理（删除会连带 docker rm 容器）
+        container_exists = False
         if not alive and ssh is not None:
             try:
                 info = ssh.inspect_container(dep.service_name)
-                if info and info.get("running"):
-                    alive = True
+                if info:
+                    if info.get("running"):
+                        alive = True
+                    container_exists = True
             except Exception as inspect_exc:
                 inspect_uncertain = True
                 logger.warning(
@@ -286,9 +351,34 @@ def _cleanup_missing_deployments(
         if alive:
             if (dep.missing_count or 0) > 0:
                 dep.missing_count = 0
+            # 容器回来了：此前被标 stopped 的记录要恢复 running
+            # （GPU 进程列表轮空过一轮的容器会停在 stopped 显示）
+            if dep.status in ("stopped", "failed", "starting"):
+                dep.status = "running"
+                event_bus.emit(
+                    "deployment.status", dep.id,
+                    {"status": "running", "reason": "scan_revive"},
+                )
             continue
 
         if inspect_uncertain:
+            continue
+
+        # 容器还在（exited）：用户主动停止，只同步状态，不计 missing、不清理
+        if container_exists:
+            if dep.status != "stopped":
+                dep.status = "stopped"
+                out["marked_stopped"] += 1
+                logger.info(
+                    f"[autoclean] 部署 {dep.service_name} (#{dep.id}) 容器已退出 → status=stopped（保留记录）"
+                )
+                event_bus.emit(
+                    "deployment.status", dep.id,
+                    {"status": "stopped", "reason": "container_exited"},
+                )
+            _clear_health_when_down(dep)
+            if (dep.missing_count or 0) > 0:
+                dep.missing_count = 0
             continue
 
         if dep.status != "stopped":
@@ -298,6 +388,7 @@ def _cleanup_missing_deployments(
                 f"[autoclean] 部署 {dep.service_name} (#{dep.id}, from={dep.from_source}) "
                 f"容器不存在或已退出 → status=stopped"
             )
+        _clear_health_when_down(dep)
         dep.missing_count = (dep.missing_count or 0) + 1
 
         if dep.missing_count >= threshold:
@@ -314,6 +405,10 @@ def _cleanup_missing_deployments(
             logger.info(
                 f"[autoclean] 清理残留部署 {dep.service_name} (#{dep.id}, "
                 f"missing={dep.missing_count}, from={dep.from_source})"
+            )
+            event_bus.emit(
+                "deployment.deleted", dep.id,
+                {"service_name": dep.service_name, "reason": "autoclean"},
             )
             _fail_running_agent_actions_for_deploy(
                 db,
@@ -419,6 +514,8 @@ def _is_non_service_container(container_info: dict) -> bool:
     args = entrypoint + command
     if not args:
         return False
+    if _command_is_idle_holder(container_info):
+        return True
 
     # 找出第一个可执行 token（跳过 python/python3/-m 等解释器）
     script_tok = ""
@@ -448,6 +545,111 @@ def _is_non_service_container(container_info: dict) -> bool:
         return False
 
     return True
+
+
+def _command_is_idle_holder(container_info: dict) -> bool:
+    """占着 GPU 但没有端口、命令只是 sleep/tail 的容器不是推理服务。"""
+    entrypoint = [str(t) for t in (container_info.get("entrypoint") or [])]
+    command = [str(t) for t in (container_info.get("command") or [])]
+    args = entrypoint + command
+    if not args:
+        return False
+    published = container_info.get("published_ports") or {}
+    if published or container_info.get("port"):
+        return False
+    joined = " ".join(args).lower()
+    if "sleep infinity" in joined or "sleep inf" in joined:
+        return True
+    return "tail -f" in joined and "dev/null" in joined
+
+
+def _clear_health_when_down(deployment: Deployment) -> None:
+    """容器已停或不对外服务时，健康列不能继续显示上一次的「健康」。"""
+    if deployment.health_status != "unknown" or (deployment.health_reachability or "unknown") != "unknown":
+        deployment.health_status = "unknown"
+        deployment.health_reachability = "unknown"
+
+
+def align_deployment_record(db: Session, deployment: Deployment, container_info: dict | None) -> bool:
+    """把列表会展示的模型名 / GPU / 健康列对齐到同一次容器快照。
+
+    - detected_model_name 存接口调用名（SERVED_MODEL_NAME 的第一个别名）
+    - 没有调用名时才退回权重目录名，并丢掉 model/src/run 这种路径碎片
+    - model_id 只按权重目录名改，避免被同机另一个挂载（例如 bge）带走
+    - GPU 用声明的设备列表，不用残缺的进程快照把占卡写少
+    - stopped / failed / 无端口 的健康状态收回 unknown
+    """
+    info = container_info or {}
+    changed = False
+    served_names = served_names_from_container(info)
+    weights = weights_basename(info)
+    host = (info.get("model_name_from_host") or "").strip()
+
+    if served_names:
+        new_detected = served_names[0]
+    elif weights:
+        current = (deployment.detected_model_name or "").strip()
+        host_is_decoy = bool(host) and current == host and host != weights
+        if not current or is_generic_model_token(current) or host_is_decoy:
+            new_detected = weights
+        else:
+            new_detected = current
+    elif is_generic_model_token(deployment.detected_model_name):
+        new_detected = None
+    else:
+        new_detected = deployment.detected_model_name
+
+    if (deployment.detected_model_name or None) != (new_detected or None):
+        deployment.detected_model_name = new_detected
+        changed = True
+
+    if weights:
+        registered = db.query(Model).filter(
+            or_(
+                Model.name == weights,
+                Model.path.endswith(f"/{weights}"),
+            )
+        ).first()
+        if registered and deployment.model_id != registered.id:
+            deployment.model_id = registered.id
+            changed = True
+
+    merged = merge_gpu_spec(info)
+    if merged and deployment.gpus != merged:
+        deployment.gpus = merged
+        changed = True
+
+    # 只升级到 https：环境里有证书就能确定端口讲 TLS。
+    # 没有证书不能降级，有的服务靠启动脚本开 TLS，快照里看不到证书变量。
+    if tls_enabled_in_container(info) and (deployment.protocol or "http") != "https":
+        deployment.protocol = "https"
+        changed = True
+
+    if deployment.status in ("stopped", "failed") or not deployment.port:
+        before = (deployment.health_status, deployment.health_reachability)
+        _clear_health_when_down(deployment)
+        if (deployment.health_status, deployment.health_reachability) != before:
+            changed = True
+    return changed
+
+
+def align_stored_deployments(db: Session) -> int:
+    """用已保存的容器快照修正列表字段，不发 SSH。"""
+    changed = 0
+    for deployment in db.query(Deployment).all():
+        info: dict = {}
+        if deployment.yaml_content:
+            try:
+                parsed = json.loads(deployment.yaml_content)
+            except (TypeError, ValueError):
+                parsed = {}
+            if isinstance(parsed, dict):
+                info = parsed
+        if align_deployment_record(db, deployment, info):
+            changed += 1
+    if changed:
+        db.commit()
+    return changed
 
 
 def _extract_from_startup(ssh, container_info):
@@ -591,6 +793,9 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     - image / port（之前从不更新，部署列表显示的还是老值）
     - yaml_content 整段覆盖（含 argv/env/mounts，给方案库 / get_logs 用）
     """
+    from services import event_bus
+
+    _prev_status = deployment.status
     container_status = container_info.get("status", "unknown")
     if container_status == "running":
         if deployment.status != "running":
@@ -598,6 +803,13 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     elif container_status in ("exited", "dead"):
         if deployment.status == "running":
             deployment.status = "failed"
+
+    if deployment.status != _prev_status:
+        event_bus.emit(
+            "deployment.status",
+            deployment.id,
+            {"status": deployment.status, "reason": "scan_sync"},
+        )
 
     # 同步镜像：容器换 tag / 换仓库时表里也是新值
     new_image = (container_info.get("image") or "").strip()
@@ -609,37 +821,6 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     if new_port and deployment.port != new_port:
         deployment.port = new_port
 
-    # Update GPU IDs from actual nvidia-smi data
-    gpu_ids = container_info.get("gpu_ids", [])
-    if gpu_ids:
-        gpu_str = ",".join(str(g) for g in gpu_ids)
-        if deployment.gpus != gpu_str:
-            deployment.gpus = gpu_str
-
-    # Update detected_model_name — prefer model_name from startup env, fall back to host mount path
-    generic_names = {"llm_models", "models", "model", "data", "workspace", "home", "opt"}
-    detected = ""
-    # Strategy 1: model_name from startup (env MODEL variable)
-    if container_info.get("model_name"):
-        detected = container_info["model_name"]
-    # Strategy 2: model_name_from_host (skip generic names)
-    elif container_info.get("model_name_from_host"):
-        host_name = container_info["model_name_from_host"]
-        if host_name.lower() not in generic_names:
-            detected = host_name
-
-    if detected and deployment.detected_model_name != detected:
-        registered_model = db.query(Model).filter(
-            or_(
-                Model.name == detected,
-                Model.path.endswith(f"/{detected}"),
-            )
-        ).first()
-        if registered_model:
-            deployment.detected_model_name = detected
-            if deployment.model_id != registered_model.id:
-                deployment.model_id = registered_model.id
-
     # 运行时元数据（served-model / api_key / 协议 / 端口映射）从容器真实状态刷新。
     # 注意：之前调用的 apply_runtime_from_container_info 不存在（ImportError 被
     # except 静默吞掉，导致这些字段从未同步）。现在用真实存在的
@@ -647,6 +828,9 @@ def _sync_deployment_status(db: Session, deployment: Deployment, container_info:
     # 这里只对状态/端口/镜像实际变化的部署触发（必须放在 yaml_content 覆盖
     # 之前，否则旧 fingerprint 已被新值覆盖、判断永远 false）。
     _maybe_refresh_runtime_meta(db, deployment, server, container_info)
+    # 放在运行时刷新之后：刷新会按另一次 SSH 的结果改 detected_model_name，
+    # 那次结果可能落到同机的其他挂载上。列表以本次扫描快照为准。
+    align_deployment_record(db, deployment, container_info)
 
     deployment.yaml_content = json.dumps(container_info, indent=2, ensure_ascii=False)
 
@@ -672,12 +856,13 @@ def _try_auto_match_model(db: Session, server_id: int, container_info: dict) -> 
 
     # Strategy 1: Use extracted model name from startup env/command (most reliable)
     model_name = container_info.get("model_name")
+    if is_generic_model_token(model_name):
+        model_name = ""
 
     # Strategy 2: Use model name from host mount path (skip generic names)
-    generic_names = {"llm_models", "models", "model", "data", "workspace", "home", "opt"}
     if not model_name and container_info.get("model_name_from_host"):
         host_name = container_info["model_name_from_host"]
-        if host_name.lower() not in generic_names:
+        if not is_generic_model_token(host_name):
             model_name = host_name
 
     # Strategy 3: Check mounts destination path
@@ -688,7 +873,7 @@ def _try_auto_match_model(db: Session, server_id: int, container_info: dict) -> 
             for pattern in MODEL_PATH_PATTERNS:
                 if dest.startswith(pattern):
                     candidate = dest.replace(pattern, "").split("/")[0]
-                    if candidate.lower() not in generic_names:
+                    if candidate and not is_generic_model_token(candidate):
                         model_name = candidate
                     break
             if model_name:
@@ -696,7 +881,9 @@ def _try_auto_match_model(db: Session, server_id: int, container_info: dict) -> 
 
     # Strategy 4: Fallback — extract model name from model_path directly
     if not model_name and model_path:
-        model_name = model_path.rstrip("/").split("/")[-1]
+        candidate = model_path.rstrip("/").split("/")[-1]
+        if not is_generic_model_token(candidate):
+            model_name = candidate
 
     if not model_name:
         return None
@@ -745,7 +932,7 @@ def _auto_register_model(db: Session, server_id: int, model_path: str) -> int | 
     from services.model_location_service import upsert_location, sync_model_path
 
     model_name = model_path.rstrip("/").split("/")[-1]
-    if not model_name or model_name.lower() in {"models", "model", "hf", "weights", "ckpt"}:
+    if is_generic_model_token(model_name):
         return None
 
     # 重名冲突时附加路径短哈希避免 UNIQUE(name) 失败
@@ -781,50 +968,92 @@ def _auto_register_model(db: Session, server_id: int, model_path: str) -> int | 
         return None
 
 
-def _extract_effective_port(container_info: dict) -> int | None:
-    """从容器 inspect 推断对外端口（host 网络模式直接用监听端口）。
+def _is_host_network(network_mode: str | None) -> bool:
+    nm = (network_mode or "").lower()
+    return nm == "host" or nm.endswith("network_mode=host")
 
-    优先级：
-    1. inspect 推断的 effective_host_port（已考虑 bridge 端口映射）
-    2. argv 中的 --port / --port=NNNN
-    3. env 中的 PORT
-    4. internal_listen_port（host 网络下等于对外端口）
+
+def _extract_effective_port(container_info: dict) -> int | None:
+    """从容器 inspect 推断对外可访问端口（部署列表 Port 列的口径）。
+
+    与 deployment_runtime_service.resolve_effective_port 同口径，修复
+    「部署列表端口错误」：bridge 容器此前直接取 argv --port（容器内监听
+    端口）写库，覆盖了新建时正确的宿主机映射端口，列表从此显示错误端口。
+
+    优先级（host 网络下容器监听端口 == 宿主机端口，直接用监听端口）：
+    1. 显式 effective_host_port（运行时探测已算好的值）
+    2. host 网络 → 监听端口（argv --port / env PORT / internal_listen_port）
+    3. bridge 网络 → 容器监听端口在 published_ports 中有映射时返回
+       宿主机端口；无匹配映射时退回首个发布端口（inspect_container
+       的 port 字段同语义）；都没有才退回监听端口
     """
     try:
         ehp = container_info.get("effective_host_port")
         if ehp is not None:
             return int(ehp)
 
+        # 容器监听端口：argv --port > env PORT > internal_listen_port
+        listen = None
         argv = container_info.get("argv") or []
         for i, tok in enumerate(argv):
             if not isinstance(tok, str):
                 continue
             if tok == "--port" and i + 1 < len(argv) and str(argv[i + 1]).isdigit():
-                return int(argv[i + 1])
+                listen = int(argv[i + 1])
+                break
             if tok.startswith("--port=") and tok[7:].isdigit():
-                return int(tok[7:])
+                listen = int(tok[7:])
+                break
+        if listen is None:
+            env_list = container_info.get("env") or []
+            for e in env_list:
+                if isinstance(e, str) and e.startswith("PORT="):
+                    v = e[5:].strip()
+                    if v.isdigit():
+                        listen = int(v)
+                    break
+        if listen is None:
+            ilp = container_info.get("internal_listen_port")
+            if ilp is not None:
+                listen = int(ilp)
 
-        env_list = container_info.get("env") or []
-        for e in env_list:
-            if isinstance(e, str) and e.startswith("PORT="):
-                v = e[5:].strip()
-                if v.isdigit():
-                    return int(v)
+        # host 网络：监听端口即对外端口
+        if _is_host_network(container_info.get("network_mode")):
+            return listen
 
-        ilp = container_info.get("internal_listen_port")
-        if ilp is not None:
-            return int(ilp)
+        # bridge：监听端口 → 宿主机映射端口
+        if listen is not None:
+            published = container_info.get("published_ports") or {}
+            mapped = published.get(str(listen))
+            if mapped is not None:
+                return int(mapped)
+            for row in container_info.get("port_bindings_detail") or []:
+                if str(row.get("container_port")) == str(listen):
+                    return int(row["host_port"])
+        # 监听端口无映射：退回首/全部发布端口；再无才用监听端口
+        published = container_info.get("published_ports") or {}
+        if published:
+            return int(next(iter(published.values())))
+        return listen
     except (TypeError, ValueError):
         pass
     return None
+
+
+# 运行时元数据刷新节流：同一部署两次昂贵刷新（新开 SSH + kubectl 兜底）
+# 的最小间隔秒数。生产观察到 K8s 部署 fingerprint 每轮失配导致每小时
+# 重复深扫（docker inspect 必败 + kubectl get pods -A 全量），卡死线程与
+# 日志噪音都来自这里。
+_RUNTIME_REFRESH_MIN_INTERVAL = 3600.0
+_last_runtime_refresh_at: dict[int, float] = {}
 
 
 def _maybe_refresh_runtime_meta(db: Session, deployment: Deployment, server, container_info: dict) -> None:
     """容器外部变更（换镜像/换端口/状态翻转）时刷新运行时元数据。
 
     fetch_runtime_inference_meta 会新开 SSH + docker exec /proc/<pid>/cmdline，
-    单次 ~1s。每个扫描周期对所有部署都跑太贵，所以只在
-    status / image / port 任一字段实际变化时才触发。
+    单次 ~1s（K8s 兜底更贵）。每个扫描周期对所有部署都跑太贵，所以只在
+    status / image / port 任一字段实际变化时才触发，且对同一部署节流。
     """
     # 调用方已对齐过 status/image/port；这里通过对比 yaml_content 的旧值来
     # 判断"是否发生了外部变更"——直接检测 SQLAlchemy 字段历史不可靠，
@@ -838,9 +1067,18 @@ def _maybe_refresh_runtime_meta(db: Session, deployment: Deployment, server, con
     if fingerprint == old_fingerprint:
         return  # 容器没变，跳过昂贵的运行时刷新
 
+    # 节流：fingerprint 失配但最近刚刷新过（等一轮扫描把 yaml 拉平）就不再跑
+    import time as _time
+
+    now = _time.time()
+    last = _last_runtime_refresh_at.get(deployment.id, 0.0)
+    if now - last < _RUNTIME_REFRESH_MIN_INTERVAL:
+        return
+
     try:
         from services.deployment_runtime_service import fetch_runtime_inference_meta
         meta = fetch_runtime_inference_meta(server, deployment.service_name, deployment.port)
+        _last_runtime_refresh_at[deployment.id] = now
         if not meta:
             return
         if meta.get("protocol"):
@@ -870,15 +1108,8 @@ def _create_deployment_from_container(
     db: Session, server, container_info: dict, model_id: int
 ):
     """从容器信息创建部署记录"""
-    gpus = container_info.get("gpu_ids", [])
-    if not gpus:
-        gpus = container_info.get("gpus", ["0"])
-
-    # Convert GPU IDs to string list
-    gpu_str = ",".join(str(g) for g in gpus)
-
-    # Detected model name from host mount path or startup config
-    detected_name = container_info.get("model_name_from_host") or container_info.get("model_name", "")
+    gpu_str = merge_gpu_spec(container_info) or "0"
+    detected_name = served_alias_from_container(container_info) or weights_basename(container_info)
 
     # 新镜像自动登记到 image_versions，并记到该服务器的镜像分布
     _register_image_version(db, container_info.get("image", ""), server.id)

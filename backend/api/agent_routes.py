@@ -140,6 +140,10 @@ def create_agent_router() -> APIRouter:
                     form_draft=data.form_draft,
                 )
             else:
+                # 预检查忙态：后台任务里的 ValueError 只会被记日志，
+                # 不预检的话第二条消息会被静默丢弃（不落库、无 409）
+                if conversation.status == "running" or orch.is_busy(conversation_id):
+                    raise ValueError("conversation already has a running turn")
                 asyncio.create_task(
                     _run_turn_task(
                         orch,

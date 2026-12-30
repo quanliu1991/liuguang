@@ -152,11 +152,42 @@ class BuildClonePayloadTest(unittest.TestCase):
         payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
         self.assertEqual(payload["service_name"], "vllm-m5-clone1")
 
+    def test_clone_of_clone_strips_suffix_chain(self):
+        # 源名已含 -clone / -clone2 后缀：克隆应剥离后缀再追加，不产生 clone-clone 链
+        for source_name, expected in [
+            ("vllm-m5-clone", "vllm-m5-clone"),  # 剥离后仍是 vllm-m5，加后缀回 vllm-m5-clone
+            ("vllm-m5-clone3", "vllm-m5-clone"),
+            ("vllm-m5", "vllm-m5-clone"),
+        ]:
+            self.deploy.service_name = source_name
+            self.db.commit()
+            payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
+            self.assertEqual(payload["service_name"], expected, f"source={source_name}")
+
+    def test_clone_of_clone_with_occupied_name_numbered(self):
+        # 源名 -clone 剥离后追加仍撞名（目标已有 vllm-m5-clone）→ 数字后缀递增
+        self.deploy.service_name = "vllm-m5-clone2"
+        self.db.add(Deployment(
+            service_name="vllm-m5-clone", server_id=self.tgt_server.id,
+            model_id=self.model.id, image="x", port=1, gpus="0", status="running",
+        ))
+        self.db.commit()
+        payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
+        self.assertEqual(payload["service_name"], "vllm-m5-clone1")
+
     def test_uses_template_from_source(self):
         self.deploy.template_name = "vllm-chat"
         self.db.commit()
         payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
         self.assertEqual(payload["template_name"], "vllm-chat")
+
+    def test_clone_payload_keeps_api_key_and_protocol(self):
+        self.deploy.api_key = "secret-key"
+        self.deploy.protocol = "https"
+        self.db.commit()
+        payload = build_clone_payload(self.db, self.deploy, self.tgt_server, gpus="4,5", port=29000)
+        self.assertEqual(payload["api_key"], "secret-key")
+        self.assertEqual(payload["protocol"], "https")
 
 
 class DegradedContentCloneTest(unittest.TestCase):
@@ -344,9 +375,9 @@ class VllmEntrypointSplitTest(unittest.TestCase):
 class PickFreePortTest(unittest.TestCase):
     @mock.patch("services.deployment_clone_service.SSHService")
     def test_reuses_preferred_when_free(self, mock_cls):
-        # grep 命中 → ec=0；未命中 → ec=1
+        # 一次 ss -tln 输出 8000 不在监听列表 → 直接复用
         mock_cls.return_value = SimpleNamespace(
-            exec_command=lambda cmd, timeout=60: (1, "", ""),
+            exec_command=lambda cmd, timeout=60: (0, "LISTEN 0.0.0.0:9000\n", ""),
             close=lambda: None,
         )
         server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
@@ -354,16 +385,25 @@ class PickFreePortTest(unittest.TestCase):
 
     @mock.patch("services.deployment_clone_service.SSHService")
     def test_increments_when_busy(self, mock_cls):
-        # 第一次（8000）占用，第二次（8001）空闲
-        calls = {"n": 0}
-
-        def fake_exec(cmd, timeout=60):
-            calls["n"] += 1
-            return (0 if calls["n"] == 1 else 1, "", "")
-
-        mock_cls.return_value = SimpleNamespace(exec_command=fake_exec, close=lambda: None)
+        # ss -tln 显示 8000 在监听、8001 空闲 → 挑 8001
+        mock_cls.return_value = SimpleNamespace(
+            exec_command=lambda cmd, timeout=60: (
+                0, "LISTEN 0.0.0.0:8000\nLISTEN [::]:8000\n", ""
+            ),
+            close=lambda: None,
+        )
         server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
         self.assertEqual(pick_free_port(server, prefer=8000), 8001)
+
+    @mock.patch("services.deployment_clone_service.SSHService")
+    def test_falls_back_when_no_ss(self, mock_cls):
+        # ss 不存在（exit 127）→ 回退源端口不校验，而不是把所有端口误判空闲
+        mock_cls.return_value = SimpleNamespace(
+            exec_command=lambda cmd, timeout=60: (127, "", "command not found"),
+            close=lambda: None,
+        )
+        server = SimpleNamespace(name="s", ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22)
+        self.assertEqual(pick_free_port(server, prefer=8000), 8000)
 
 
 class ExtraVolumesAndEnvTest(unittest.TestCase):

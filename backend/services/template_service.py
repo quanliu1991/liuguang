@@ -107,7 +107,7 @@ class TemplateService:
                         except (json.JSONDecodeError, OSError) as exc:
                             logger.warning(f"模板元数据解析失败，跳过 {meta_file}: {exc}")
                             raw = None
-                        if raw is not None:
+                        if isinstance(raw, dict):
                             metadata = TemplateMetadata(
                                 name=raw.get("name", template_name),
                                 docker=raw.get("docker", ""),
@@ -122,6 +122,31 @@ class TemplateService:
                                 tags=raw.get("tags", []),
                                 deployable=bool(raw.get("deployable", False)),
                             )
+                        else:
+                            # 坏 meta.json（解析失败 / 非 dict）不能炸启动——
+                            # 与分类级 meta 的容错口径一致，降级为类级或自动生成
+                            logger.warning(f"模板元数据不可用，降级处理: {meta_file}")
+                            if cat_meta:
+                                metadata = TemplateMetadata(
+                                    name=cat_meta.get("name", f"{category}-{template_name}"),
+                                    docker=cat_meta.get("docker", ""),
+                                    type=cat_meta.get("type", "chat"),
+                                    description=cat_meta.get("description", ""),
+                                    support_models=cat_meta.get("support_models", []),
+                                    default_port=cat_meta.get("default_port", 34001),
+                                    required_env=cat_meta.get("required_env", ["MODEL", "PORT"]),
+                                    optional_env=cat_meta.get("optional_env", []),
+                                    default_env=cat_meta.get("default_env", {}),
+                                    gpu_min=cat_meta.get("gpu_min", 1),
+                                    tags=cat_meta.get("tags", []),
+                                )
+                            else:
+                                metadata = TemplateMetadata(
+                                    name=template_name,
+                                    type="chat",
+                                    required_env=["MODEL", "PORT"],
+                                    default_port=34001,
+                                )
                     elif cat_meta:
                         metadata = TemplateMetadata(
                             name=cat_meta.get("name", f"{category}-{template_name}"),

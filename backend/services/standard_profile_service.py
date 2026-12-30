@@ -291,54 +291,67 @@ def sediment_from_success(db: Session, deployment: Deployment, server: Server) -
         logger.info("sediment 跳过：镜像或机型未知 deploy=%s", deployment.id)
         return None
 
-    key = image_ref_key(image)
-    row = find_profile(db, deployment.model_id, gpu_type, image)
-    now = datetime.utcnow()
-    if row is None:
-        row = StandardProfile(
-            model_id=deployment.model_id,
-            gpu_type=gpu_type,
-            image_ref=image,
-            image_key=key,
-        )
-        db.add(row)
-        fill = True
-    else:
-        fill = not bool(row.is_locked)
+    # 组装期异常（flush/锁竞争等）必须回滚：session 留脏会让调用方
+    # （deploy_service 部署成功后的协同链）后续所有 DB 写被
+    # PendingRollbackError 连带丢弃
+    try:
+        key = image_ref_key(image)
+        row = find_profile(db, deployment.model_id, gpu_type, image)
+        now = datetime.utcnow()
+        if row is None:
+            row = StandardProfile(
+                model_id=deployment.model_id,
+                gpu_type=gpu_type,
+                image_ref=image,
+                image_key=key,
+            )
+            db.add(row)
+            fill = True
+        else:
+            fill = not bool(row.is_locked)
 
-    # 降级内容（yaml_content 解析不出 vLLM 参数，如渲染模板兜底）只刷新溯源类
-    # 字段：不能拿空参数覆盖已有档案的真实 vllm_command/gpu_count，
-    # 否则第二次部署成功会把档案参数清空、后续标准部署按坏参数挑卡。
-    from services.deployment_snapshot_service import is_content_degraded
-    degraded = is_content_degraded(spec)
+        # 降级内容（yaml_content 解析不出 vLLM 参数，如渲染模板兜底）只刷新溯源类
+        # 字段：不能拿空参数覆盖已有档案的真实 vllm_command/gpu_count，
+        # 否则第二次部署成功会把档案参数清空、后续标准部署按坏参数挑卡。
+        from services.deployment_snapshot_service import is_content_degraded
+        degraded = is_content_degraded(spec)
 
-    if fill and not degraded:
-        row.template_name = spec.get("template_name") or row.template_name
-        row.service_type = spec.get("service_type") or "chat"
-        row.visibility = spec.get("visibility") or row.visibility or "internal"
-        row.gpu_count = spec.get("gpu_count") or row.gpu_count or 1
-        row.vllm_command = json.dumps(spec.get("vllm_command") or [], ensure_ascii=False)
-        row.vllm_flags = json.dumps(spec.get("vllm_flags") or {}, ensure_ascii=False)
-        row.extra_env = json.dumps(spec.get("extra_env") or {}, ensure_ascii=False)
-        row.extra_volumes = json.dumps(spec.get("extra_volumes") or [], ensure_ascii=False)
-        row.is_vllm_serve_style = 1 if spec.get("is_vllm_serve_style") else 0
-        row.base_port = spec.get("port") or row.base_port or 34001
-        if row.source != "manual":
-            row.source = "sediment"
-    elif fill and degraded:
-        # 降级内容不覆盖已有参数。新建档案时写 template/service_type，
-        # gpu_count 直接数部署行的 GPU（parse_clone_spec 解析渲染模板时
-        # tp_size 兜底 1，不能信）；已有档案的 gpu_count 保持原值。
-        row.template_name = spec.get("template_name") or row.template_name
-        row.service_type = spec.get("service_type") or "chat"
-        if row.gpu_count is None:
-            row.gpu_count = len(
-                [g for g in (deployment.gpus or "").split(",") if g.strip()]
-            ) or 1
-        if row.source != "manual":
-            row.source = "sediment"
-    row.success_count = (row.success_count or 0) + 1
-    row.last_success_at = now
+        if fill and not degraded:
+            row.template_name = spec.get("template_name") or row.template_name
+            row.service_type = spec.get("service_type") or "chat"
+            row.visibility = spec.get("visibility") or row.visibility or "internal"
+            row.gpu_count = spec.get("gpu_count") or row.gpu_count or 1
+            row.vllm_command = json.dumps(spec.get("vllm_command") or [], ensure_ascii=False)
+            row.vllm_flags = json.dumps(spec.get("vllm_flags") or {}, ensure_ascii=False)
+            row.extra_env = json.dumps(spec.get("extra_env") or [], ensure_ascii=False)
+            row.extra_volumes = json.dumps(spec.get("extra_volumes") or [], ensure_ascii=False)
+            row.is_vllm_serve_style = 1 if spec.get("is_vllm_serve_style") else 0
+            # 端口是实例属性（探测 +1 出来的 34005 也是它），指纹层已明确排除；
+            # 只在新档案初始化时落一个基准值，已有档案不被实例端口污染
+            if row.base_port is None:
+                row.base_port = spec.get("port") or 34001
+            if row.source != "manual":
+                row.source = "sediment"
+        elif fill and degraded:
+            # 降级内容不覆盖已有参数。新建档案时写 template/service_type，
+            # gpu_count 直接数部署行的 GPU（parse_clone_spec 解析渲染模板时
+            # tp_size 兜底 1，不能信）；已有档案的 gpu_count 保持原值。
+            row.template_name = spec.get("template_name") or row.template_name
+            row.service_type = spec.get("service_type") or "chat"
+            if row.gpu_count is None:
+                row.gpu_count = len(
+                    [g for g in (deployment.gpus or "").split(",") if g.strip()]
+                ) or 1
+            if row.base_port is None:
+                row.base_port = spec.get("port") or 34001
+            if row.source != "manual":
+                row.source = "sediment"
+        row.success_count = (row.success_count or 0) + 1
+        row.last_success_at = now
+    except Exception as exc:
+        db.rollback()
+        logger.warning("标准方案沉淀组装失败 deploy=%s: %s", deployment.id, exc)
+        return None
     try:
         db.commit()
         db.refresh(row)
@@ -352,8 +365,6 @@ def sediment_from_success(db: Session, deployment: Deployment, server: Server) -
         return None
     return row
 
-
-# ---------------------------------------------------------------- CRUD
 
 def list_profiles(db: Session, model_id: Optional[int] = None, gpu_type: Optional[str] = None) -> list[dict]:
     query = db.query(StandardProfile)

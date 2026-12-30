@@ -40,6 +40,10 @@ export type Deployment = {
   server_id: number;
   model_id: number;
   model_name: string;
+  /** 接口实际接受的模型名（SERVED_MODEL_NAME 的第一个别名） */
+  served_model_name?: string;
+  /** 接口接受的全部模型名，含别名 */
+  served_model_aliases?: string[];
   image: string;
   port: number;
   gpus: string;
@@ -147,8 +151,9 @@ export type GpuTwin = {
 }
 
 export type ServerTwin = {
+  server_id?: number;
   name: string;
-  status: 'online' | 'offline' | 'warning';
+  status: 'online' | 'offline' | 'warning' | 'unreachable';
   gpu_count: number;
   gpu_online: number;
   memory_used: number;

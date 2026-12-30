@@ -29,10 +29,10 @@ export default function ComputeResourceFlow({ servers }: Props) {
       {/* Server constellation */}
       <div className="p-5">
         <div className="flex gap-6 flex-wrap justify-center">
-          {servers.map((server, idx) => (
-            <ServerCluster
-              key={server.name}
-              server={server}
+        {servers.map((server, idx) => (
+          <ServerCluster
+            key={server.server_id ?? `${server.name}-${idx}`}
+            server={server}
               serverIdx={idx}
               onHover={(v) => setHoveredServer(v)}
               onGpuHover={(v) => setHoveredGpu(v)}

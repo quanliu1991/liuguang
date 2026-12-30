@@ -8,12 +8,16 @@ interface Props {
   onSelect: (index: number) => void;
 }
 
-function statusColor(status: string) {
+function statusColor(status: ServerTwin['status']) {
   switch (status) {
     case 'online': return '#10B981';
     case 'warning': return '#F59E0B';
     case 'offline': return '#EF4444';
-    default: return '#9CA3AF';
+    case 'unreachable': return '#EF4444';
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
   }
 }
 
@@ -25,7 +29,7 @@ export default function ServerNodeList({ servers, selectedIndex, onSelect }: Pro
         const statusClr = statusColor(server.status);
         return (
           <motion.button
-            key={server.name}
+            key={server.server_id ?? `${server.name}-${idx}`}
             onClick={() => onSelect(idx)}
             initial={{ opacity: 0, x: -12 }}
             animate={{ opacity: 1, x: 0 }}

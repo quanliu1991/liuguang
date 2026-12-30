@@ -49,6 +49,18 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
     def tearDown(self):
         self.db.close()
 
+    def test_exited_container_clears_stale_healthy(self):
+        """容器已经不在，健康列不能继续显示上一次探测的「健康」。"""
+        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-down")
+        dep.health_status = "healthy"
+        dep.health_reachability = "external"
+        self.db.commit()
+        _cleanup_missing_deployments(self.db, self.srv, set())
+        self.db.refresh(dep)
+        self.assertEqual(dep.status, "stopped")
+        self.assertEqual(dep.health_status, "unknown")
+        self.assertEqual(dep.health_reachability, "unknown")
+
     def test_running_container_resets_missing_count(self):
         """容器存在 → 既有 missing_count 清零，记录保留。"""
         dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-a", missing=2)
@@ -155,18 +167,23 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
         self.assertEqual(dep.status, "running")
         self.assertEqual(dep.missing_count, 0)
 
-    def test_inspect_exited_is_removed(self):
-        """docker inspect 返回 Exited → 两轮后删除。"""
-        _make_deploy(self.db, self.srv.id, self.model.id, "svc-exited")
+    def test_inspect_exited_is_kept_as_stopped(self):
+        """docker inspect 返回 Exited（容器仍在）→ 用户停止的服务：
+        标 stopped 但保留记录，绝不自动删除（v0.0.8 stop 功能配套）。"""
+        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-exited")
         ssh = mock.MagicMock()
         ssh.inspect_container.return_value = {"running": False, "status": "exited"}
-        with mock.patch("services.container_scan_service.save_snapshot",
-                        return_value=mock.MagicMock(id=55)):
+        out = _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
+        self.assertEqual(out["marked_stopped"], 1)  # 首轮标记
+        self.assertEqual(out["removed"], 0)
+        for _ in range(2):  # 后续轮：不再重复标记，也绝不删除
             out = _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
-            self.assertEqual(out["removed"], 0)  # 第一轮：标 stopped
-            out = _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
-        self.assertEqual(out["removed"], 1)
-        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-exited").count(), 0)
+            self.assertEqual(out["marked_stopped"], 0)
+            self.assertEqual(out["removed"], 0)
+        self.db.refresh(dep)
+        self.assertEqual(dep.status, "stopped")
+        self.assertEqual(dep.missing_count, 0)
+        self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-exited").count(), 1)
 
     def test_containerd_container_confirmed_alive_via_crictl(self):
         """P1 回归：containerd/K8s 容器不在 docker ps 里，docker inspect 找不到
@@ -192,6 +209,28 @@ class CleanupMissingDeploymentsTest(unittest.TestCase):
         self.assertEqual(out["removed"], 0)
         self.assertEqual(dep.status, "running")
         self.assertEqual(self.db.query(Deployment).filter_by(service_name="svc-flaky").count(), 1)
+
+    def test_starting_alive_container_becomes_running(self):
+        """生命周期 starting 且容器已在跑 → 恢复 running，列表不再卡在启动中。"""
+        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-starting")
+        dep.status = "starting"
+        self.db.commit()
+        ssh = mock.MagicMock()
+        ssh.inspect_container.return_value = {"running": True, "status": "running"}
+        _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
+        self.db.refresh(dep)
+        self.assertEqual(dep.status, "running")
+
+    def test_alive_container_revives_failed_record(self):
+        """启动清理把中断部署标 failed 后，容器仍在跑 → 本轮恢复 running。"""
+        dep = _make_deploy(self.db, self.srv.id, self.model.id, "svc-revive")
+        dep.status = "failed"
+        self.db.commit()
+        ssh = mock.MagicMock()
+        ssh.inspect_container.return_value = {"running": True, "status": "running"}
+        _cleanup_missing_deployments(self.db, self.srv, set(), ssh=ssh)
+        self.db.refresh(dep)
+        self.assertEqual(dep.status, "running")
 
 
 if __name__ == "__main__":

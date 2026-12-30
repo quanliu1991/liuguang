@@ -118,12 +118,19 @@ def upsert_location(
             last_seen_at=now,
         )
         db.add(loc)
-    db.commit()
-    db.refresh(loc)
-    # 协同：实测尺寸回填 Model.weight_bytes（仅当模型尚未有值，不覆盖用户输入）
-    sync_model_weight_from_locations(db, model_id)
-    # 协同：Model.path 为空时用本条 location 回填，保持"模型路径"立即可见
-    sync_model_path(db, model_id)
+    # 协同步骤内部各自 commit（sync_* 函数是共享入口，保持独立提交语义）。
+    # 失败兜底：任一协同步骤异常时回滚，保证 location 落库与协同字段
+    # 不会长期处于"删一半/写一半"的不一致状态
+    try:
+        db.commit()
+        db.refresh(loc)
+        # 协同：实测尺寸回填 Model.weight_bytes（仅当模型尚未有值，不覆盖用户输入）
+        sync_model_weight_from_locations(db, model_id)
+        # 协同：Model.path 为空时用本条 location 回填，保持"模型路径"立即可见
+        sync_model_path(db, model_id)
+    except Exception:
+        db.rollback()
+        raise
     return loc
 
 
@@ -264,12 +271,21 @@ def cascade_delete_server(db: Session, server_id: int) -> bool:
     if not server:
         return False
     db.query(ModelLocation).filter(ModelLocation.server_id == server_id).delete()
+    # 老库可能缺 image_locations 表：删除失败记录后继续（该表为衍生数据，
+    # 残留可由下次镜像发现覆盖），但绝不能静默吞掉 commit 失败——
+    # 前面排队的删除需要回滚重放，否则产生"删一半"的部分提交
     try:
         from database.models import ImageLocation
 
         db.query(ImageLocation).filter(ImageLocation.server_id == server_id).delete()
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("删除服务器 %s 的镜像分布失败（继续删主记录）: %s", server_id, exc)
+        # 回滚把 ModelLocation 删除也撤了，重新删一遍保证一致
+        db.query(ModelLocation).filter(ModelLocation.server_id == server_id).delete()
     db.query(Deployment).filter(
         Deployment.server_id == server_id,
         Deployment.status.in_(("pending", "running")),

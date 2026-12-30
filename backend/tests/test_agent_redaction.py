@@ -78,6 +78,19 @@ class AgentRedactionTest(unittest.TestCase):
         self.assertEqual(redacted["params_hash"], "abc123")
         self.assertEqual(redacted["token_expires_at"], "2026-09-18T00:00:00Z")
 
+    def test_connection_card_key_status_fields_are_not_redacted(self):
+        payload = {
+            "has_api_key": True,
+            "api_key_masked": "sk-l***34",
+            "api_key_hint": "已设置（请求需带 Authorization: Bearer）",
+            "api_key": "sk-live-secret",
+        }
+        redacted = redact_value(payload)
+        self.assertTrue(redacted["has_api_key"])
+        self.assertEqual(redacted["api_key_masked"], "sk-l***34")
+        self.assertIn("已设置", redacted["api_key_hint"])
+        self.assertEqual(redacted["api_key"], "[REDACTED]")
+
 
 if __name__ == "__main__":
     unittest.main()

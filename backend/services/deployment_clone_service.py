@@ -10,6 +10,7 @@ mounts / gpu_ids），克隆流程：
 """
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from sqlalchemy.orm import Session
@@ -344,11 +345,17 @@ def pick_free_port(server: Server, prefer: int) -> int:
         port=server.ssh_port or 22,
     )
     try:
+        # ss 不存在时 grep 空输入退出 1 会把所有端口误判为空闲；
+        # 一次性探测（工具存在 + 全量监听列表），再本地匹配
+        ec, out, _ = ssh.exec_command("command -v ss >/dev/null 2>&1 && ss -tln")
+        if ec != 0 or not out.strip():
+            logger.warning("pick_free_port: 远端无 ss 或执行失败，回退源端口（不校验占用）")
+            return prefer
+        listening = out
         for offset in range(50):
             candidate = prefer + offset
-            ec, _, _ = ssh.exec_command(f"ss -tln | grep :{candidate} ")
-            # grep 命中 (exit 0) 表示端口被占
-            if ec != 0:
+            # 精确匹配 "IP:PORT "（ss 输出列以空格分隔），避免 8000 误中 18000
+            if not re.search(rf":{candidate}\s", listening):
                 return candidate
         raise RuntimeError(f"端口 {prefer}~{prefer+49} 都被占用")
     finally:
@@ -459,8 +466,18 @@ def build_clone_payload(
     final_port = port if port else pick_free_port(target_server, spec["port"] or 34001)
 
     # 服务名：deployment 默认 "<源名>-clone"，snapshot 默认 "<源名>-from-plan"
-    base_name = source.source_service_name or source.service_name if is_snap else source.service_name
+    # 注意括号：快照行用 source_service_name（可能为 NULL 的历史行），
+    # Deployment 行用 service_name——快照模型没有该列，误访问会 AttributeError
+    base_name = (
+        (source.source_service_name or "")
+        if is_snap
+        else source.service_name
+    )
+    if not base_name:
+        base_name = f"snapshot-{getattr(source, 'id', 'x')}"
     suffix = "from-plan" if is_snap else "clone"
+    # 先剥离源名尾部的历史克隆后缀再追加，杜绝 clone-clone-clone 链
+    base_name = re.sub(rf"-(?:{re.escape(suffix)})(?:\d+)?$", "", base_name)
     final_name = service_name or f"{base_name}-{suffix}"
     existing = db.query(Deployment).filter(
         Deployment.service_name == final_name,
@@ -485,12 +502,19 @@ def build_clone_payload(
         extra_env[k] = v
     for k, v in spec["vllm_flags"].items():
         extra_env[k.upper()] = v  # 模板里环境变量都是大写
-    # tp_size 由 gpus 数量决定，不读源值
-    if len(gpu_list) > 1:
-        extra_env["TENSOR_PARALLEL_SIZE"] = str(len(gpu_list))
+    # tp_size 由 gpus 数量决定，不读源值——无条件覆盖：
+    # 源 TP=4 克隆到 1 卡时若不覆盖，残留的 TENSOR_PARALLEL_SIZE=4
+    # 会让 vLLM 在单卡上起 4 个 worker 直接失败
+    extra_env["TENSOR_PARALLEL_SIZE"] = str(len(gpu_list))
 
-    src_template = (source.template_name or "") if is_snap else (source.template_name or "")
-    src_service_type = (source.service_type or "chat") if is_snap else (source.service_type or "chat")
+    # 两分支曾写成 `(A if is_snap else A)` 的复制粘贴残留；Deployment 与
+    # DeploymentSnapshot 都有这两个属性，直接取值即可
+    src_template = source.template_name or ""
+    src_service_type = source.service_type or "chat"
+    api_key = (getattr(source, "api_key", None) or "").strip()
+    if not api_key:
+        api_key = str(extra_env.get("VLLM_API_KEY") or extra_env.get("API_KEY") or "").strip()
+    protocol = (getattr(source, "protocol", None) or "").strip().lower() or "http"
 
     return {
         "service_name": final_name,
@@ -502,7 +526,9 @@ def build_clone_payload(
         "template_name": template_name or (src_template or "vllm-chat"),
         "service_type": src_service_type,
         # 可见性随源部署携带（v0.0.6：internal 默认不上监控页）
-        "visibility": getattr(src, "visibility", None) or "internal",
+        "visibility": getattr(source, "visibility", None) or "internal",
+        "api_key": api_key,
+        "protocol": protocol if protocol in ("http", "https") else "http",
         "extra_env": extra_env,
         # 渲染 yaml 时直接复用原始 vLLM 启动参数（已剥离 entrypoint）；
         # 镜像 ENTRYPOINT 为 ["vllm","serve"] 的场景必须用此参数否则 vLLM 报 unrecognized arguments

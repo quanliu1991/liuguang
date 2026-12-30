@@ -12,6 +12,7 @@ from services.yaml_service import render_deploy_yaml
 from services.model_transfer_service import sync_model_rsync, sync_key_files
 from services.template_service import get_template_service
 from services.curl_generate_service import generate_health_check_url
+from services.prometheus_scrape_service import register_model_target
 from api.deploy import update_deployment_status
 from database.models import ModelLocation
 from sqlalchemy.orm import Session
@@ -54,6 +55,13 @@ def set_deploy_progress(deploy_id: int, step: str, message: str, percent: int, s
         watchers = list(_progress_watchers.get(deploy_id, []))
         if status in ("done", "failed"):
             _progress_watchers.pop(deploy_id, None)
+    # 实时推送：部署终态广播给前端（SSE），中间步骤只推关键节点防噪声
+    if status in ("done", "failed"):
+        from services import event_bus
+        event_bus.emit(
+            "deployment.status", deploy_id,
+            {"status": status, "step": step, "message": message, "reason": "deploy_progress"},
+        )
     for callback in watchers:
         try:
             callback(dict(payload))
@@ -87,6 +95,20 @@ def clear_deploy_progress(deploy_id: int):
     with _progress_lock:
         _deploy_progress.pop(deploy_id, None)
         _progress_watchers.pop(deploy_id, None)
+
+
+def mark_interrupted_pending_failed(db: Session) -> int:
+    """进程重启后，部署线程已死、仍停在 pending 的记录标为 failed。
+
+    生命周期启动中的 starting 不能走这条路径：容器往往还在拉起，
+    交给 watch/扫描按真实容器状态校正。
+    """
+    rows = db.query(Deployment).filter(Deployment.status == "pending").all()
+    for dep in rows:
+        dep.status = "failed"
+    if rows:
+        db.commit()
+    return len(rows)
 
 
 def reap_stale_agent_deploy_actions(max_age_minutes: int = 720) -> int:
@@ -314,6 +336,7 @@ def _run_deployment_impl(
     gpu_list = gpus.split(",")
     tp_size = len(gpu_list)
     ssh = None
+    container_started = False  # docker run 提交过才有失败清理的意义
 
     try:
         # 1. 校验 GPU 是否空闲
@@ -333,12 +356,28 @@ def _run_deployment_impl(
             raise RuntimeError(f"无法获取 GPU 状态: {error}")
 
         gpu_lines = output.strip().split("\n")
+        # 先收集 nvidia-smi 报告的全部 index；请求的卡号必须在其中
+        # （此前 GPU 8 在 8 卡机上静默通过校验，docker run 时才报错）
+        available_indexes = set()
+        for line in gpu_lines:
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) >= 3 and parts[0]:
+                available_indexes.add(parts[0])
         for gpu_id in gpu_list:
             gpu_id = gpu_id.strip()
+            if gpu_id not in available_indexes:
+                raise RuntimeError(
+                    f"GPU {gpu_id} 在目标服务器上不存在"
+                    f"（可用: {','.join(sorted(available_indexes, key=lambda x: int(x) if x.isdigit() else 0))}）"
+                )
             for line in gpu_lines:
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 3 and parts[0] == gpu_id:
-                    used = int(parts[1].replace(" MiB", ""))
+                    try:
+                        used = int(parts[1].replace(" MiB", ""))
+                    except ValueError:
+                        # GPU 错误态输出 [N/A]：按不可用处理而非崩溃
+                        raise RuntimeError(f"GPU {gpu_id} 状态异常 (占用信息不可读: {parts[1]})")
                     if used > 100:
                         raise RuntimeError(f"GPU {gpu_id} 已被占用 (已使用 {used} MiB)")
 
@@ -346,9 +385,15 @@ def _run_deployment_impl(
         set_deploy_progress(deploy_id, "check_port", f"正在检查端口 {port} 是否占用...", 15)
         logger.info(f"[部署 {deploy_id}] 步骤2: 校验 Port {port} 是否占用")
         # 精确匹配行尾端口：裸 grep :{port} 会把 8000 误判到 :18000/:80001
-        exit_code, output, error = ssh.exec_command(f"ss -tlnp | grep -E ':{int(port)}\\s'")
+        # ss 不存在时管道退出码来自 grep（空输入=1）→ 会误判空闲，先确认工具在
+        exit_code, output, error = ssh.exec_command(
+            f"command -v ss >/dev/null 2>&1 && ss -tlnp | grep -E ':{int(port)}\\s'"
+        )
         if exit_code == 0:
             raise RuntimeError(f"Port {port} 已被占用")
+        if "ss" not in output and exit_code != 1:
+            # grep 无匹配退出码恰为 1；其余非零退出码说明检查本身失败
+            logger.warning(f"[部署 {deploy_id}] 端口检查命令异常 (exit={exit_code}): {error[:200]}")
 
         # 3. 检查模型是否存在 / 同步
         set_deploy_progress(deploy_id, "check_model", "正在检查模型是否存在...", 25)
@@ -532,6 +577,7 @@ def _run_deployment_impl(
             set_deploy_progress(deploy_id, "failed", f"容器启动失败: {detail}", 100, "failed")
             update_deployment_status(db, deploy_id, "failed", yaml_content)
             raise RuntimeError(f"容器启动失败: {detail}")
+        container_started = True
 
         # docker run 返回 0 只说明容器被创建。--restart always 时进程已崩溃也会短暂显示 running。
         # 必须看到一次真实请求成功，才算部署完成。
@@ -587,6 +633,10 @@ def _run_deployment_impl(
             logger.warning("[部署 %s] 容器 inspect 抓取失败，保留渲染模板: %s", deploy_id, exc)
         update_deployment_status(db, deploy_id, "running", final_yaml)
         db.commit()
+        try:
+            register_model_target(server.ip, port, protocol or "http")
+        except Exception as exc:
+            logger.warning("登记 Prometheus 探测失败 deploy=%s: %s", deploy_id, exc)
         # 标准方案沉淀：成功部署的参数回写 StandardProfile（锁定档案只加计数）。
         # 失败不阻断部署主流程。
         try:
@@ -609,6 +659,31 @@ def _run_deployment_impl(
         set_deploy_progress(deploy_id, "failed", str(e), 100, "failed")
         logger.error(f"[部署 {deploy_id}] 部署失败: {str(e)}")
         update_deployment_status(db, deploy_id, "failed")
+        # docker run 已提交但等待就绪期间 SSH 断连等异常会让容器带
+        # --restart always 留在目标机上占 GPU/端口，UI 却显示失败无从停止。
+        # best-effort 重连清理；清不掉也不阻断失败上报（容器扫描的残留
+        # 清理会兜底回收）。超时路径（wait_until_service_ready 主动保留
+        # 容器）由异常类型区分，不做清理。
+        is_timeout_keep = "等待就绪超时" in str(e)
+        if container_started and not is_timeout_keep:
+            try:
+                cleanup_ssh = SSHService(
+                    host=server.ip,
+                    username=server.ssh_user,
+                    key_content=server.ssh_key or None,
+                    port=getattr(server, "ssh_port", None) or 22,
+                )
+                try:
+                    cleanup_ssh.exec_command(
+                        f"docker rm -f {shlex.quote(service_name)}", timeout=60
+                    )
+                finally:
+                    cleanup_ssh.close()
+            except Exception as cleanup_exc:
+                logger.warning(
+                    "[部署 %s] 失败后清理容器未成功（残留容器将被扫描回收）: %s",
+                    deploy_id, cleanup_exc,
+                )
         raise
     finally:
         if ssh:
@@ -837,13 +912,16 @@ def wait_until_service_ready(
         time.sleep(5)
     fatal_log = fatal_log or _read_container_logs(ssh, quoted_name, tail=800)
     remain_hint = f"，已等满 {timeout_seconds // 60} 分钟上限" if timeout_seconds >= 60 else ""
-    _fail_unready_container(
-        ssh,
-        quoted_name,
-        deploy_id,
-        fatal_log or f"等待就绪超时{remain_hint}，请求测试没有成功。容器已保留，可在日志页排查后重试",
+    # 超时 ≠ 启动失败：大模型冷加载可能真的需要更久。保留容器供人工确认
+    # （此前 _fail_unready_container 第一行就 docker rm -f，文案却说「容器已
+    # 保留」，用户去日志页什么也看不到）。用普通 RuntimeError 走失败落库，
+    # 不删容器。
+    detail = format_startup_failure(
+        fatal_log or f"等待就绪超时{remain_hint}，请求测试没有成功。容器已保留（不再自动删除），可在日志页排查后重试",
         port=port,
     )
+    logger.error("[部署 %s] 模型未就绪(超时保留容器): %s", deploy_id, detail)
+    raise RuntimeError(detail)
 
 
 def _detect_host_oom(ssh, quoted_name: str) -> str:
@@ -1004,6 +1082,12 @@ def apply_extra_env_to_params(
     extra_vol = extra_env.pop("extra_volumes", None) or []
     if isinstance(extra_vol, list):
         params["extra_volumes"] = [str(v) for v in extra_vol if v]
+    # 新卡数决定的 TP（克隆到不同卡数时重写 --tensor-parallel-size）
+    raw_tp = extra_env.get("TENSOR_PARALLEL_SIZE")
+    try:
+        tp_size = int(raw_tp) if raw_tp else None
+    except (TypeError, ValueError):
+        tp_size = None
     # 其余 extra_env（dict 形式）转 "K=V" 列表塞给模板；
     # 排除模板自己渲染的项（MODEL/PORT 等已在 params 顶层），避免重复
     template_rendered_keys = {"MODEL", "PORT", "TENSOR_PARALLEL_SIZE",
@@ -1013,6 +1097,18 @@ def apply_extra_env_to_params(
                               "vllm_command", "is_vllm_serve_style",
                               "source_model_path", "extra_volumes",
                               "VLLM_COMMAND"}
+    # vLLM 参数映射：克隆链路把 flag 转成大写 env，但模板 Jinja 变量是小写
+    # （{{ gpu_memory_utilization | default('0.9') }} 等）。两条路都断了会
+    # 静默回落模板默认值（0.9/32768/auto），hb-serve 系克隆丢失源参数。
+    _env_to_param = {
+        "GPU_MEMORY_UTILIZATION": "gpu_memory_utilization",
+        "MAX_MODEL_LEN": "max_model_len",
+        "DTYPE": "dtype",
+        "ENFORCE_EAGER": "enforce_eager",
+    }
+    for env_key, param_key in _env_to_param.items():
+        if env_key in extra_env and extra_env[env_key] is not None:
+            params[param_key] = extra_env[env_key]
     kv_lines = [
         f"{k}={v}" for k, v in extra_env.items()
         if k not in template_rendered_keys and v is not None
@@ -1023,7 +1119,7 @@ def apply_extra_env_to_params(
         container_model = f"/workspace/{model_name}"
         src_container_prefix = src_model_path or src_model_host_path
         params["vllm_command"] = _rewrite_vllm_command(
-            vc, src_container_prefix, container_model, port
+            vc, src_container_prefix, container_model, port, tp_size=tp_size
         )
     if isinstance(iss, bool):
         params["is_vllm_serve_style"] = iss
@@ -1036,8 +1132,13 @@ def _rewrite_vllm_command(
     src_container_prefix: str,
     container_model: str,
     port: int,
+    tp_size: int | None = None,
 ) -> list:
-    """重写克隆过来的 vLLM 参数：模型路径对齐新挂载，监听端口用本次分配的端口。"""
+    """重写克隆过来的 vLLM 参数：模型路径对齐新挂载，监听端口用本次分配的端口。
+
+    tp_size 给出时同步重写 --tensor-parallel-size——源 TP=4 克隆到 1/2 卡时
+    若保留旧值，vLLM 会在少量卡上起过多 worker 直接失败。
+    """
     rewritten = []
     path_flags = {"--model", "--chat-template"}
     index = 0
@@ -1046,6 +1147,26 @@ def _rewrite_vllm_command(
         if token == "--port" and index + 1 < len(tokens):
             rewritten.extend(["--port", str(port)])
             index += 2
+            continue
+        if isinstance(token, str) and token.startswith("--port="):
+            rewritten.append(f"--port={port}")
+            index += 1
+            continue
+        if (
+            tp_size
+            and token in ("--tensor-parallel-size", "--tensor-parallel-size=")
+            and index + 1 < len(tokens)
+        ):
+            rewritten.extend(["--tensor-parallel-size", str(tp_size)])
+            index += 2
+            continue
+        if (
+            isinstance(token, str)
+            and token.startswith("--tensor-parallel-size=")
+            and tp_size
+        ):
+            rewritten.append(f"--tensor-parallel-size={tp_size}")
+            index += 1
             continue
         if (
             isinstance(token, str)

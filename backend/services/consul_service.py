@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import subprocess
 import time
 from typing import Optional
@@ -76,14 +77,19 @@ class ConsulService:
                         return token
 
             # Try to parse from any value that looks like a UUID/token
+            # 必须做格式校验：midware-env 这类运维 ConfigMap 里满是长字符串
+            # （镜像引用/JVM 参数/URL），无校验会把第一个 ≥20 字符的任意值
+            # 当 token 缓存 1 小时，后续 Consul 注册全部 403
+            _token_re = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
             for key, value in cm_data.items():
-                if len(value.strip()) >= 20:  # Token-like length
+                token_candidate = value.strip()
+                if len(token_candidate) >= 20 and _token_re.match(token_candidate):
                     _acl_cache[cache_key] = {
-                        "token": value.strip(),
+                        "token": token_candidate,
                         "fetched_at": time.time(),
                     }
                     logger.info(f"从 ConfigMap key '{key}' 获取 Consul Token")
-                    return value.strip()
+                    return token_candidate
 
             logger.warning("ConfigMap 中未找到有效的 ACL Token")
             return None
@@ -111,7 +117,7 @@ class ConsulService:
             logger.warning(f"Consul Token 验证失败: {e}")
             return False
 
-    def get_token_source(self, consul_host: str, auto_detect: bool = True) -> tuple[str, str]:
+    def get_token_source(self, consul_host: str, auto_detect: bool = True, port: int = 8500) -> tuple[str, str]:
         """Get the Consul token and its source.
 
         Returns:
@@ -120,12 +126,14 @@ class ConsulService:
         if not auto_detect:
             return DEFAULT_CONSUL_TOKEN, "default"
 
-        cache_key = f"{consul_host}:8500"
+        # 缓存键必须与 detect_acl_token 的写入键同构（host:port），
+        # 否则非 8500 端口永远查不到缓存，每次都重跑 kubectl 子进程
+        cache_key = f"{consul_host}:{port}"
         cached = _acl_cache.get(cache_key)
         if cached and (time.time() - cached["fetched_at"]) < _CACHE_TTL:
             return cached["token"], "cache"
 
-        token = self.detect_acl_token(consul_host)
+        token = self.detect_acl_token(consul_host, port)
         if token:
             return token, "kubectl"
 

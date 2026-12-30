@@ -212,6 +212,16 @@ command: ["--task", "embedding"]
         self.assertEqual(rewritten[rewritten.index("--port") + 1], "35006")
         self.assertEqual(rewritten[rewritten.index("--model") + 1], "/workspace/models/Qwen")
 
+    def test_rewrite_equals_form_listen_port(self):
+        rewritten = _rewrite_vllm_command(
+            ["--model", "/workspace/models/Qwen", "--port=18401"],
+            "/data/models/Qwen",
+            "/workspace/Qwen",
+            35006,
+        )
+        self.assertIn("--port=35006", rewritten)
+        self.assertNotIn("--port=18401", rewritten)
+
 
 class ProbeServiceRequestTest(unittest.TestCase):
     """部署等待探测：先 GET /v1/models 拿真实 served id，再 POST 验证。

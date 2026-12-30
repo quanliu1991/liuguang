@@ -490,6 +490,34 @@ class AgentToolsTest(unittest.TestCase):
         validation = invoke_tool(self.db, "validate_template", {"template_name": name, "params": {}})
         self.assertIn("valid", validation)
 
+    def test_get_deployment_is_allowlisted(self):
+        names = get_tool_names()
+        self.assertIn("get_deployment", names)
+        result = invoke_tool(self.db, "get_deployment", {"deployment_id": self.deploy.id})
+        self.assertEqual(result["id"], self.deploy.id)
+        self.assertEqual(result["service_name"], "qwen-chat")
+        self.assertNotEqual(result.get("api_key"), "sk-deploy")
+
+    def test_clip_keeps_structured_list(self):
+        from services.agent.tools.registry import _clip
+        from services.agent.constants import MAX_TOOL_OUTPUT_CHARS
+
+        rows = [{"id": i, "service_name": f"svc-{i}-" + ("x" * 80)} for i in range(200)]
+        clipped = _clip(rows)
+        self.assertIsInstance(clipped, list)
+        self.assertGreater(len(clipped), 0)
+        self.assertIsInstance(clipped[0], dict)
+        self.assertIn("id", clipped[0])
+        encoded = __import__("json").dumps(clipped, ensure_ascii=False)
+        self.assertLessEqual(len(encoded), MAX_TOOL_OUTPUT_CHARS + 80)
+
+    def test_connection_info_keeps_key_status_fields(self):
+        result = invoke_tool(self.db, "get_connection_info", {"deployment_id": self.deploy.id})
+        self.assertTrue(result["has_api_key"])
+        self.assertNotEqual(result["api_key_masked"], "[REDACTED]")
+        self.assertNotEqual(result["api_key_hint"], "[REDACTED]")
+        self.assertNotIn("sk-deploy", str(result))
+
 
 if __name__ == "__main__":
     unittest.main()

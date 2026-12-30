@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import { Alert, Button, Card, Drawer, Input, InputNumber, message, Modal, Select, Space, Tag, Tooltip } from 'antd';
 import {
@@ -21,10 +21,12 @@ import {
   getRecipes,
   getModels,
   getServers,
+  getServerGpuStatus,
   type RecipeBrief,
   type RecipeSuggestion,
 } from '../../api';
-import type { Model, Server as ServerType } from '../../types';
+import type { GpuInfo, Model, Server as ServerType } from '../../types';
+import { pickFreeGpuIds } from '../../utils/pickFreeGpuIds';
 import DownloadTaskPanel, { ModelDownloadButton } from '../../components/DownloadTaskPanel';
 import DeploymentProgressModal from '../../components/DeploymentProgressModal';
 import { useNavigate } from 'react-router-dom';
@@ -52,6 +54,8 @@ const RecipesPage: React.FC = () => {
   const [detailSlug, setDetailSlug] = useState<string | null>(null);
   const [detail, setDetail] = useState<any>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  // 向导变体选项缓存：slug → variants 键列表（与详情抽屉的 detail 解耦）
+  const [recipeVariants, setRecipeVariants] = useState<Record<string, string[]>>({});
 
   // 部署向导
   const [wizardOpen, setWizardOpen] = useState(false);
@@ -80,30 +84,48 @@ const RecipesPage: React.FC = () => {
 
   const openAgentPanel = useAgentPanelStore((s) => s.setOpen);
 
+  // 请求序号：搜索词/提供方快速变化时丢弃慢的旧响应，防止显示过期列表
+  const fetchSeqRef = useRef(0);
+  // 搜索防抖值：输入每个字符都打一次目录接口会打爆后端
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedSearch(search), 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
   const fetchList = useCallback(async (refresh = false) => {
     if (refresh) setRefreshing(true);
     else setLoading(true);
+    const seq = ++fetchSeqRef.current;
     try {
-      const resp = await getRecipes({ provider: providerFilter, search: search || undefined, refresh });
+      const resp = await getRecipes({ provider: providerFilter, search: debouncedSearch || undefined, refresh });
+      if (seq !== fetchSeqRef.current) return;
       setRecipes(resp.data.recipes || []);
       setProviders(resp.data.providers || []);
       setError(resp.data.error || null);
     } catch (err: any) {
+      if (seq !== fetchSeqRef.current) return;
       setError(err?.response?.data?.detail || '目录加载失败');
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, [providerFilter, search]);
+  }, [providerFilter, debouncedSearch]);
 
   useEffect(() => {
     fetchList();
   }, [fetchList]);
 
-  useEffect(() => {
-    getServers().then((r) => setServers(r.data || [])).catch(() => {});
+  const refreshModels = useCallback(() => {
     getModels().then((r) => setModels(r.data || [])).catch(() => {});
   }, []);
+
+  useEffect(() => {
+    getServers().then((r) => setServers(r.data || [])).catch(() => {});
+    refreshModels();
+  }, [refreshModels]);
 
   const openDetail = async (slug: string) => {
     setDetailSlug(slug);
@@ -127,16 +149,34 @@ const RecipesPage: React.FC = () => {
     setWizardFeatures([]);
     setWizardServerId(undefined);
     setAdvancedOpen(false);
+    // 上一次向导手动切换过的镜像不能残留：建议加载失败时
+    // 兜底 wizardImage || suggestion.image 会用到旧值
+    setWizardImage('');
+    // 向导的变体选项必须来自当前 recipe：detail 是详情抽屉懒加载的状态，
+    // 从未打开详情时只有 default；打开过 A 的详情再对 B 点部署会显示 A 的变体
+    if (!recipeVariants[slug]) {
+      try {
+        const resp = await getRecipe(slug);
+        setRecipeVariants((prev) => ({ ...prev, [slug]: Object.keys(resp.data?.variants || {}) }));
+      } catch {
+        setRecipeVariants((prev) => ({ ...prev, [slug]: [] }));
+      }
+    }
   };
 
+  // 请求序号：切换服务器/变体时丢弃慢的旧响应——建议（卡数/镜像/vllm_args）
+  // 是按目标服务器硬件计算的，旧响应晚到会用 A 服务器的参数部署到 B
+  const suggestSeqRef = useRef(0);
   const loadSuggestion = useCallback(
     async (slug: string, serverId: number, variant: string, features: string[]) => {
+      const seq = ++suggestSeqRef.current;
       setSuggestLoading(true);
       try {
         const resp = await getRecipeSuggestion(slug, serverId, {
           variant,
           features: features.join(',') || undefined,
         });
+        if (seq !== suggestSeqRef.current) return;
         setSuggestion(resp.data);
         // 默认镜像不在目标机且本机有更高版本备选时，自动切到最新可用备选
         const alts = resp.data.local_image_alternatives || [];
@@ -152,9 +192,10 @@ const RecipesPage: React.FC = () => {
         setWizardArgs((resp.data.vllm_args || []).join(' '));
         setWizardServiceName(`${(resp.data.model_name || 'model').toLowerCase().replace(/[^a-z0-9]/g, '')}-recipe`);
       } catch (err: any) {
+        if (seq !== suggestSeqRef.current) return;
         message.error(err?.response?.data?.detail || '建议计算失败');
       } finally {
-        setSuggestLoading(false);
+        if (seq === suggestSeqRef.current) setSuggestLoading(false);
       }
     },
     [],
@@ -184,9 +225,23 @@ const RecipesPage: React.FC = () => {
     const server = servers.find((s) => s.id === wizardServerId);
     if (!server) return;
     const cards = wizardCards ?? suggestion.cards ?? 1;
-    // GPU 序号：手动填写优先；否则自动 0..N-1
-    const gpus = (wizardGpus || '').trim()
-      || Array.from({ length: cards }, (_, i) => i).join(',');
+    // GPU 序号：手动填写优先；否则按实时空闲卡挑选，避免默认占 0 号卡
+    let gpus = (wizardGpus || '').trim();
+    if (!gpus) {
+      try {
+        const gpuRes = await getServerGpuStatus(wizardServerId);
+        const gpuList = (gpuRes.data.gpus || []) as GpuInfo[];
+        const picked = pickFreeGpuIds(gpuList, cards);
+        if (picked.length !== cards) {
+          message.warning(`服务器空闲 GPU 不足 ${cards} 张，请手动指定序号或换一台机器`);
+          return;
+        }
+        gpus = picked.join(',');
+      } catch {
+        message.error('获取 GPU 状态失败，无法自动挑卡');
+        return;
+      }
+    }
     const gpuCount = gpus.split(',').filter(Boolean).length;
     if (gpuCount !== cards) {
       message.warning(`卡数(${cards})与 GPU 序号数量(${gpuCount})不一致，请检查高级配置`);
@@ -385,7 +440,7 @@ const RecipesPage: React.FC = () => {
       )}
 
       {/* 下载任务（有任务时显示） */}
-      <DownloadTaskPanel />
+      <DownloadTaskPanel onTaskDone={refreshModels} />
 
       {/* 详情抽屉 */}
       <Drawer
@@ -485,15 +540,16 @@ const RecipesPage: React.FC = () => {
                     变体
                   </label>
                   <Select className="w-full mt-1" value={wizardVariant} onChange={setWizardVariant}>
-                    {Object.keys(detail?.variants || {}).length ? (
-                      Object.keys(detail.variants).map((k) => (
-                        <Option key={k} value={k}>
-                          {k}
-                        </Option>
-                      ))
-                    ) : (
-                      <Option value="default">default</Option>
-                    )}
+                    {(recipeVariants[wizardSlug]?.length
+                      ? recipeVariants[wizardSlug]
+                      : Object.keys(detail?.variants || {}).length && detailSlug === wizardSlug
+                        ? Object.keys(detail.variants)
+                        : ['default']
+                    ).map((k) => (
+                      <Option key={k} value={k}>
+                        {k}
+                      </Option>
+                    ))}
                   </Select>
                 </div>
                 <div className="flex-1">

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, InputNumber, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Brain, MapPin, Search } from 'lucide-react';
@@ -24,6 +24,9 @@ const ModelPage: React.FC = () => {
   const [gpuEstimates, setGpuEstimates] = useState<GpuEstimatesResponse | null>(null);
   const [refreshingWeight, setRefreshingWeight] = useState(false);
   const [vramForm] = Form.useForm();
+  // 请求序号：快速切换模型 A→B 时丢弃 A 的慢响应，
+  // 否则 B 的抽屉里显示 A 的位置列表，且删除按钮会误删 A 的位置记录
+  const locDrawerSeq = useRef(0);
   // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
   const selectedModelId = useAgentPanelStore(
     (state) => (state.pageContext.selected_ids?.model_id as number | undefined) ?? null,
@@ -45,7 +48,8 @@ const ModelPage: React.FC = () => {
   }, []);
 
   const handleSubmit = async () => {
-    const values = await form.validateFields();
+    const values = await form.validateFields().catch(() => null);
+    if (!values) return;
     try {
       if (editingModel) {
         await updateModel(editingModel.id, values);
@@ -83,24 +87,31 @@ const ModelPage: React.FC = () => {
     setLocationModel(record);
     setLocationDrawerOpen(true);
     setLocationLoading(true);
+    // 跨模型状态隔离：上一个模型填的表单值不能带进新模型的抽屉
+    locForm.resetFields();
+    vramForm.resetFields();
+    const seq = ++locDrawerSeq.current;
     try {
       const [locRes, srvRes, estRes] = await Promise.all([
         getModelLocations(record.id),
         getServers(),
         getModelGpuEstimates(record.id).catch(() => null),
       ]);
+      if (seq !== locDrawerSeq.current) return;
       setLocations(locRes.data);
       setServers(srvRes.data);
       setGpuEstimates(estRes?.data ?? null);
     } catch (e) {
+      if (seq !== locDrawerSeq.current) return;
       message.error('加载模型分布失败');
     }
-    setLocationLoading(false);
+    if (seq === locDrawerSeq.current) setLocationLoading(false);
   };
 
   const handleAddLocation = async () => {
     if (!locationModel) return;
-    const values = await locForm.validateFields();
+    const values = await locForm.validateFields().catch(() => null);
+    if (!values) return;
     try {
       await createModelLocation(locationModel.id, values);
       message.success('已登记');
@@ -152,6 +163,7 @@ const ModelPage: React.FC = () => {
     try {
       await patchModelVram(locationModel.id, payload);
       message.success('已更新');
+      vramForm.resetFields();
       openLocationDrawer(locationModel);
     } catch (e) {
       message.error('更新失败');

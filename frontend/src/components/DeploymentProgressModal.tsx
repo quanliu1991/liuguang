@@ -75,14 +75,31 @@ const DeploymentProgressModal: React.FC<Props> = ({
   const [logsOpen, setLogsOpen] = useState(false);
   const [logLines, setLogLines] = useState<string[]>([]);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 轮询代数：startPolling 每次递增，await 之后校验。
+  // 只靠 settledRef 时：关闭弹窗（settled=true）→ 立即重开（settled 重置 false）
+  // → 旧循环的下一轮“复活”，与新循环并行交叉写状态、误杀新部署的轮询
+  const pollGenRef = useRef(0);
   const logEventSource = useRef<EventSource | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   // done/failed 只回调一次（轮询可能晚于 done 再跑一轮）
   const settledRef = useRef(false);
   // 组件挂过一次日志面板后记住用户选择（ref：不进轮询依赖）
   const logsAutoOpenedRef = useRef(false);
+  // 回调经 ref 中转：父组件传内联箭头函数（每次渲染新引用）时，
+  // 若直接进 startPolling 依赖，会导致轮询 effect 反复重启——
+  // done 后每次重启又触发一次 toast + onDone，形成无限循环刷屏
+  const onDoneRef = useRef(onDone);
+  const onFailedRef = useRef(onFailed);
+  useEffect(() => {
+    onDoneRef.current = onDone;
+    onFailedRef.current = onFailed;
+  });
 
   const stopPolling = useCallback(() => {
+    // settled 置位让「正在 await 的那一轮」返回后不再续链、不再触发回调；
+    // 推进代数让在途请求醒来后自觉丢弃（不等下一轮开头）
+    settledRef.current = true;
+    pollGenRef.current += 1;
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -116,6 +133,7 @@ const DeploymentProgressModal: React.FC<Props> = ({
     setStep('initializing');
     setStepMessage('正在初始化部署...');
     settledRef.current = false;
+    const gen = ++pollGenRef.current;
     let failures = 0;
     // 自动展开日志只触发一次：用 ref 判断，避免读 state 导致 startPolling
     // 依赖变化重建、轮询被重置（进度闪回 0% / onDone 双触发）
@@ -123,6 +141,8 @@ const DeploymentProgressModal: React.FC<Props> = ({
       if (settledRef.current) return;
       try {
         const res = await getDeployProgress(id);
+        // await 之后代数过期：弹窗已关闭重开/换了部署，本循环作废
+        if (gen !== pollGenRef.current) return;
         const p = res.data;
         failures = 0;
         setProgress(p.percent || 0);
@@ -138,29 +158,33 @@ const DeploymentProgressModal: React.FC<Props> = ({
         if (p.status === 'done') {
           settledRef.current = true;
           message.success('部署成功!');
-          onDone?.({ deployId: id, message: p.message || '' });
+          onDoneRef.current?.({ deployId: id, message: p.message || '' });
           return;
         }
         if (p.status === 'failed') {
           settledRef.current = true;
           message.error(`部署失败: ${p.message}`);
-          onFailed?.({ deployId: id, message: p.message || '' });
+          onFailedRef.current?.({ deployId: id, message: p.message || '' });
           return;
         }
       } catch {
+        if (gen !== pollGenRef.current) return;
         failures += 1;
         if (failures >= 10) {
           setStatus('failed');
           setStepMessage('进度查询连续失败，请到部署列表查看最终状态');
           settledRef.current = true;
-          onFailed?.({ deployId: id, message: '进度查询连续失败' });
+          onFailedRef.current?.({ deployId: id, message: '进度查询连续失败' });
           return;
         }
       }
+      if (gen !== pollGenRef.current) return;
       pollTimerRef.current = setTimeout(poll, 1500);
     };
     poll();
-  }, [onDone, onFailed, startLogStream]);
+    // 依赖只保留 startLogStream（内部也是稳定引用）：
+    // onDone/onFailed 走 ref，避免父组件内联回调引发轮询链重启
+  }, [startLogStream]);
 
   useEffect(() => {
     if (open && deployId) {

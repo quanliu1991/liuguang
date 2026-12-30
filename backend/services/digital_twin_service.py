@@ -18,6 +18,7 @@ from services.ssh_service import SSHService
 from services.ssh_circuit_breaker import (
     SSHCircuitOpen,
     circuit_breaker,
+    is_ssh_failure,
     guard_background_ssh,
 )
 from api.server import get_servers
@@ -127,7 +128,9 @@ def _get_gpu_details(ssh: SSHService) -> List[Dict[str, Any]]:
         gpus = []
         for line in output.strip().split("\n"):
             parts = [p.strip() for p in line.split(",")]
-            if len(parts) >= 7:
+            if len(parts) < 7:
+                continue
+            try:
                 gpus.append({
                     "index": int(parts[0]),
                     "gpu_util": float(parts[1]) if parts[1] else 0,
@@ -137,6 +140,8 @@ def _get_gpu_details(ssh: SSHService) -> List[Dict[str, Any]]:
                     "power": int(float(parts[5])) if parts[5] else 0,
                     "name": parts[6].strip(),
                 })
+            except (ValueError, IndexError):
+                continue
         return gpus
     except Exception:
         return []
@@ -204,6 +209,23 @@ def _mark_server_ssh_result(db: Session, server_id: int, *, success: bool) -> No
         logger.debug("记录 SSH 连通性失败 server=%s: %s", server_id, exc)
 
 
+def _placeholder_server(server: ServerModel, *, status: str = "unreachable") -> Dict[str, Any]:
+    """采集失败时仍保留节点，避免孪生页看起来像机器被删了。"""
+    return {
+        "server_id": server.id,
+        "name": server.name,
+        "status": status,
+        "gpu_count": 0,
+        "gpu_online": 0,
+        "memory_used": 0,
+        "memory_total": 0,
+        "current_qps": 0.0,
+        "current_tps": 0.0,
+        "models": [],
+        "gpus": [],
+    }
+
+
 def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
     """采集单台服务器的孪生数据。
 
@@ -222,12 +244,15 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
             key_content=server.ssh_key or None,
             port=server.ssh_port or 22,
         )
-        _mark_server_ssh_result(db, server.id, success=True)
 
         # GPU details
         gpu_details = _get_gpu_details(ssh)
         if not gpu_details:
-            return None
+            circuit_breaker.record_success(server.ip)
+            _mark_server_ssh_result(db, server.id, success=True)
+            return _placeholder_server(server, status="warning")
+        circuit_breaker.record_success(server.ip)
+        _mark_server_ssh_result(db, server.id, success=True)
 
         # GPU process info
         gpu_procs = _get_gpu_procs(ssh)
@@ -345,6 +370,7 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
             })
 
         return {
+            "server_id": server.id,
             "name": server.name,
             "status": "online",
             "gpu_count": len(gpu_details),
@@ -358,10 +384,10 @@ def _collect_server(server: ServerModel) -> Optional[Dict[str, Any]]:
         }
     except Exception as e:
         logger.error(f"采集 {server.name} 失败: {e}")
-        if not isinstance(e, SSHCircuitOpen):
+        if not isinstance(e, SSHCircuitOpen) and is_ssh_failure(e):
             circuit_breaker.record_failure(server.ip)
             _mark_server_ssh_result(db, server.id, success=False)
-        return None
+        return _placeholder_server(server)
     finally:
         if ssh:
             ssh.close()
@@ -378,16 +404,27 @@ def get_digital_twin_data(db: Session) -> Dict[str, Any]:
     servers = get_servers(db)
     server_twins = []
 
+    if not servers:
+        # 空列表时 ThreadPoolExecutor(max_workers=0) 会抛 ValueError → API 500
+        data = {"servers": []}
+        with _cache_lock:
+            _cache["data"] = data
+            _cache["ts"] = time.time()
+        return data
+
     # Parallel collection across servers
-    with ThreadPoolExecutor(max_workers=min(len(servers), 8)) as pool:
+    with ThreadPoolExecutor(max_workers=max(1, min(len(servers), 8))) as pool:
         futures = {pool.submit(_collect_server, s): s for s in servers}
         for fut in as_completed(futures):
             try:
                 result = fut.result(timeout=30)
                 if result:
                     server_twins.append(result)
+                else:
+                    server_twins.append(_placeholder_server(futures[fut]))
             except Exception as e:
                 logger.error(f"服务器采集超时/失败: {futures[fut].name}: {e}")
+                server_twins.append(_placeholder_server(futures[fut]))
 
     data = {"servers": server_twins}
 

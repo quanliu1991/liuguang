@@ -11,6 +11,7 @@ import GpuTopology from './components/GpuTopology';
 import ComputeResourceFlow from './components/ComputeResourceFlow';
 import ResourceFlowTooltips from './components/ResourceFlowTooltips';
 import ResourceAnalysisPanel from './components/ResourceAnalysisPanel';
+import GpuHistoryChart from './components/GpuHistoryChart';
 import { Cpu, RefreshCw, AlertTriangle, Lightbulb } from 'lucide-react';
 
 export default function DigitalTwinPage() {
@@ -162,6 +163,20 @@ export default function DigitalTwinPage() {
                   ))}
                 </div>
               </div>
+
+              {/* GPU 历史趋势（采样器周期入库，回答「什么时候开始爆显存」） */}
+              {selectedServer.server_id != null && (
+                <GpuHistoryChart
+                  key={`${selectedServer.server_id}-${selectedGpuIndex}`}
+                  serverId={selectedServer.server_id}
+                  serverName={selectedServer.name}
+                  defaultGpu={
+                    selectedGpuIndex !== null
+                      ? selectedServer.gpus[selectedGpuIndex]?.index
+                      : undefined
+                  }
+                />
+              )}
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center h-64 text-gray-400">

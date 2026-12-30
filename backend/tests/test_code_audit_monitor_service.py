@@ -1,6 +1,7 @@
 import json
 import unittest
 from unittest.mock import patch
+import unittest.mock
 
 from services.code_audit_monitor_service import (
     _extract_vllm_request_counts,
@@ -55,6 +56,47 @@ vllm:request_success_total{engine="0",finished_reason="repetition",model_name="d
             result = _probe_service(cfg, "")
 
         self.assertEqual(result["status"], "unreachable")
+
+    def test_snapshot_keeps_unreachable_rows(self):
+        from services.code_audit_monitor_service import get_monitor_snapshot
+
+        with patch(
+            "services.code_audit_monitor_service._load_config",
+            return_value={"extra_targets": ["http://10.0.0.1:8000"], "grafana_url_template": ""},
+        ), patch(
+            "services.code_audit_monitor_service._probe_service",
+            return_value={"status": "unreachable", "url": "http://10.0.0.1:8000", "host": "10.0.0.1", "port": 8000},
+        ):
+            snap = get_monitor_snapshot()
+        self.assertEqual(len(snap["services"]), 1)
+        self.assertEqual(snap["services"][0]["status"], "unreachable")
+
+    def test_fetch_skips_tls_verify(self):
+        from services.code_audit_monitor_service import _fetch_model_name
+
+        fake = unittest.mock.Mock()
+        fake.status_code = 200
+        fake.text = '{"data":[{"id":"m"}]}'
+        with patch("services.code_audit_monitor_service.requests.get", return_value=fake) as get:
+            _fetch_model_name("https://10.0.0.1:8443")
+        self.assertFalse(get.call_args.kwargs.get("verify", True))
+
+    def test_probe_falls_back_to_alternate_protocol(self):
+        cfg = _normalize_service_cfg("http://10.0.0.1:8443")
+
+        def metrics(url):
+            if url.startswith("https://"):
+                return {"running": 1, "waiting": 0, "request_total": 2, "model_name": "m"}
+            return None
+
+        with patch(
+            "services.code_audit_monitor_service._fetch_metrics", side_effect=metrics
+        ), patch(
+            "services.code_audit_monitor_service._fetch_model_name", return_value=None
+        ):
+            result = _probe_service(cfg, "")
+        self.assertEqual(result["status"], "ok")
+        self.assertTrue(result["url"].startswith("https://"))
 
 
 if __name__ == "__main__":

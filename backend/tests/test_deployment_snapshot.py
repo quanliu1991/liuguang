@@ -396,6 +396,20 @@ class AutoSnapshotOnDeleteTest(unittest.TestCase):
         self.assertEqual(snaps[0].source_service_name, "vllm-m5")
         self.assertEqual(snaps[0].gpu_count, 2)
 
+    @mock.patch("services.agent.action_executor.SSHService")
+    @mock.patch("services.agent.action_executor.get_server")
+    def test_delete_keeps_row_when_remote_rm_fails(self, mock_get_server, mock_ssh_cls):
+        mock_get_server.return_value = mock.Mock(
+            ip="1.1.1.1", ssh_user="root", ssh_key=None, ssh_port=22,
+        )
+        ssh = mock.Mock()
+        ssh.exec_command.return_value = (1, "", "permission denied")
+        mock_ssh_cls.return_value = ssh
+        from services.agent.action_executor import ActionExecutorError, delete_runtime_deployment
+        with self.assertRaises(ActionExecutorError):
+            delete_runtime_deployment(self.db, self.deploy.id)
+        self.assertIsNotNone(self.db.query(Deployment).filter_by(id=self.deploy.id).first())
+
 
 class BuildClonePayloadFromSnapshotTest(unittest.TestCase):
     """snapshot 直接传 build_clone_payload 验证 duck-typed 兼容。"""

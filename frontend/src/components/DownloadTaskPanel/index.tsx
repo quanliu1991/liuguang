@@ -32,6 +32,15 @@ const DownloadTaskPanel: React.FC<DownloadTaskPanelProps> = ({ serverId, kind, b
   const [tasks, setTasks] = useState<DownloadTaskInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const doneNotified = useRef<Set<number>>(new Set());
+  // 首次加载只建立基线：把已处于终态的任务记为“已见”，
+  // 不然每次进页面都会把历史 done 任务误报成“刚完成”并触发外层刷新
+  const baselineReadyRef = useRef(false);
+  // ref 持有回调：调用方传内联函数时不会让 refresh 身份变化，
+  // 避免 useEffect(refresh) 每次父渲染都重跑（非静默刷新→spinner 闪烁+多余请求）
+  const onTaskDoneRef = useRef(onTaskDone);
+  useEffect(() => {
+    onTaskDoneRef.current = onTaskDone;
+  }, [onTaskDone]);
 
   const refresh = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
@@ -41,35 +50,48 @@ const DownloadTaskPanel: React.FC<DownloadTaskPanelProps> = ({ serverId, kind, b
         kind,
       });
       setTasks(resp.data.tasks || []);
-      // 通知外层：新出现的 done 任务
-      const justDone = (resp.data.tasks || []).filter(
-        (t) => t.status === 'done' && !doneNotified.current.has(t.id),
-      );
-      if (justDone.length) {
-        justDone.forEach((t) => doneNotified.current.add(t.id));
-        onTaskDone?.();
-        message.success(
-          justDone.length === 1
-            ? `下载完成：${justDone[0].source_ref}`
-            : `${justDone.length} 个下载任务完成`,
+      const allTasks = resp.data.tasks || [];
+      if (!baselineReadyRef.current) {
+        // 基线：已完成的任务直接登记，不通知
+        allTasks.forEach((t) => {
+          if (t.status === 'done' || t.status === 'failed' || t.status === 'canceled') {
+            doneNotified.current.add(t.id);
+          }
+        });
+        baselineReadyRef.current = true;
+      } else {
+        // 通知外层：新出现的 done 任务
+        const justDone = allTasks.filter(
+          (t) => t.status === 'done' && !doneNotified.current.has(t.id),
         );
+        if (justDone.length) {
+          justDone.forEach((t) => doneNotified.current.add(t.id));
+          onTaskDoneRef.current?.();
+          message.success(
+            justDone.length === 1
+              ? `下载完成：${justDone[0].source_ref}`
+              : `${justDone.length} 个下载任务完成`,
+          );
+        }
       }
     } catch {
       // 静默失败：面板非核心路径
     } finally {
       if (!silent) setLoading(false);
     }
-  }, [serverId, kind, onTaskDone]);
+  }, [serverId, kind]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
-  // 有进行中任务时轮询
+  // 有进行中任务时轮询；空闲时低频轮询兜底——
+  // 面板挂载后用户才创建的下载任务否则永远不会出现（tasks 还是旧空数组，
+  // hasActive=false 不启动定时器，进度面板不显示直到切换路由重挂载）
   const hasActive = tasks.some((t) => t.status === 'pending' || t.status === 'running');
   useEffect(() => {
-    if (!hasActive) return;
-    const timer = setInterval(() => refresh(true), 8000);
+    const interval = hasActive ? 8000 : 30000;
+    const timer = setInterval(() => refresh(true), interval);
     return () => clearInterval(timer);
   }, [hasActive, refresh]);
 
@@ -202,7 +224,12 @@ export const ModelDownloadButton: React.FC<{
       <Modal
         title="从 ModelScope 下载模型到服务器"
         open={open}
-        onCancel={() => setOpen(false)}
+        onCancel={() => {
+          setOpen(false);
+          // 关闭时清掉输入：残留的 repo/服务器选择不能带到下次打开
+          setRepo('');
+          setTargetServer(serverId);
+        }}
         onOk={handleCreate}
         okText="开始下载"
         confirmLoading={creating}
@@ -294,7 +321,12 @@ export const ImagePullButton: React.FC<{
       <Modal
         title="在服务器上预拉取镜像"
         open={open}
-        onCancel={() => setOpen(false)}
+        onCancel={() => {
+          setOpen(false);
+          // 关闭时清掉输入：残留的镜像引用/服务器选择不能带到下次打开
+          setRef('');
+          setTargetServer(serverId);
+        }}
         onOk={handleCreate}
         okText="开始拉取"
         confirmLoading={creating}

@@ -105,6 +105,20 @@ class ListConnectionCardsTest(unittest.TestCase):
         self.assertEqual(len(cards), 1)
         self.assertEqual(cards[0]["base_url"], "http://10.20.152.75:8400/v1")
 
+    def test_runtime_helper_overrides_db_port_and_model(self):
+        from services.connection_card_service import build_connection_card_from_runtime
+
+        card = build_connection_card_from_runtime(
+            _make_deploy(port=8400, model_name="db-name"),
+            _make_server(),
+            _make_model(),
+            {"effective_host_port": 18400, "model": "rt-model", "api_key": "rt-secret-key", "protocol": "http"},
+        )
+        self.assertEqual(card["port"], 18400)
+        self.assertEqual(card["model_name"], "rt-model")
+        self.assertTrue(card["has_api_key"])
+        self.assertNotIn("rt-secret-key", str(card))
+
 
 if __name__ == "__main__":
     unittest.main()

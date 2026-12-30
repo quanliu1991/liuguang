@@ -53,6 +53,10 @@ class AgentOrchestrator:
         self.runtime = runtime or FakeCodexRuntime()
         self._busy: set[int] = set()
 
+    def is_busy(self, conversation_id: int) -> bool:
+        """请求线程的忙态预检（非权威——真正的互斥在 handle_user_message）。"""
+        return conversation_id in self._busy
+
     async def create_conversation(self, db: Session, title: str = "新对话"):
         return persist_conversation(db, title=title)
 

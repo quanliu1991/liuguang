@@ -64,43 +64,176 @@ def _first_token(val: str) -> str:
     return val.split()[0] if val else ""
 
 
+# 挂载路径最后一段经常是这些词，不是可调用的模型名。
+# 扫到就写进部署列表，会出现模型名「model / src / run」。
+GENERIC_MODEL_TOKENS = frozenset({
+    "llm_models", "models", "model", "data", "workspace", "home", "opt",
+    "src", "run", "ckpt", "ckpts", "weights", "hf", "checkpoint", "checkpoints",
+    "code", "scripts", "logs", "tmp", "cache",
+})
+
+
+def is_generic_model_token(name: str | None) -> bool:
+    token = (name or "").strip()
+    if not token:
+        return True
+    token = token.rstrip("/").split("/")[-1].split()[0]
+    return token.lower() in GENERIC_MODEL_TOKENS
+
+
+def _served_raw(flags: dict[str, Any], env: dict[str, str]) -> str:
+    """调用名原文（可含多个别名）。不含 --model / MODEL 路径兜底。"""
+    raw = flags.get("served_model")
+    if isinstance(raw, str) and raw.strip() and not raw.strip().startswith("--"):
+        return raw.strip()
+    for key in ("served_model_name", "served_model_names", "served_models"):
+        value = flags.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    for ek in (
+        "SERVED_MODEL_NAMES",
+        "SERVED_MODEL_NAME",
+        "EMBEDDING_MODEL_NAME",
+        "MODEL_DISPLAY_NAME",
+        "HF_MODEL_ID",
+    ):
+        ev = env.get(ek, "")
+        if isinstance(ev, str) and ev.strip() and "/" not in ev and "\\" not in ev:
+            return ev.strip()
+    return ""
+
+
+def served_name_list(flags: dict[str, Any], env: dict[str, str]) -> list[str]:
+    """OpenAI `model` 字段接受的名字。空格或逗号分隔的多个别名全部保留。"""
+    names: list[str] = []
+    for tok in _served_raw(flags, env).replace(",", " ").split():
+        if not tok or "/" in tok or "\\" in tok or is_generic_model_token(tok):
+            continue
+        if tok not in names:
+            names.append(tok)
+    return names
+
+
+def served_alias(flags: dict[str, Any], env: dict[str, str]) -> str:
+    names = served_name_list(flags, env)
+    return names[0] if names else ""
+
+
+def _container_flags_env(container_info: dict | None) -> tuple[dict[str, Any], dict[str, str]]:
+    info = container_info or {}
+    env = _parse_env_list(info.get("env") or [])
+    argv = [t for t in (info.get("argv") or []) if isinstance(t, str)]
+    flags = parse_argv_flags(argv)
+    if len(argv) >= 3 and argv[0] in ("bash", "/bin/bash", "sh", "/bin/sh") and argv[1] == "-c":
+        flags = {**_extract_flags_from_shell_one_liner(argv[2]), **flags}
+    return flags, env
+
+
+def served_names_from_container(container_info: dict | None) -> list[str]:
+    flags, env = _container_flags_env(container_info)
+    return served_name_list(flags, env)
+
+
+def served_alias_from_container(container_info: dict | None) -> str:
+    names = served_names_from_container(container_info)
+    return names[0] if names else ""
+
+
+def weights_basename(container_info: dict | None) -> str:
+    """权重目录名，用来对上模型库。
+
+    优先启动命令 / MODEL 环境变量抽出的 model_name。model_path 有时是同机
+    另一个挂载（容器 MODEL 指向 HengNao，父目录挂载却落在 Qwen 上），不能拿它改 model_id。
+    """
+    info = container_info or {}
+    raw_name = info.get("model_name")
+    if isinstance(raw_name, str):
+        base = raw_name.strip().split("/")[-1].split()[0]
+        if base and "/" not in raw_name and not is_generic_model_token(base):
+            return base
+    raw_path = info.get("model_path")
+    if isinstance(raw_path, str):
+        base = raw_path.strip().rstrip("/").split("/")[-1].split()[0]
+        if base and not is_generic_model_token(base):
+            return base
+    return ""
+
+
+def _gpu_tokens(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        parts = [p.strip() for p in value.split(",")]
+    elif isinstance(value, (list, tuple)):
+        parts = [str(p).strip() for p in value]
+    else:
+        return []
+    out: list[str] = []
+    for part in parts:
+        if not part or part.lower() == "all":
+            continue
+        # nvidia 设备 UUID 不是卡号，不能跟 nvidia-smi 的序号混在一列里
+        if part.upper().startswith("GPU-"):
+            continue
+        if part not in out:
+            out.append(part)
+    return out
+
+
+def _sort_gpu_tokens(tokens: list[str]) -> list[str]:
+    def key(token: str) -> tuple:
+        return (0, int(token)) if token.isdigit() else (1, token)
+
+    return sorted(dict.fromkeys(tokens), key=key)
+
+
+def merge_gpu_spec(container_info: dict | None) -> str:
+    """部署列表的 GPU 列。
+
+    nvidia-smi 进程快照经常只覆盖到当前有计算的卡（例如 TP=4 只看见 2 张）。
+    容器声明的 CUDA_VISIBLE_DEVICES / DeviceIDs 才是占卡范围；进程卡号是它的
+    子集时以声明为准，进程出现声明之外的卡时取并集。
+    """
+    info = container_info or {}
+    declared = _gpu_tokens(info.get("gpus"))
+    if not declared:
+        env = _parse_env_list(info.get("env") or [])
+        declared = _gpu_tokens(env.get("CUDA_VISIBLE_DEVICES") or "")
+        if not declared:
+            visible = env.get("NVIDIA_VISIBLE_DEVICES") or ""
+            if visible and visible.lower() != "all" and not visible.upper().startswith("GPU-"):
+                declared = _gpu_tokens(visible)
+    observed = _gpu_tokens(info.get("gpu_ids"))
+    if declared and observed:
+        declared_set = set(declared)
+        observed_set = set(observed)
+        if observed_set <= declared_set:
+            chosen = declared
+        elif declared_set <= observed_set:
+            chosen = observed
+        else:
+            chosen = list(declared_set | observed_set)
+    elif declared:
+        chosen = declared
+    else:
+        chosen = observed
+    return ",".join(_sort_gpu_tokens(chosen))
+
+
 def resolve_inference_identity(flags: dict[str, Any], env: dict[str, str]) -> tuple[str, str]:
     """
     Returns (model_for_openai_api, api_key).
-    Prefer CLI --served-model / --served-model-names, then env SERVED_MODEL_NAMES / SERVED_MODEL_NAME,
+    Prefer CLI --served-model / --served-model-name(s), then env SERVED_MODEL_NAME(S),
     then --model / MODEL path basename.
     """
-    served = flags.get("served_model")
-    if isinstance(served, str):
-        served = _first_token(served)
-
-    smdl = flags.get("served_models")
-    if isinstance(smdl, str) and smdl.strip():
-        served = served or _first_token(smdl.replace(",", " "))
-
-    names = flags.get("served_model_names") or env.get("SERVED_MODEL_NAMES", "")
-    if isinstance(names, str) and names.strip():
-        first = _first_token(names)
-        if first:
-            served = served or first
-
-    if not served:
-        for ek in (
-            "SERVED_MODEL_NAME",
-            "EMBEDDING_MODEL_NAME",
-            "EMBEDDING_MODEL",
-            "MODEL_DISPLAY_NAME",
-            "HF_MODEL_ID",
-        ):
-            ev = env.get(ek, "")
-            if isinstance(ev, str) and ev.strip():
-                served = _first_token(ev)
-                break
+    served = served_alias(flags, env)
 
     model_path = flags.get("model") or env.get("MODEL", "")
     if isinstance(model_path, str) and model_path.startswith("--"):
         model_path = ""
     basename = os.path.basename((model_path or "").rstrip("/")) if model_path else ""
+    if is_generic_model_token(basename):
+        basename = ""
 
     model_for_api = (served or basename or "").strip()
 
@@ -131,16 +264,13 @@ def _extract_flags_from_shell_one_liner(script: str) -> dict[str, Any]:
     if not script:
         return out
     sl = script.lower()
-    if (
-        "api_server" not in sl
-        and "embedding" not in sl
-        and "embeddings" not in sl
-    ):
+    if not any(k in sl for k in ("api_server", "embedding", "embeddings", "vllm", "served-model")):
         return out
 
     patterns = [
         ("served_model", r"--served-model(?:=|\s+)(\S+)"),
         ("served_models", r"--served-models(?:=|\s+)(\S+)"),
+        ("served_model_name", r"--served-model-name(?:=|\s+)(\S+)"),
         ("served_model_names", r"--served-model-names(?:=|\s+)(\S+)"),
         ("api_key", r"--api-key(?:=|\s+)(\S+)"),
         ("model", r"--model(?:=|\s+)(\S+)"),
@@ -201,11 +331,17 @@ def infer_https(flags: dict[str, Any], env: dict[str, str]) -> bool:
         return True
     if flags.get("ssl_keyfile") or flags.get("ssl_key_file"):
         return True
-    if env.get("SSL_CERTIFILE") or env.get("SSL_CERTFILE"):
+    if env.get("SSL_CERTFILE") or env.get("SSL_CERTIFILE") or env.get("SSL_CERTIFICATE_FILE"):
         return True
     if env.get("SSL_KEYFILE"):
         return True
     return False
+
+
+def tls_enabled_in_container(container_info: dict | None) -> bool:
+    """容器启动参数或环境声明了 TLS 证书时，对外端口实际讲 HTTPS。"""
+    flags, env = _container_flags_env(container_info)
+    return infer_https(flags, env)
 
 
 def _listen_bind_host(flags: dict[str, Any]) -> Optional[str]:
@@ -257,7 +393,9 @@ def resolve_effective_port(
             if str(row.get("container_port")) == key:
                 return int(row["host_port"]), True
 
-    if published:
+    # 兜底：仅在发布端口唯一时才可用——多端口容器（如同时映射业务端口与
+    # metrics 9090）时盲取第一个会把 curl/健康探测/连接卡指到错误端口
+    if published and len(published) == 1:
         return int(next(iter(published.values()))), True
 
     return listen, False

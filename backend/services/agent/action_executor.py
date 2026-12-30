@@ -187,6 +187,10 @@ def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
             remote_deleted = exit_code == 0
             if not remote_deleted:
                 remote_error = error or f"exit_code={exit_code}"
+                err_text = remote_error or ""
+                if "No such container" in err_text or "No such object" in err_text:
+                    remote_deleted = True
+                    remote_error = None
             logger.info(
                 "容器删除: %s on %s, exit_code=%s",
                 deploy.service_name,
@@ -196,6 +200,9 @@ def delete_runtime_deployment(db: Session, deploy_id: int) -> dict[str, Any]:
         except Exception as exc:
             remote_error = str(exc)
             logger.warning("删除容器失败 %s: %s", deploy_id, exc)
+
+    if server and not remote_deleted:
+        raise ActionExecutorError(f"删除容器失败: {remote_error or 'unknown'}")
 
     # 部署删除前自动落库为方案（持久保存部署方式，便于后续快速复刻）
     # 失败不阻断删除（用户删除意图优先）；可通过 LIUGUANG_SNAPSHOT_ON_DELETE=0 关闭
@@ -244,6 +251,8 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         service_type=params.get("service_type") or "chat",
         # 可见性随源部署携带；未标记者保持 internal 默认
         visibility="public" if params.get("visibility") == "public" else "internal",
+        api_key=params.get("api_key") or "",
+        protocol=params.get("protocol") or "http",
         extra_env={
             **(params.get("extra_env") or {}),
             # 透传源部署的真实 vLLM 启动参数（vllm serve 风格镜像必须用，否则 unrecognized arguments）
@@ -270,8 +279,8 @@ def execute_clone_deployment(db: Session, params: dict[str, Any]) -> dict[str, A
         service_name=create_req.service_name,
         template_name=create_req.template_name,
         service_type=create_req.service_type,
-        api_key="",
-        protocol="http",
+        api_key=create_req.api_key,
+        protocol=create_req.protocol,
         consul_port=8500,
         allow_consul=False,
         extra_env=create_req.extra_env,
@@ -338,6 +347,8 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
         service_type=params.get("service_type") or "chat",
         # 可见性随方案携带；未标记者保持 internal 默认
         visibility="public" if params.get("visibility") == "public" else "internal",
+        api_key=params.get("api_key") or "",
+        protocol=params.get("protocol") or "http",
         extra_env={
             **(params.get("extra_env") or {}),
             # 透传方案保存的真实 vLLM 启动参数
@@ -364,8 +375,8 @@ def execute_deploy_from_snapshot(db: Session, params: dict[str, Any]) -> dict[st
         service_name=create_req.service_name,
         template_name=create_req.template_name,
         service_type=create_req.service_type,
-        api_key="",
-        protocol="http",
+        api_key=create_req.api_key,
+        protocol=create_req.protocol,
         consul_port=8500,
         allow_consul=False,
         extra_env=create_req.extra_env,

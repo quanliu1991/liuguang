@@ -148,6 +148,26 @@ class SSHCircuitBreaker:
 circuit_breaker = SSHCircuitBreaker()
 
 
+def is_ssh_failure(exc: Exception) -> bool:
+    """判断异常是否为 SSH 连接/执行类故障（用于熔断计数）。
+
+    DB 锁冲突（OperationalError）、JSON 解析错误等与服务器可达性无关的
+    异常不应计入熔断，否则 3 次无关故障就会把服务器误熔断 1-15 分钟。
+    """
+    import socket
+
+    import paramiko
+
+    if isinstance(
+        exc, (paramiko.SSHException, socket.error, socket.timeout, OSError, EOFError)
+    ):
+        return True
+    # TimeoutError 由 exec_command 墙钟超时抛出（远程命令挂死 = 连接不可靠）
+    if isinstance(exc, TimeoutError):
+        return True
+    return False
+
+
 def guard_background_ssh(host: str) -> None:
     """后台周期采集（孪生/扫描/GPU）连接前的守卫。
 

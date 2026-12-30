@@ -222,21 +222,15 @@ class DeploymentCreateIntegrityTest(unittest.TestCase):
                 service_name="svc", server_id=self.server.id, model_id=self.model.id,
                 image="vllm", port=8000, gpus="0"))
 
-    def test_pending_conflict_replaces_old(self):
-        # pending 状态的旧记录允许被同名重建替换（部署失败重试场景）
+    def test_pending_conflict_is_rejected(self):
+        # 进行中的部署不能被同名重建覆盖，否则旧线程会对着已删 id 继续跑
         create_deployment(self.db, DeployCreate(
             service_name="svc2", server_id=self.server.id, model_id=self.model.id,
             image="vllm", port=8001, gpus="0"))
-        d2 = create_deployment(self.db, DeployCreate(
-            service_name="svc2", server_id=self.server.id, model_id=self.model.id,
-            image="vllm", port=8001, gpus="0"))
-        self.assertEqual(d2.status, "pending")
-        # 旧的 pending 行已被替换（不是新增一条同名）
-        count = self.db.query(Deployment).filter(
-            Deployment.service_name == "svc2",
-            Deployment.server_id == self.server.id,
-        ).count()
-        self.assertEqual(count, 1)
+        with self.assertRaises(ValueError):
+            create_deployment(self.db, DeployCreate(
+                service_name="svc2", server_id=self.server.id, model_id=self.model.id,
+                image="vllm", port=8001, gpus="0"))
 
     def test_duplicate_model_name_raises_value_error(self):
         create_model(self.db, ModelCreate(name="qwen2"))

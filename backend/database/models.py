@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, BigInteger, Column, Integer, String, Text, DateTime, text, Boolean, UniqueConstraint
+from sqlalchemy import create_engine, BigInteger, Column, Integer, String, Text, DateTime, text, Boolean, UniqueConstraint, Index
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.ext.declarative import declarative_base
 from datetime import datetime
@@ -357,6 +357,31 @@ class RecipeCache(Base):
     title = Column(String(200), nullable=True)
     payload = Column(Text, nullable=False)  # 完整 recipe JSON
     fetched_at = Column(DateTime, default=datetime.utcnow)
+
+
+class GpuMetricSample(Base):
+    """GPU 指标历史采样：每服务器每卡一行/次。
+
+    由 GpuMetricsSampler 周期采集（默认 60s，SSH nvidia-smi 一条命令），
+    保留窗口由 sampler 滚动清理（默认 14 天）。
+    查询模式：(server_id, gpu_index, sampled_at) 范围扫描 → 联合索引覆盖。
+    """
+
+    __tablename__ = "gpu_metric_samples"
+
+    id = Column(Integer, primary_key=True, index=True)
+    server_id = Column(Integer, nullable=False, index=True)
+    gpu_index = Column(Integer, nullable=False)
+    sampled_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    gpu_util = Column(Integer, nullable=False, default=0)        # 0-100 %
+    memory_used_mi = Column(Integer, nullable=False, default=0)  # MiB
+    memory_total_mi = Column(Integer, nullable=False, default=0) # MiB
+    temperature = Column(Integer, nullable=True)                 # °C
+    power_w = Column(Integer, nullable=True)                     # W
+
+    __table_args__ = (
+        Index("ix_gpu_samples_lookup", "server_id", "gpu_index", "sampled_at"),
+    )
 
 
 def init_db():

@@ -87,8 +87,30 @@ class SSHService:
             raise
 
     def exec_command(self, command, timeout=120):
+        """执行远程命令并等待退出码。
+
+        paramiko 的 timeout 只作用于 socket 读；recv_exit_status() 等的是
+        内部 status_event，不受该超时约束——远程命令挂死（kubectl 卡住、
+        无 --max-time 的 curl 等）时调用线程会永久阻塞，进而杀死
+        scan_scheduler / deploy_watch 的定时链（下一轮 Timer 在本轮返回后
+        才排程）。这里用 exit_status_ready 轮询加墙钟硬超时兜底。
+        """
         try:
             stdin, stdout, stderr = self.client.exec_command(command, timeout=timeout)
+            channel = stdout.channel
+
+            deadline = time.time() + max(float(timeout or 120), 1.0)
+            while not channel.exit_status_ready():
+                if time.time() >= deadline:
+                    try:
+                        channel.close()
+                    except Exception:
+                        pass
+                    raise TimeoutError(
+                        f"远程命令超时 ({timeout}s) 未返回退出码: {command[:120]}"
+                    )
+                time.sleep(0.2)
+
             exit_code = stdout.channel.recv_exit_status()
             output = stdout.read().decode("utf-8", errors="replace")
             error = stderr.read().decode("utf-8", errors="replace")
@@ -167,9 +189,17 @@ class SSHService:
                     continue
                 parts = [p.strip() for p in line.split(",")]
                 if len(parts) >= 4:
-                    gpu_uuid = parts[0]
-                    pid = int(parts[2])
-                    used_mem = int(float(parts[3]))  # MiB
+                    # 逐行容错：MIG/部分驱动下 used_gpu_memory 会输出
+                    # [N/A] / [Not Supported]，一行解析失败不该废掉整轮
+                    # （此前 int() 崩溃 → 返回 [] → 所有不在此列的部署
+                    #  被误判 missing）
+                    try:
+                        gpu_uuid = parts[0]
+                        pid = int(parts[2])
+                        used_mem = int(float(parts[3]))  # MiB
+                    except ValueError:
+                        logger.debug(f"nvidia-smi 行解析跳过: {line[:80]}")
+                        continue
 
                     gpu_id = uuid_to_index.get(gpu_uuid, 0)
                     processes.append({
@@ -180,7 +210,7 @@ class SSHService:
             return processes
         except Exception as e:
             logger.error(f"获取 GPU 进程失败: {str(e)}")
-            return []
+            return None  # 与「没有进程」区分开，避免误触发自动清理
 
     def get_pid_container_info(self, pid):
         """通过 PID 查找所属的容器信息
@@ -249,7 +279,9 @@ class SSHService:
             if ps_output.strip():
                 for line in reversed(ps_output.strip().split("\n")):
                     cid = line.strip()
-                    if len(cid) == 12 and all(c in '0123456789abcdef' for c in cid):
+                    # docker ps -q 输出 64 位全长 ID（12 位截断只出现在表格视图），
+                    # 旧的 len==12 判断让 Method 2 永远匹配不到
+                    if len(cid) >= 12 and all(c in '0123456789abcdef' for c in cid):
                         cmd_name = f"docker inspect --format='{{{{.Name}}}}' {cid}"
                         _, name_output, _ = self.exec_command(cmd_name, timeout=10)
                         name = name_output.strip().lstrip("/")
@@ -1007,10 +1039,14 @@ class SSHService:
             cmd = f"docker inspect {shlex.quote(container_name)}"
             exit_code, output, error = self.exec_command(cmd)
             if exit_code != 0:
+                err_text = f"{error or ''} {output or ''}"
                 logger.error(f"docker inspect 执行失败: {error}")
-                return None
+                # 只有明确「对象不存在」才当成容器没了；daemon/权限错误必须抛出，
+                # 否则扫描清理会把探测失败当成容器消失。
+                if "No such object" in err_text or "No such container" in err_text:
+                    return None
+                raise RuntimeError(f"docker inspect 失败: {error or output or exit_code}")
 
-            import json
             data = json.loads(output)
             if not data:
                 return None
@@ -1151,7 +1187,7 @@ class SSHService:
             }
         except Exception as e:
             logger.error(f"检查容器配置失败: {str(e)}")
-            return None
+            raise
 
     def upload_file(self, local_path, remote_path):
         try:

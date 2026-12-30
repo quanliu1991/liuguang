@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, Response
 from sqlalchemy.orm import Session
 from database.models import init_db, SessionLocal
 from api.server import (
@@ -39,9 +39,11 @@ from api.image import (
     update_image_version,
     delete_image_version,
 )
+from services.container_scan_service import align_stored_deployments
 from services.deploy_service import (
     run_deployment_async,
     get_deploy_progress,
+    mark_interrupted_pending_failed,
 )
 from services.gpu_meta_service import detect_gpu_meta
 from services.gpu_service import get_gpu_status
@@ -64,6 +66,10 @@ from services.curl_generate_service import (
     generate_health_check_url,
 )
 from services.deployment_runtime_service import fetch_runtime_inference_meta
+from services.connection_card_service import (
+    build_connection_card_from_runtime,
+    list_connection_cards,
+)
 from services.model_location_service import (
     list_locations,
     upsert_location,
@@ -127,33 +133,14 @@ def startup():
         if recovered:
             logger.info("已恢复 %d 个残留 running 状态的会话（重置为 error）", recovered)
         # 清理超时 pending 部署：部署线程随进程死掉后 DB 停留 pending，
-        # 前端轮询永远等不到结果；重启时统一落 failed
-        from database.models import Deployment
-        stale_pending = (
-            db.query(Deployment)
-            .filter(Deployment.status == "pending")
-            .all()
-        )
-        for dep in stale_pending:
-            dep.status = "failed"
+        # 前端轮询永远等不到结果；重启时统一落 failed。
+        # 生命周期 starting 不在此列，避免把仍在拉起的容器误标失败。
+        stale_pending = mark_interrupted_pending_failed(db)
         if stale_pending:
-            db.commit()
-            logger.info("已清理 %d 个残留 pending 状态的部署（置为 failed）", len(stale_pending))
-        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
-        from services.deploy_service import reap_stale_agent_deploy_actions
-        reaped = reap_stale_agent_deploy_actions()
-        if reaped:
-            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
-        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
-        from services.deploy_service import reap_stale_agent_deploy_actions
-        reaped = reap_stale_agent_deploy_actions()
-        if reaped:
-            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
-        # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
-        from services.deploy_service import reap_stale_agent_deploy_actions
-        reaped = reap_stale_agent_deploy_actions()
-        if reaped:
-            logger.info("已收割 %d 个卡死的部署类智能体动作（置为 failed）", reaped)
+            logger.info("已清理 %d 个残留 pending 状态的部署（置为 failed）", stale_pending)
+        aligned = align_stored_deployments(db)
+        if aligned:
+            logger.info("已按容器快照对齐 %d 条部署的模型名/GPU/健康状态", aligned)
         # R3：收割遗留卡死的部署类智能体动作（记录已删/长时间无进度）
         from services.deploy_service import reap_stale_agent_deploy_actions
         reaped = reap_stale_agent_deploy_actions()
@@ -164,15 +151,46 @@ def startup():
     finally:
         db.close()
     from services.scan_scheduler import ScanScheduler
-    scheduler = ScanScheduler(app, interval=3600)
+    # 兜底全量扫描间隔可配（默认仍 1 小时）。watch 服务负责分钟级感知，
+    # 这里只兜「发现未登记新服务」的长尾，不必调短。
+    import os as _os
+    _scan_interval = int(_os.environ.get("LIUGUANG_SCAN_INTERVAL", "3600"))
+    scheduler = ScanScheduler(app, interval=_scan_interval)
     scheduler.start()
-    logger.info("定时容器扫描调度器已启动 (每小时)")
+    logger.info("定时容器扫描调度器已启动 (间隔 %d 秒)", _scan_interval)
+
+    # 部署端口心跳监视：TCP 毫秒级探测已知部署端口，状态翻转才触发
+    # 单机深扫（带防抖）。LIUGUANG_WATCH_INTERVAL=0 可关闭。
+    from services.deploy_watch_service import DeployWatchService
+    app.state.deploy_watcher = DeployWatchService()
+    app.state.deploy_watcher.start()
+
+    # 健康状态自动探测：纯外部 HTTP 巡检（无 SSH），周期写库。
+    # LIUGUANG_HEALTH_PROBE_INTERVAL=0 可关闭。
+    from services.health_probe_scheduler import HealthProbeScheduler
+    app.state.health_prober = HealthProbeScheduler()
+    app.state.health_prober.start()
+
+    # GPU 指标历史采样：周期 nvidia-smi 入库（滚动保留），
+    # 供数字孪生「历史趋势」查询。LIUGUANG_GPU_SAMPLE_INTERVAL=0 可关闭。
+    from services.gpu_metrics_sampler import GpuMetricsSampler
+    app.state.gpu_sampler = GpuMetricsSampler()
+    app.state.gpu_sampler.start()
 
 
 @app.on_event("shutdown")
 def shutdown():
     """标记关机中，让 SSE 流式响应尽快返回，避免 uvicorn 'Waiting for connections to close' 卡住。"""
     app.state.shutting_down = True
+    watcher = getattr(app.state, "deploy_watcher", None)
+    if watcher:
+        watcher.stop()
+    prober = getattr(app.state, "health_prober", None)
+    if prober:
+        prober.stop()
+    sampler = getattr(app.state, "gpu_sampler", None)
+    if sampler:
+        sampler.stop()
     logger.info("应用关机：通知 SSE 连接尽快结束")
 
 
@@ -237,6 +255,27 @@ def server_gpu_status(server_id: int, db: Session = Depends(get_db)):
         return {"gpus": gpu_status}
     except Exception as e:
         raise HTTPException(500, str(e))
+
+
+@app.get("/api/servers/{server_id}/gpu-history")
+def server_gpu_history(
+    server_id: int,
+    hours: int = 24,
+    gpu: int | None = None,
+    db: Session = Depends(get_db),
+):
+    """GPU 指标历史时间序列（采样器周期入库）。
+
+    hours: 查询窗口（1-720h）；gpu: 可选过滤单卡。
+    点数超限自动按小时聚合降采样。
+    """
+    from services.gpu_metrics_sampler import query_gpu_history
+
+    server = get_server(db, server_id)
+    if not server:
+        raise HTTPException(404, "Server not found")
+    hours = max(1, min(int(hours), 720))
+    return query_gpu_history(db, server_id, hours=hours, gpu_index=gpu)
 
 
 @app.post("/api/servers/{server_id}/auto-setup")
@@ -532,8 +571,13 @@ def model_gpu_estimates(model_id: int, refresh: bool = False, db: Session = Depe
 
 # ====== Deploy API ======
 @app.get("/api/deployments")
-def list_deployments(db: Session = Depends(get_db)):
-    return get_deployments(db)
+def list_deployments(
+    status: str | None = None,
+    server_id: int | None = None,
+    search: str | None = None,
+    db: Session = Depends(get_db),
+):
+    return get_deployments(db, status=status, server_id=server_id, search=search)
 
 
 @app.post("/api/deployments")
@@ -593,6 +637,53 @@ def delete_deploy(deploy_id: int, db: Session = Depends(get_db)):
         if "not found" in str(exc).lower():
             raise HTTPException(404, "Deployment not found") from exc
         raise HTTPException(500, str(exc)) from exc
+
+
+class BatchDeleteRequest(BaseModel):
+    ids: list[int]
+
+
+@app.post("/api/deployments/batch-delete")
+def batch_delete_deployments(data: BatchDeleteRequest, db: Session = Depends(get_db)):
+    """批量删除部署（治理 stopped 残留等场景）。
+
+    逐条复用单删逻辑（docker rm -f + 自动落库方案 + 删记录），
+    单条失败不中断整体，返回逐条结果由前端汇总展示。
+    """
+    results = []
+    for deploy_id in data.ids:
+        try:
+            delete_runtime_deployment(db, deploy_id)
+            results.append({"id": deploy_id, "ok": True})
+        except Exception as exc:
+            db.rollback()
+            results.append({"id": deploy_id, "ok": False, "error": str(exc)})
+    return {"results": results, "deleted": sum(1 for r in results if r["ok"])}
+
+
+class LifecycleActionRequest(BaseModel):
+    action: str  # stop | start | restart
+
+
+@app.post("/api/deployments/{deploy_id}/lifecycle")
+def deployment_lifecycle(deploy_id: int, data: LifecycleActionRequest, db: Session = Depends(get_db)):
+    """停止 / 启动 / 重启部署容器（保留记录与容器本身）。
+
+    异步执行：容器操作（尤其大模型优雅退出）可能耗时数十秒，
+    请求立即返回 accepted，最终状态由 watch / 扫描回写。
+    """
+    from services.deployment_lifecycle_service import (
+        control_deployment_async,
+        LifecycleError,
+    )
+
+    try:
+        return control_deployment_async(db, deploy_id, data.action)
+    except LifecycleError as exc:
+        msg = str(exc)
+        if "不存在" in msg:
+            raise HTTPException(404, msg)
+        raise HTTPException(400, msg)
 
 
 @app.get("/api/deployments/{deploy_id}/yaml")
@@ -731,6 +822,8 @@ def clone_deploy(deploy_id: int, data: DeployCloneRequest, db: Session = Depends
         template_name=payload["template_name"],
         service_type=payload["service_type"],
         visibility=payload.get("visibility") or "internal",
+        api_key=payload.get("api_key") or "",
+        protocol=payload.get("protocol") or "http",
         extra_env={
             **payload["extra_env"],
             # 源部署真实 vLLM 启动参数（已剥离 entrypoint），用于模板渲染 command；
@@ -873,6 +966,8 @@ def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Sess
         template_name=payload["template_name"],
         service_type=payload["service_type"],
         visibility=payload.get("visibility") or "internal",
+        api_key=payload.get("api_key") or "",
+        protocol=payload.get("protocol") or "http",
         extra_env={
             **payload["extra_env"],
             "vllm_command": payload.get("vllm_command") or [],
@@ -898,8 +993,8 @@ def deploy_from_snapshot(snapshot_id: int, data: SnapshotDeployRequest, db: Sess
         service_name=create_req.service_name,
         template_name=create_req.template_name,
         service_type=create_req.service_type,
-        api_key="",
-        protocol="http",
+        api_key=create_req.api_key,
+        protocol=create_req.protocol,
         consul_port=8500,
         allow_consul=False,
         extra_env=create_req.extra_env,
@@ -915,7 +1010,9 @@ def scan_deployments(db: Session = Depends(get_db)):
     result = {"scanned": 0, "added": 0, "synced": 0, "skipped": 0, "removed": 0, "errors": []}
     for server in servers:
         try:
-            r = scan_server_containers(db, server)
+            # 手动扫描：missing_threshold=1 确认即删（用户点扫描就是要看真实状态；
+            # 自动路径保持默认阈值 2 保守确认）
+            r = scan_server_containers(db, server, missing_threshold=1, bypass_circuit=True)
             for k in ["scanned", "added", "synced", "skipped", "removed"]:
                 result[k] += r.get(k, 0)
             if "errors" in r:
@@ -934,7 +1031,8 @@ def scan_single_server(server_id: int, db: Session = Depends(get_db)):
     server = get_server(db, server_id)
     if not server:
         raise HTTPException(404, "Server not found")
-    result = scan_server_containers(db, server)
+    # 手动扫描：missing_threshold=1 确认即删（理由同上）
+    result = scan_server_containers(db, server, missing_threshold=1, bypass_circuit=True)
     return result
 
 
@@ -1370,7 +1468,7 @@ def image_discover_locations(image_id: int, db: Session = Depends(get_db)):
 
 
 # ====== Deploy Log Streaming API ======
-def generate_deploy_log(deploy_id: int):
+def generate_deploy_log(deploy_id: int, tail: int = 10):
     from api.deploy import get_deployment
     from api.server import get_server
     from services.ssh_service import SSHService
@@ -1401,7 +1499,7 @@ def generate_deploy_log(deploy_id: int):
         status = ssh.check_container_status(service_name)
         yield f"data: [STATUS] 容器状态: {status}\n\n"
 
-        for line in ssh.exec_command_stream(f"docker logs --follow --tail 10 {shlex.quote(service_name)}", timeout=600):
+        for line in ssh.exec_command_stream(f"docker logs --follow --tail {int(tail)} {shlex.quote(service_name)}", timeout=600):
             yield f"data: {line}\n\n"
             if "Error" in line or "error" in line or "Exception" in line or "failed" in line.lower():
                 yield f"data: [ALERT] {line}\n\n"
@@ -1418,13 +1516,115 @@ def generate_deploy_log(deploy_id: int):
 
 
 @app.get("/api/deployments/{deploy_id}/logs")
-def stream_deploy_logs(deploy_id: int):
+def stream_deploy_logs(deploy_id: int, tail: int = 10):
+    """SSE 实时日志流。tail 控制回看行数（断线重连时前端可加大）。"""
     return StreamingResponse(
-        generate_deploy_log(deploy_id),
+        generate_deploy_log(deploy_id, tail=tail),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/deployments/{deploy_id}/logs/export")
+def export_deploy_logs(deploy_id: int, tail: int = 5000):
+    """导出完整容器日志为文本文件（供下载）。
+
+    一次性读取（--tail 上限防 OOM），不走 SSE；大日志走 chunked 文件流。
+    """
+    from api.deploy import get_deployment
+    from api.server import get_server
+    from services.ssh_service import SSHService
+
+    db = SessionLocal()
+    ssh = None
+    try:
+        deploy = get_deployment(db, deploy_id)
+        if not deploy:
+            raise HTTPException(404, "Deployment not found")
+        server = get_server(db, deploy.server_id)
+        if not server:
+            raise HTTPException(404, "Server not found")
+
+        ssh = SSHService(
+            host=server.ip,
+            username=server.ssh_user,
+            key_content=server.ssh_key,
+            port=getattr(server, "ssh_port", None) or 22,
+        )
+        tail_n = max(1, min(int(tail), 100000))
+        # exit_code 非容器名错误不阻塞：容器不存在时返回提示文本
+        code, out, err = ssh.exec_command(
+            f"docker logs --tail {tail_n} --timestamps {shlex.quote(deploy.service_name)} 2>&1",
+            timeout=120,
+        )
+        if code != 0:
+            content = f"# 导出失败: {err or f'exit={code}'}\n"
+        else:
+            content = out or "# 容器无日志输出\n"
+    finally:
+        if ssh is not None:
+            try:
+                ssh.close()
+            except Exception:
+                pass
+        db.close()
+
+    from datetime import datetime as _dt
+
+    filename = f"{deploy.service_name}-logs-{_dt.now().strftime('%Y%m%d-%H%M%S')}.txt"
+    return Response(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+# ====== Realtime Events SSE ======
+def generate_events():
+    """SSE 事件流：部署状态变化实时推送。
+
+    实现为轮询订阅者 buffer（100ms 间隔）而非条件变量——简单可靠，
+    空闲时每秒 10 次空转开销可忽略；客户端断开时 GeneratorExit
+    走 finally 注销订阅者。
+    """
+    import time as _time
+
+    from services import event_bus
+
+    sub_id, buf = event_bus.subscribe()
+    try:
+        yield ": connected\n\n"
+        heartbeat = 0.0
+        while True:
+            # 关机中：立即结束生成器，避免 uvicorn 等待连接关闭卡住
+            if getattr(app.state, "shutting_down", False):
+                return
+            if buf:
+                while buf:
+                    yield f"data: {buf.popleft()}\n\n"
+                heartbeat = _time.monotonic()
+            else:
+                # 15s 无事件发 SSE 注释心跳，防 nginx/代理掐空闲连接
+                if _time.monotonic() - heartbeat > 15:
+                    yield ": ping\n\n"
+                    heartbeat = _time.monotonic()
+                _time.sleep(0.1)
+    finally:
+        event_bus.unsubscribe(sub_id)
+
+
+@app.get("/api/events")
+def stream_events():
+    return StreamingResponse(
+        generate_events(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
         },
     )
 
@@ -1558,9 +1758,19 @@ async def trigger_health_check(deploy_id: int, db: Session = Depends(get_db)):
         runtime=runtime,
     )
 
-    # Update DB
-    deploy.health_status = result["status"]
-    deploy.health_reachability = result.get("reachability") or "unknown"
+    # Update DB。没有 HTTP 状态码的超时/连接失败不能把运行中的服务标成异常。
+    status = result["status"]
+    reach = result.get("reachability") or "unknown"
+    code = int(result.get("status_code") or 0)
+    proto = (result.get("protocol") or "").lower()
+    if code > 0 and proto in ("http", "https"):
+        deploy.protocol = proto
+    if deploy.status == "running" and code == 0 and status in ("timeout", "unhealthy"):
+        deploy.health_status = "unknown"
+        deploy.health_reachability = "unknown"
+    else:
+        deploy.health_status = status
+        deploy.health_reachability = reach
     db.commit()
 
     return {"deploy_id": deploy_id, "health_check": result}
@@ -1687,8 +1897,6 @@ def code_audit_monitor(db: Session = Depends(get_db)):
 @app.get("/api/connection-cards")
 def connection_cards(db: Session = Depends(get_db)):
     """全部部署的统一连接信息卡（base_url / model_name / api_key 状态）。"""
-    from services.connection_card_service import list_connection_cards
-
     return {"cards": list_connection_cards(db)}
 
 
@@ -1697,7 +1905,6 @@ def deployment_connection_card(deploy_id: int, db: Session = Depends(get_db)):
     """单个部署的连接信息卡（详情/复制场景）。"""
     from api.model import get_model
     from api.server import get_server
-    from services.connection_card_service import build_connection_card
 
     deploy = get_deployment(db, deploy_id)
     if not deploy:
@@ -1706,4 +1913,9 @@ def deployment_connection_card(deploy_id: int, db: Session = Depends(get_db)):
     if not server:
         raise HTTPException(404, "Server not found")
     model = get_model(db, deploy.model_id)
-    return build_connection_card(deploy, server, model)
+    runtime = None
+    try:
+        runtime = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port or 0)
+    except Exception:
+        runtime = None
+    return build_connection_card_from_runtime(deploy, server, model, runtime)

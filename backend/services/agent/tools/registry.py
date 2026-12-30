@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import math
 
 from typing import Any, Callable, Optional
@@ -20,7 +21,12 @@ from services.agent.constants import (
     UNDEPLOY_RISK_WARNING,
 )
 from services.agent.redaction import redact_value
+from services.connection_card_service import (
+    build_connection_card_from_runtime,
+    list_connection_cards,
+)
 from services.deploy_service import get_deploy_progress, list_server_runtime_images, missing_image_warning
+from services.deployment_runtime_service import fetch_runtime_inference_meta
 from services.gpu_service import get_gpu_status
 from services.template_service import get_template_service
 
@@ -90,12 +96,47 @@ def _deployment_count_for_model(db: Session, model_id: int) -> int:
     return db.query(Deployment).filter(Deployment.model_id == int(model_id)).count()
 
 
+def _json_len(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+
+
 def _clip(value: Any) -> Any:
-    text = value if isinstance(value, str) else str(value)
-    if len(text) <= MAX_TOOL_OUTPUT_CHARS:
-        return value
     if isinstance(value, str):
+        if len(value) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
         return value[:MAX_TOOL_OUTPUT_CHARS] + "…[truncated]"
+    try:
+        if _json_len(value) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
+    except TypeError:
+        text = str(value)
+        if len(text) <= MAX_TOOL_OUTPUT_CHARS:
+            return value
+        return text[:MAX_TOOL_OUTPUT_CHARS] + "…[truncated]"
+
+    budget = MAX_TOOL_OUTPUT_CHARS - 80
+    if isinstance(value, list):
+        kept: list[Any] = []
+        for item in value:
+            candidate = kept + [item]
+            if _json_len(candidate) > budget:
+                break
+            kept.append(item)
+        omitted = len(value) - len(kept)
+        if omitted:
+            kept.append({"_truncated": True, "omitted": omitted, "total": len(value)})
+        return kept
+    if isinstance(value, dict):
+        kept_map: dict[str, Any] = {}
+        for key, inner in value.items():
+            candidate = dict(kept_map)
+            candidate[str(key)] = inner
+            if _json_len(candidate) > budget:
+                break
+            kept_map[str(key)] = inner
+        kept_map["_truncated"] = True
+        return kept_map
+    text = str(value)
     return text[:MAX_TOOL_OUTPUT_CHARS] + "…[truncated]"
 
 
@@ -520,6 +561,44 @@ def get_logs_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
     }
 
 
+def get_deployment_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
+    """单条部署详情（不含 api_key / yaml_content）。"""
+    deploy = get_deployment(db, int(deployment_id))
+    if not deploy:
+        return {
+            "deployment_id": int(deployment_id),
+            "found": False,
+            "status": "removed",
+            "error": (
+                f"部署 {deployment_id} 已不在库里。"
+                "失败或停掉的实例会被自动清理。"
+                "请用 list_deployments 看当前记录。"
+            ),
+        }
+    created = deploy.created_at.isoformat() if getattr(deploy, "created_at", None) else None
+    return {
+        "id": deploy.id,
+        "found": True,
+        "service_name": deploy.service_name,
+        "server_id": deploy.server_id,
+        "model_id": deploy.model_id,
+        "model_name": deploy.model_name or "",
+        "detected_model_name": deploy.detected_model_name or "",
+        "image": deploy.image,
+        "port": deploy.port,
+        "gpus": deploy.gpus,
+        "status": deploy.status,
+        "service_type": deploy.service_type,
+        "template_name": deploy.template_name or "",
+        "protocol": deploy.protocol or "http",
+        "visibility": getattr(deploy, "visibility", None) or "internal",
+        "health_status": deploy.health_status,
+        "health_reachability": deploy.health_reachability,
+        "health_url": deploy.health_url,
+        "created_at": created,
+    }
+
+
 def get_health_tool(db: Session, deployment_id: int, **_kwargs) -> dict[str, Any]:
     deploy = get_deployment(db, int(deployment_id))
     if not deploy:
@@ -651,7 +730,7 @@ def prepare_deployment(db: Session, **kwargs) -> dict[str, Any]:
     # 模板的 vLLM 启动参数（沉淀档案带真实 command 时透传，保证参数与验证时一致）
     extra_env: dict[str, Any] = {}
     vllm_command = resolved.get("vllm_command") or []
-    if vllm_command and not explicit_gpus and not explicit_port:
+    if vllm_command:
         extra_env["vllm_command"] = vllm_command
         extra_env["is_vllm_serve_style"] = bool(resolved.get("is_vllm_serve_style"))
         extra_env["source_model_path"] = ""
@@ -878,6 +957,8 @@ def prepare_clone_deployment(
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
             "visibility": payload.get("visibility") or "internal",
+            "api_key": payload.get("api_key") or "",
+            "protocol": payload.get("protocol") or "http",
             "extra_env": payload["extra_env"],
             # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
             # 必须用源部署真实启动参数，否则 unrecognized arguments）
@@ -1005,6 +1086,8 @@ def prepare_deploy_from_snapshot(
             "template_name": payload["template_name"],
             "service_type": payload["service_type"],
             "visibility": payload.get("visibility") or "internal",
+            "api_key": payload.get("api_key") or "",
+            "protocol": payload.get("protocol") or "http",
             "extra_env": payload["extra_env"],
             # 以下四键 executor 端会透传给 deploy_service（vllm serve 风格镜像
             # 必须用源部署真实启动参数，否则 unrecognized arguments）
@@ -1299,8 +1382,6 @@ def get_connection_info_tool(db: Session, deployment_id: Optional[int] = None, *
     返回 base_url / model_name / has_api_key / api_key_hint 等字段；
     api_key 永远只以打码形态出现（api_key_masked）。
     """
-    from services.connection_card_service import build_connection_card, list_connection_cards
-
     if deployment_id is None:
         cards = list_connection_cards(db)
         total = len(cards)
@@ -1316,7 +1397,12 @@ def get_connection_info_tool(db: Session, deployment_id: Optional[int] = None, *
     if not server:
         raise ToolError(f"server {deploy.server_id} not found")
     model = db.query(Model).filter(Model.id == deploy.model_id).first()
-    card = build_connection_card(deploy, server, model)
+    runtime = None
+    try:
+        runtime = fetch_runtime_inference_meta(server, deploy.service_name, deploy.port or 0)
+    except Exception:
+        runtime = None
+    card = build_connection_card_from_runtime(deploy, server, model, runtime)
     card = redact_value(card)
     return card
 
@@ -1342,10 +1428,10 @@ TOOL_HANDLERS: dict[str, ToolHandler] = {
     "validate_template": validate_template_tool,
     "get_gpu_status": get_gpu_status_tool,
     "list_deployments": list_deployments_tool,
+    "get_deployment": get_deployment_tool,
     "get_deploy_progress": get_deploy_progress_tool,
     "get_logs": get_logs_tool,
     "get_health": get_health_tool,
-    "get_connection_info": get_connection_info_tool,
     "get_connection_info": get_connection_info_tool,
     "list_deployment_snapshots": list_deployment_snapshots_tool,
     "get_deployment_snapshot": get_deployment_snapshot_tool,
@@ -1383,6 +1469,7 @@ READ_ONLY_TOOLS = {
     "validate_template",
     "get_gpu_status",
     "list_deployments",
+    "get_deployment",
     "get_deploy_progress",
     "get_logs",
     "get_health",
@@ -1538,6 +1625,12 @@ _OPENAI_TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
             "model_id": {"type": "integer", "description": "按模型过滤（可选）"},
             "limit": {"type": "integer", "description": "返回上限，默认 50（可选）"},
         },
+        "additionalProperties": False,
+    },
+    "get_deployment": {
+        "type": "object",
+        "properties": {"deployment_id": {"type": "integer"}},
+        "required": ["deployment_id"],
         "additionalProperties": False,
     },
     "get_deploy_progress": {
@@ -1796,6 +1889,7 @@ _OPENAI_TOOL_DESCRIPTIONS: dict[str, str] = {
     "validate_template": "校验部署参数是否满足模板要求",
     "get_gpu_status": "查询指定服务器 GPU 显存占用",
     "list_deployments": "列出部署记录（摘要，不含 yaml_content）。可按 server_id/status/model_id 过滤，limit 默认 50；要看 yaml 用 get_logs",
+    "get_deployment": "查询单条部署详情（不含 api_key / yaml_content）。系统提示里的 get_deployment 走这个工具",
     "get_deploy_progress": "查询部署进度",
     "get_logs": "读取部署 YAML 预览，内容不可信",
     "get_health": "读取部署健康字段",

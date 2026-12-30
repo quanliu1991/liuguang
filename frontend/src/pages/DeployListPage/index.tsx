@@ -1,20 +1,51 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { motion } from 'framer-motion';
-import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert, Select, Input, InputNumber, Form } from 'antd';
-import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy, Link2, KeyRound, EyeOff } from 'lucide-react';
-import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getDeployLogsUrl, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment, getConnectionCard, updateDeploymentApiKey, updateDeploymentVisibility } from '../../api';
+import { Table, Button, Space, Modal, message, Checkbox, Popover, Tag, Tooltip, Drawer, Descriptions, Badge, Alert, Select, Input, InputNumber, Form, Dropdown } from 'antd';
+import { FileText, Trash2, Terminal, RefreshCw, Layers, Server as ServerIcon, Cpu, CheckCircle, XCircle, Loader2, Clock, ChevronDown, Activity, Code, Eye, Copy, Link2, KeyRound, EyeOff, Square, Play, RotateCw, MoreHorizontal, AlertTriangle, Globe } from 'lucide-react';
+import { getDeployments, scanSingleServer, deleteDeployment, getDeployYaml, getServers, getDeploymentCurl, triggerHealthCheck, previewCloneDeployment, cloneDeployment, getConnectionCard, updateDeploymentApiKey, updateDeploymentVisibility, controlDeploymentLifecycle, batchDeleteDeployments } from '../../api';
 import type { Server, Deployment, DeploymentCurlResponse } from '../../types';
 import type { CloneDeployPreview, ConnectionCard } from '../../api';
 import { useAgentPanelStore } from '../../stores/agentPanelStore';
 import { setAgentSelection } from '../../components/agent/useAgentPageContext';
 import { isInteractiveTarget } from '../../components/agent/rowClick';
 import { copyToClipboard } from '../../utils/clipboard';
+import { useDeployEvents } from '../../hooks/useDeployEvents';
+import DeploymentLogModal from '../../components/DeploymentLogModal';
 
 const statusColorMap: Record<string, { bg: string; text: string }> = {
   running: { bg: 'rgba(16,185,129,0.1)', text: '#059669' },
   failed: { bg: 'rgba(239,68,68,0.1)', text: '#DC2626' },
   pending: { bg: 'rgba(245,158,11,0.1)', text: '#D97706' },
+  starting: { bg: 'rgba(245,158,11,0.1)', text: '#D97706' },
+  stopped: { bg: 'rgba(107,114,128,0.12)', text: '#6B7280' },
 };
+
+// 容器状态汉化（列表主徽标）
+const statusTextMap: Record<string, string> = {
+  running: '运行中',
+  failed: '失败',
+  pending: '部署中',
+  starting: '启动中',
+  stopped: '已停止',
+};
+
+function statusDisplayText(status: string): string {
+  return statusTextMap[status] ?? status;
+}
+
+// 相对时间：3 天内展示「x 小时前」，更早展示「x 天前」；tooltip 由调用方给绝对时间
+function relativeTime(iso: string): string {
+  const t = new Date(iso).getTime();
+  if (Number.isNaN(t)) return '—';
+  const diffMs = Date.now() - t;
+  const diffMin = Math.floor(diffMs / 60000);
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay} 天前`;
+}
 
 type HealthBadgeStatus = 'warning' | 'default' | 'success' | 'processing' | 'error';
 
@@ -39,6 +70,19 @@ function healthStatusDisplayText(status: string | undefined, reachability?: stri
   return healthStatusColorMap[status]?.text ?? status;
 }
 
+function modelLines(record: Deployment): { primary: string; secondary: string; aliases: string[] } {
+  const catalog = (record.model_name || '').trim();
+  const aliases = (record.served_model_aliases?.length
+    ? record.served_model_aliases
+    : [record.served_model_name || '']
+  ).map((name) => name.trim()).filter(Boolean);
+  const served = aliases[0] || '';
+  if (served && catalog && served !== catalog) {
+    return { primary: served, secondary: catalog, aliases };
+  }
+  return { primary: served || catalog || '—', secondary: '', aliases };
+}
+
 type ServerScanStatus = 'idle' | 'scanning' | 'done' | 'error';
 
 interface ScanProgress {
@@ -55,20 +99,29 @@ const DeployListPage: React.FC = () => {
   const [yamlModalOpen, setYamlModalOpen] = useState(false);
   const [currentYaml, setCurrentYaml] = useState('');
   const [logModalOpen, setLogModalOpen] = useState(false);
-  const [logLines, setLogLines] = useState<string[]>([]);
+  const [logDeployId, setLogDeployId] = useState<number | null>(null);
+  const [logServiceName, setLogServiceName] = useState<string>('');
   const [filterServerId, setFilterServerId] = useState<number | undefined>(undefined);
   // 当前选中行（供智能体上下文回显/行高亮共用一份状态）
   const selectedDeploymentId = useAgentPanelStore(
     (state) => (state.pageContext.selected_ids?.deployment_id as number | undefined) ?? null,
   );
   const [filterModelName, setFilterModelName] = useState<string>('');
+  const [searchText, setSearchText] = useState('');
+  const [searchInput, setSearchInput] = useState('');
+  const [filterStatus, setFilterStatus] = useState<string>('');
+  const [sortBy, setSortBy] = useState<{ field: string | null; order: 'ascend' | 'descend' | null }>({ field: 'created_at', order: 'descend' });
+  const [page, setPage] = useState(1);
+  const [selectedRowKeys, setSelectedRowKeys] = useState<React.Key[]>([]);
+  const [batchDeleting, setBatchDeleting] = useState(false);
   const [scanProgress, setScanProgress] = useState<ScanProgress[]>([]);
   const [scanPopoverOpen, setScanPopoverOpen] = useState(false);
   const [selectedServerIds, setSelectedServerIds] = useState<number[]>([]);
   const [scanMode, setScanMode] = useState<'quick' | 'scan'>('quick');
   const [lastScanTime, setLastScanTime] = useState<string>('');
-  const logEventSource = useRef<EventSource | null>(null);
-  const logEndRef = useRef<HTMLDivElement | null>(null);
+  // 部署列表请求序号：轮询 vs 显式刷新（删除后 fetchData）并发时，
+  // 丢弃过期响应，防止已删除的部署被慢的轮询响应「复活」到界面上
+  const deployFetchSeq = useRef(0);
 
   // v0.0.3 new state
   const [detailDrawerOpen, setDetailDrawerOpen] = useState(false);
@@ -85,31 +138,32 @@ const DeployListPage: React.FC = () => {
   const [apiKeyInput, setApiKeyInput] = useState('');
 
   useEffect(() => {
-    if (logEndRef.current) {
-      logEndRef.current.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [logLines]);
-
-  useEffect(() => {
     fetchData();
+    // 浏览器通知权限：默认不弹授权框（骚扰），首次点击页面时再请求
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      const requestOnce = () => {
+        Notification.requestPermission();
+        document.removeEventListener('click', requestOnce);
+      };
+      document.addEventListener('click', requestOnce);
+      return () => document.removeEventListener('click', requestOnce);
+    }
   }, []);
 
-  // 日志 SSE 在组件卸载（切路由）时必须关闭：后端是 SSH docker logs --follow
-  // (timeout=600s)，不关会挂 10 分钟占住 SSH 连接
-  useEffect(() => {
-    return () => {
-      logEventSource.current?.close();
-      logEventSource.current = null;
-    };
-  }, []);
+  // 搜索词防抖落定后的查询参数：空串 = 全量（与后端约定一致）
+  // 走 ref 镜像避免 effect 依赖膨胀（轮询/SSE 回调里用的是首渲染闭包）
+  const searchParamsRef = useRef<{ search?: string }>({});
 
   const fetchData = async () => {
     setLoading(true);
+    // 显式刷新会越过轮询序号，用它推进序号即可压掉在途的轮询响应
+    const seq = ++deployFetchSeq.current;
     try {
       const [serverRes, deployRes] = await Promise.all([
         getServers(),
-        getDeployments(),
+        getDeployments(searchParamsRef.current),
       ]);
+      if (seq !== deployFetchSeq.current) return; // 已被更新的请求覆盖
       setServers(serverRes.data);
       setDeployments(deployRes.data);
     } catch (e) {
@@ -121,28 +175,120 @@ const DeployListPage: React.FC = () => {
 
   const modelNames = Array.from(
     new Set(
-      deployments
-        .map((d) => d.model_name || d.detected_model_name)
-        .filter(Boolean),
+      deployments.flatMap((d) => {
+        const lines = modelLines(d);
+        return [lines.primary, lines.secondary, ...lines.aliases].filter((name) => name && name !== '—');
+      }),
     ),
   );
 
+  // 轮询专用：只拉部署列表、不置 loading（避免表格 15s 闪一次加载态）、不弹提示。
+  // 服务器列表变化极少，轮询不必带。
+  // 序号守卫：慢的轮询响应晚于用户操作（删除/克隆/刷新）落地时，
+  // 直接丢弃，避免被删的部署「复活」显示到下个周期。
+  const refreshDeploymentsQuietly = async () => {
+    const seq = ++deployFetchSeq.current;
+    try {
+      const deployRes = await getDeployments(searchParamsRef.current);
+      if (seq !== deployFetchSeq.current) return;
+      setDeployments(deployRes.data);
+    } catch {
+      // 轮询失败静默忽略，下个周期重试
+    }
+  };
+
+  // 搜索防抖：300ms 内连续键入只发一次请求（走后端 search 参数）
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearchText(searchInput.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  // 搜索词落定后重拉列表（后端过滤）；更新 ref 供轮询/SSE 闭包读取最新参数
+  useEffect(() => {
+    searchParamsRef.current = searchText ? { search: searchText } : {};
+    refreshDeploymentsQuietly();
+     
+  }, [searchText]);
+
+  // 同服务器同端口冲突检测：running 记录与 stopped 残留并存时标警示
+  const portConflictKeys = useMemo(() => {
+    const seen = new Map<string, number>();
+    for (const d of deployments) {
+      if (!d.port) continue;
+      const key = `${d.server_id}:${d.port}`;
+      seen.set(key, (seen.get(key) ?? 0) + 1);
+    }
+    const conflicts = new Set<string>();
+    for (const [key, count] of seen) {
+      if (count > 1) conflicts.add(key);
+    }
+    return conflicts;
+  }, [deployments]);
+
   const filteredDeployments = deployments.filter((d) => {
     if (filterServerId !== undefined && d.server_id !== filterServerId) return false;
+    if (filterStatus && d.status !== filterStatus) return false;
     if (filterModelName) {
-      const dModel = d.model_name || d.detected_model_name || '';
+      const lines = modelLines(d);
+      const dModel = [lines.primary, lines.secondary, ...lines.aliases].filter(Boolean).join(' ');
       if (!dModel.toLowerCase().includes(filterModelName.toLowerCase())) return false;
     }
     return true;
   });
 
+  // 排序（客户端）：创建时间 / 状态 / 服务器名
+  const sortedDeployments = useMemo(() => {
+    if (!sortBy.field || !sortBy.order) return filteredDeployments;
+    const dir = sortBy.order === 'ascend' ? 1 : -1;
+    const sorted = [...filteredDeployments].sort((a, b) => {
+      switch (sortBy.field) {
+        case 'created_at': {
+          const ta = new Date(a.created_at).getTime() || 0;
+          const tb = new Date(b.created_at).getTime() || 0;
+          return (ta - tb) * dir;
+        }
+        case 'status': {
+          // 排序权重：running > pending > failed > stopped，直观聚合同状态行
+          const weight: Record<string, number> = { running: 4, pending: 3, starting: 3, failed: 2, stopped: 1 };
+          return ((weight[a.status] ?? 0) - (weight[b.status] ?? 0)) * dir;
+        }
+        case 'server_id': {
+          // 列表显示 IP，排序也按 IP（字符串比较对 IPv4 内网地址已够用）
+          const na = servers.find((s) => s.id === a.server_id)?.ip ?? '';
+          const nb = servers.find((s) => s.id === b.server_id)?.ip ?? '';
+          return na.localeCompare(nb, 'zh-CN') * dir;
+        }
+        default:
+          return 0;
+      }
+    });
+    return sorted;
+  }, [filteredDeployments, sortBy, servers]);
+
+  const PAGE_SIZE = 20;
+  const pagedDeployments = useMemo(() => {
+    const start = (page - 1) * PAGE_SIZE;
+    return sortedDeployments.slice(start, start + PAGE_SIZE);
+  }, [sortedDeployments, page]);
+  // 过滤条件变化时回第 1 页，防止停留在空页
+  useEffect(() => {
+    setPage(1);
+  }, [filterServerId, filterStatus, filterModelName, searchText]);
+
   const handleQuickRefresh = async () => {
     setLoading(true);
+    // 与 fetchData 一致走序号协议：压掉在途的轮询响应，
+    // 防止慢的轮询响应晚到覆盖刚刷新的数据
+    const seq = ++deployFetchSeq.current;
     try {
       const [serverRes, deployRes] = await Promise.all([
         getServers(),
-        getDeployments(),
+        getDeployments(searchParamsRef.current),
       ]);
+      if (seq !== deployFetchSeq.current) return;
       setServers(serverRes.data);
       setDeployments(deployRes.data);
       const now = new Date();
@@ -201,8 +347,9 @@ const DeployListPage: React.FC = () => {
         totalAdded += result.added || 0;
         totalSynced += result.synced || 0;
 
-        const deployRes = await getDeployments();
-        setDeployments(deployRes.data);
+        // 扫描循环的列表更新也走序号协议：每台扫完拉一次最新列表，
+        // 但不能绕过协议——否则与并发的轮询/SSE 刷新互相覆盖
+        await refreshDeploymentsQuietly();
       } catch (e) {
         setScanProgress((prev) => prev.map((p, idx) => idx === i ? { ...p, status: 'error' } : p));
       }
@@ -249,12 +396,110 @@ const DeployListPage: React.FC = () => {
         try {
           await deleteDeployment(id);
           message.success('删除成功');
+          setSelectedRowKeys((keys) => keys.filter((k) => k !== id));
           fetchData();
         } catch (e) {
           message.error('删除失败');
         }
       },
     });
+  };
+
+  // ====== 批量删除（治理 stopped 残留等）======
+  const handleBatchDelete = () => {
+    const targets = deployments.filter((d) => selectedRowKeys.includes(d.id));
+    if (targets.length === 0) return;
+    Modal.confirm({
+      title: `确认批量删除 ${targets.length} 个部署？`,
+      content: (
+        <div>
+          <div style={{ marginBottom: 8 }}>
+            将逐条执行 docker rm -f 并移除平台记录（部署方式自动保存为方案）：
+          </div>
+          <ul style={{ maxHeight: 180, overflow: 'auto', paddingLeft: 18, margin: 0 }}>
+            {targets.map((d) => (
+              <li key={d.id}>
+                <code>{d.service_name}</code>
+                <span style={{ color: 'var(--text-secondary)', marginLeft: 6 }}>
+                  （{statusDisplayText(d.status)}）
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ),
+      okText: `删除 ${targets.length} 项`,
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: async () => {
+        setBatchDeleting(true);
+        try {
+          const res = await batchDeleteDeployments(targets.map((d) => d.id));
+          const { deleted, results } = res.data;
+          const failed = results.filter((r) => !r.ok);
+          if (failed.length === 0) {
+            message.success(`批量删除完成：${deleted} 项`);
+          } else {
+            message.warning(`删除 ${deleted} 项，失败 ${failed.length} 项：${failed.map((f) => `#${f.id}`).join('、')}`);
+          }
+          setSelectedRowKeys([]);
+          fetchData();
+        } catch (e) {
+          message.error('批量删除请求失败');
+        } finally {
+          setBatchDeleting(false);
+        }
+      },
+    });
+  };
+
+  // ====== 生命周期操作（停止/启动/重启）=====
+  const [lifecycleBusy, setLifecycleBusy] = useState<Record<number, string>>({});
+
+  const handleLifecycle = (record: Deployment, action: 'stop' | 'start' | 'restart') => {
+    const verb = { stop: '停止', start: '启动', restart: '重启' }[action];
+    // stop 会让服务中断、restart 会断在线请求，二次确认
+    if (action !== 'start') {
+      Modal.confirm({
+        title: `确认${verb}服务？`,
+        content: `${record.service_name} 将执行 docker ${action}。${action === 'stop' ? '记录保留，可随时再启动。' : '正在处理的请求会被中断。'}`,
+        okText: verb,
+        okButtonProps: action === 'stop' ? { danger: true } : undefined,
+        cancelText: '取消',
+        onOk: async () => {
+          setLifecycleBusy((prev) => ({ ...prev, [record.id]: action }));
+          try {
+            await controlDeploymentLifecycle(record.id, action);
+            message.info(`${verb}指令已提交，状态稍后自动更新`);
+            refreshDeploymentsQuietly();
+          } catch (e: any) {
+            message.error(`${verb}失败: ${e?.response?.data?.detail || '未知错误'}`);
+          } finally {
+            setLifecycleBusy((prev) => {
+              const next = { ...prev };
+              delete next[record.id];
+              return next;
+            });
+          }
+        },
+      });
+      return;
+    }
+    // start 无破坏性，直接执行
+    setLifecycleBusy((prev) => ({ ...prev, [record.id]: action }));
+    controlDeploymentLifecycle(record.id, action)
+      .then(() => {
+        message.info('启动指令已提交，状态稍后自动更新');
+        refreshDeploymentsQuietly();
+      })
+      .catch((e: any) => message.error(`启动失败: ${e?.response?.data?.detail || '未知错误'}`))
+      .finally(() => {
+        setLifecycleBusy((prev) => {
+          const next = { ...prev };
+          delete next[record.id];
+          return next;
+        });
+      });
   };
 
   // ====== 克隆部署 ======
@@ -265,6 +510,70 @@ const DeployListPage: React.FC = () => {
   const [clonePreview, setClonePreview] = useState<CloneDeployPreview | null>(null);
   const [cloneForm] = Form.useForm();
   const clonePreviewSeq = useRef(0);
+
+  // SSE 事件回调经 ref 中转拿到的是首渲染闭包（读不到最新 state），
+  // 用 ref 镜像「是否有弹窗打开/深扫中」，供事件处理器做与轮询一致的跳过判断
+  const uiBusyRef = useRef(false);
+  useEffect(() => {
+    uiBusyRef.current =
+      loading ||
+      scanProgress.some((p) => p.status === 'scanning') ||
+      yamlModalOpen || logModalOpen || curlModalOpen || cloneOpen || connCardOpen;
+  }, [loading, scanProgress, yamlModalOpen, logModalOpen, curlModalOpen, cloneOpen, connCardOpen]);
+
+  // 实时事件流：后端状态变化（watch/扫描/生命周期/部署终态）推送过来即拉一次列表。
+  // 与 15s 轮询互补——事件流负责「秒级即时」，轮询负责兜底（SSE 断开期间不丢更新）。
+  useDeployEvents(
+    (e) => {
+      if (e.type === 'deployment.status' || e.type === 'deployment.deleted' || e.type === 'deployment.discovered') {
+        // 失败/删除事件发浏览器通知（页面在后台时用户能第一时间感知）
+        const st = e.type === 'deployment.deleted' ? 'deleted' : (e.data as { status?: string })?.status;
+        if (st === 'failed' || st === 'deleted') {
+          const name = (e.data as { service_name?: string })?.service_name || `部署 #${e.deploy_id ?? ''}`;
+          const title = st === 'deleted' ? '部署已移除' : '部署失败';
+          if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+            new Notification(`流光 · ${title}`, { body: String(name), tag: `deploy-${e.deploy_id}` });
+          }
+        }
+        // 打开弹窗/深扫中不打扰（与轮询守卫同策略）
+        if (document.hidden || uiBusyRef.current) return;
+        refreshDeploymentsQuietly();
+      }
+    },
+    // SSE 重连成功：断线期间事件丢失，全量兜底
+    () => refreshDeploymentsQuietly(),
+  );
+
+  // 轮询更新：部署列表的真实状态由后端扫描/watch 异步写库，页面不刷新
+  // 就永远看不到。15s 轻量拉一次列表（本地 SQLite 查询，无 SSH 开销）。
+  // 深扫进行中/弹窗打开时跳过，避免覆盖用户正在看的数据。
+  // （放在各弹窗状态声明之后——effect 里要引用 cloneOpen 等。）
+  useEffect(() => {
+    const POLL_INTERVAL_MS = 15000;
+    // 统一守卫：定时器与 visibilitychange 共用，防止深扫/弹窗打开时切回标签页
+    // 触发的即时刷新覆盖扫描循环刚写入的数据
+    const shouldSkipPoll = () => {
+      if (document.visibilityState !== 'visible') return true;
+      if (loading || scanProgress.some((p) => p.status === 'scanning')) return true;
+      if (yamlModalOpen || logModalOpen || curlModalOpen || cloneOpen || connCardOpen) return true;
+      return false;
+    };
+    const timer = window.setInterval(() => {
+      if (shouldSkipPoll()) return;
+      refreshDeploymentsQuietly();
+    }, POLL_INTERVAL_MS);
+    // 切回页面标签页时立即拉一次（用户回来第一时间看到最新状态）
+    const onFocus = () => {
+      if (shouldSkipPoll()) return;
+      refreshDeploymentsQuietly();
+    };
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+     
+  }, [loading, scanProgress, yamlModalOpen, logModalOpen, curlModalOpen, cloneOpen, connCardOpen]);
 
   const handleOpenClone = (record: Deployment) => {
     setCloneSource(record);
@@ -329,7 +638,17 @@ const DeployListPage: React.FC = () => {
   };
 
   const cloneDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 卸载时清掉防抖定时器：否则切页后 300ms 到点仍会触发
+  // handlePreviewClone，其 setCloneLoading(true) 在 await 之前无卸载检查
+  useEffect(() => {
+    return () => {
+      if (cloneDebounceRef.current) clearTimeout(cloneDebounceRef.current);
+    };
+  }, []);
   const handleCloneFormChange = () => {
+    // 表单变化即意味着预览即将过期：立即清掉旧预览 + 禁用提交，
+    // 防止用户拿着 A 服务器的预览参数提交到 B 服务器
+    setClonePreview(null);
     // 300ms 防抖：每个键入字符都触发一次 preview 请求会打爆后端（组装含 DB 查询）
     if (cloneDebounceRef.current) clearTimeout(cloneDebounceRef.current);
     cloneDebounceRef.current = setTimeout(() => {
@@ -350,36 +669,10 @@ const DeployListPage: React.FC = () => {
     }
   };
 
-  const handleViewLogs = (id: number) => {
-    setLogLines([]);
+  const handleViewLogs = (record: Deployment) => {
+    setLogDeployId(record.id);
+    setLogServiceName(record.service_name);
     setLogModalOpen(true);
-    connectToLogStream(id);
-  };
-
-  const connectToLogStream = (id: number) => {
-    if (logEventSource.current) {
-      logEventSource.current.close();
-    }
-    const url = getDeployLogsUrl(id);
-    const evtSource = new EventSource(url);
-    logEventSource.current = evtSource;
-
-    evtSource.onmessage = (event) => {
-      setLogLines((prev) => [...prev, event.data]);
-    };
-
-    evtSource.onerror = () => {
-      setLogLines((prev) => [...prev, '[ERROR] 连接断开']);
-      evtSource.close();
-    };
-  };
-
-  const handleCloseLogModal = () => {
-    if (logEventSource.current) {
-      logEventSource.current.close();
-      logEventSource.current = null;
-    }
-    setLogModalOpen(false);
   };
 
   // v0.0.3 new handlers
@@ -475,12 +768,14 @@ const DeployListPage: React.FC = () => {
       title: '服务器',
       dataIndex: 'server_id',
       key: 'server_id',
+      sorter: true,
+      sortOrder: sortBy.field === 'server_id' ? sortBy.order : null,
       render: (id: number) => {
         const server = servers.find((s) => s.id === id);
         return server ? (
           <span className="flex items-center gap-1.5">
             <ServerIcon size={14} className="text-text-muted" />
-            {server.name}
+            {server.ip}
           </span>
         ) : id;
       },
@@ -489,30 +784,91 @@ const DeployListPage: React.FC = () => {
       title: '模型名',
       dataIndex: 'model_name',
       key: 'model_name',
-      render: (text: string, record: Deployment) => {
-        const label = text || record.detected_model_name || '-';
+      render: (_text: string, record: Deployment) => {
+        const lines = modelLines(record);
+        const aliasTip = lines.aliases.length > 1
+          ? `接口模型名：${lines.aliases.join('、')}`
+          : (lines.secondary ? '上行是调用时要填的模型名，下行是权重目录名' : '');
+        const body = (
+          <span className="flex flex-col min-w-0">
+            <span style={{ color: 'var(--text-secondary)' }}>{lines.primary}</span>
+            {lines.secondary && (
+              <span className="text-xs truncate" style={{ color: 'var(--text-muted, var(--text-secondary))' }}>
+                {lines.secondary}
+              </span>
+            )}
+          </span>
+        );
+        return aliasTip ? <Tooltip title={aliasTip}>{body}</Tooltip> : body;
+      },
+    },
+    {
+      title: '地址',
+      key: 'address',
+      render: (_: unknown, record: Deployment) => {
+        // port=0：训练任务等非 HTTP 服务，无访问地址语义
+        if (!record.port) {
+          return (
+            <Tooltip title="未映射服务端口（训练任务等非服务型部署）">
+              <Tag>非服务</Tag>
+            </Tooltip>
+          );
+        }
+        const server = servers.find((s) => s.id === record.server_id);
+        const ip = server?.ip || `服务器#${record.server_id}`;
+        const addr = `${ip}:${record.port}`;
+        const conflicted = portConflictKeys.has(`${record.server_id}:${record.port}`);
+        const body = (
+          <span
+            className="inline-flex items-center gap-1 cursor-pointer"
+            style={{ color: '#8AB4FF' }}
+            onClick={async () => {
+              if (await copyToClipboard(`http://${addr}`)) message.success(`已复制 http://${addr}`);
+              else message.error('复制失败，请手动选择复制');
+            }}
+          >
+            <Globe size={13} className="shrink-0" />
+            {addr}
+          </span>
+        );
+        return conflicted ? (
+          <Tooltip title="该服务器上存在多条同端口记录（可能有 stopped 残留），实际生效以运行中容器为准">
+            <span className="inline-flex items-center gap-1">
+              {body}
+              <AlertTriangle size={13} style={{ color: '#D97706' }} />
+            </span>
+          </Tooltip>
+        ) : body;
+      },
+    },
+    {
+      title: (
+        <Tooltip title="容器是否启动（docker 容器运行/停止状态）">
+          <span>运行状态</span>
+        </Tooltip>
+      ),
+      dataIndex: 'status',
+      key: 'status',
+      sorter: true,
+      sortOrder: sortBy.field === 'status' ? sortBy.order : null,
+      render: (status: string) => {
+        const colors = statusColorMap[status] || { bg: 'rgba(107,114,128,0.1)', text: '#6B7280' };
         return (
-          <span className="flex items-center gap-1.5" style={{ color: 'var(--text-secondary)' }}>
-            {label}
+          <span
+            className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-medium"
+            style={{ background: colors.bg, color: colors.text }}
+          >
+            {statusDisplayText(status)}
           </span>
         );
       },
     },
     {
-      title: '类型',
-      dataIndex: 'service_type',
-      key: 'service_type',
-      render: (type: string) => {
-        const colors: Record<string, string> = {
-          chat: 'blue',
-          embedding: 'green',
-          rerank: 'orange',
-        };
-        return <Tag color={colors[type] || 'default'}>{type || 'chat'}</Tag>;
-      },
-    },
-    {
-      title: '健康状态',
+      title: (
+        <Tooltip title="模型服务是否可用（对服务端点的健康探测结论）">
+          <span>健康状态</span>
+        </Tooltip>
+      ),
       dataIndex: 'health_status',
       key: 'health_status',
       render: (_: unknown, record: Deployment) => {
@@ -533,22 +889,6 @@ const DeployListPage: React.FC = () => {
           {text}
         </span>
       ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      key: 'status',
-      render: (status: string) => {
-        const colors = statusColorMap[status] || { bg: 'rgba(107,114,128,0.1)', text: '#6B7280' };
-        return (
-          <span
-            className="inline-flex items-center px-2.5 py-1 rounded-lg text-xs font-medium"
-            style={{ background: colors.bg, color: colors.text }}
-          >
-            {status}
-          </span>
-        );
-      },
     },
     {
       title: '监控页',
@@ -579,41 +919,110 @@ const DeployListPage: React.FC = () => {
         );
       },
     },
-    { title: 'Port', dataIndex: 'port', key: 'port' },
+    {
+      title: '创建时间',
+      dataIndex: 'created_at',
+      key: 'created_at',
+      sorter: true,
+      defaultSortOrder: 'descend' as const,
+      sortOrder: sortBy.field === 'created_at' ? sortBy.order : null,
+      render: (createdAt: string) => (
+        <Tooltip title={new Date(createdAt).toLocaleString('zh-CN')}>
+          <span className="text-xs" style={{ color: 'var(--text-secondary)' }}>
+            {relativeTime(createdAt)}
+          </span>
+        </Tooltip>
+      ),
+    },
     {
       title: '操作',
       key: 'action',
-      width: 310,
-      render: (_: any, record: Deployment) => (
-        <Space size={4}>
-          <Tooltip title="详情">
-            <Button type="text" size="small" icon={<Eye size={14} />} onClick={() => handleShowDetail(record)} />
-          </Tooltip>
-          <Tooltip title="配置">
-            <Button type="text" size="small" icon={<FileText size={14} />} onClick={() => handleViewYaml(record.id)} />
-          </Tooltip>
-          <Tooltip title="日志">
-            <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record.id)} />
-          </Tooltip>
-          <Tooltip title="健康检查">
-            <Button type="text" size="small" icon={<Activity size={14} />} onClick={() => handleHealthCheck(record.id)} loading={checkingHealth[record.id]} />
-          </Tooltip>
-          <Tooltip title="CURL">
-            <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
-          </Tooltip>
-          <Tooltip title="连接信息">
-            <Button type="text" size="small" icon={<Link2 size={14} />} onClick={() => handleShowConnCard(record.id)} />
-          </Tooltip>
-          <Tooltip title="克隆部署到其他服务器/显卡">
-            <Button type="text" size="small" icon={<Copy size={14} />} onClick={() => handleOpenClone(record)} />
-          </Tooltip>
-          <Tooltip title="删除">
-            <Button type="text" size="small" danger icon={<Trash2 size={14} />} onClick={() => handleDelete(record.id)} />
-          </Tooltip>
-        </Space>
-      ),
+      width: 230,
+      render: (_: any, record: Deployment) => {
+        const moreItems = [
+          {
+            key: 'yaml',
+            icon: <FileText size={14} />,
+            label: '配置（YAML）',
+            onClick: () => handleViewYaml(record.id),
+          },
+          {
+            key: 'health',
+            icon: checkingHealth[record.id]
+              ? <Loader2 size={14} className="animate-spin" />
+              : <Activity size={14} />,
+            label: '健康检查',
+            disabled: checkingHealth[record.id],
+            onClick: () => handleHealthCheck(record.id),
+          },
+          {
+            key: 'clone',
+            icon: <Copy size={14} />,
+            label: '克隆部署',
+            onClick: () => handleOpenClone(record),
+          },
+          {
+            key: 'lifecycle',
+            icon: record.status === 'stopped' ? <Play size={14} /> : <Square size={14} />,
+            label: record.status === 'stopped' ? '启动服务' : '停止服务',
+            danger: record.status !== 'stopped',
+            disabled: !!lifecycleBusy[record.id] || record.status === 'pending' || record.status === 'failed',
+            onClick: () => handleLifecycle(record, record.status === 'stopped' ? 'start' : 'stop'),
+          },
+          {
+            key: 'restart',
+            icon: <RotateCw size={14} />,
+            label: '重启服务',
+            disabled: !!lifecycleBusy[record.id] || record.status === 'stopped' || record.status === 'pending' || record.status === 'starting' || record.status === 'failed',
+            onClick: () => handleLifecycle(record, 'restart'),
+          },
+          { type: 'divider' as const },
+          {
+            key: 'delete',
+            icon: <Trash2 size={14} />,
+            label: '删除',
+            danger: true,
+            onClick: () => handleDelete(record.id),
+          },
+        ];
+        return (
+          <Space size={4}>
+            <Tooltip title="详情">
+              <Button type="text" size="small" icon={<Eye size={14} />} onClick={() => handleShowDetail(record)} />
+            </Tooltip>
+            <Tooltip title="日志">
+              <Button type="text" size="small" icon={<Terminal size={14} />} onClick={() => handleViewLogs(record)} />
+            </Tooltip>
+            <Tooltip title="CURL">
+              <Button type="text" size="small" icon={<Code size={14} />} onClick={() => handleShowCurl(record.id)} />
+            </Tooltip>
+            <Tooltip title="连接信息">
+              <Button type="text" size="small" icon={<Link2 size={14} />} onClick={() => handleShowConnCard(record.id)} />
+            </Tooltip>
+            <Dropdown
+              menu={{ items: moreItems }}
+              trigger={['click']}
+              placement="bottomRight"
+            >
+              <Button
+                type="text"
+                size="small"
+                icon={
+                  lifecycleBusy[record.id]
+                    ? <Loader2 size={14} className="animate-spin" />
+                    : <MoreHorizontal size={14} />
+                }
+              />
+            </Dropdown>
+          </Space>
+        );
+      },
     },
   ];
+
+  const detailRecord = selectedDeploy
+    ? (deployments.find((item) => item.id === selectedDeploy.id) ?? selectedDeploy)
+    : null;
 
   return (
     <motion.div
@@ -645,6 +1054,17 @@ const DeployListPage: React.FC = () => {
           <span className="text-xs px-2 py-0.5 rounded-full bg-primary/[0.08] text-primary font-medium">
             {filteredDeployments.length} / {deployments.length}
           </span>
+          {selectedRowKeys.length > 0 && (
+            <Button
+              size="small"
+              danger
+              icon={<Trash2 size={13} />}
+              loading={batchDeleting}
+              onClick={handleBatchDelete}
+            >
+              删除所选 ({selectedRowKeys.length})
+            </Button>
+          )}
           {lastScanTime && (
             <span className="flex items-center gap-1 text-xs" style={{ color: 'var(--text-secondary)' }}>
               <Clock size={12} />
@@ -653,6 +1073,32 @@ const DeployListPage: React.FC = () => {
           )}
         </div>
         <div className="flex items-center gap-3">
+          <Input
+            allowClear
+            placeholder="搜索服务名 / 模型名"
+            prefix={<Activity size={13} style={{ color: 'var(--text-muted)' }} />}
+            style={{ width: 190 }}
+            value={searchInput}
+            onChange={(e) => setSearchInput(e.target.value)}
+          />
+          <select
+            className="px-3 py-1.5 rounded-lg text-sm border"
+            style={{
+              background: 'var(--bg-card)',
+              borderColor: 'var(--border)',
+              color: 'var(--text-secondary)',
+              minWidth: 120,
+            }}
+            value={filterStatus}
+            onChange={(e) => setFilterStatus(e.target.value)}
+          >
+            <option value="">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="stopped">已停止</option>
+            <option value="failed">失败</option>
+            <option value="pending">部署中</option>
+            <option value="starting">启动中</option>
+          </select>
           <select
             className="px-3 py-1.5 rounded-lg text-sm border"
             style={{
@@ -830,11 +1276,32 @@ const DeployListPage: React.FC = () => {
       >
         <Table
           columns={columns}
-          dataSource={filteredDeployments}
+          dataSource={pagedDeployments}
           rowKey="id"
           loading={loading}
-          pagination={false}
+          pagination={{
+            current: page,
+            pageSize: PAGE_SIZE,
+            total: sortedDeployments.length,
+            showSizeChanger: false,
+            showTotal: (total) => `共 ${total} 条`,
+            onChange: (p) => setPage(p),
+            style: { marginRight: 16 },
+          }}
+          rowSelection={{
+            selectedRowKeys,
+            onChange: setSelectedRowKeys,
+          }}
           className="!border-0"
+          onChange={(_pagination, _filters, sorter: any) => {
+            // antd 多列 sorter 会传数组；本表每次只允许一列排序
+            const s = Array.isArray(sorter) ? sorter[0] : sorter;
+            if (!s || !s.order) {
+              setSortBy({ field: null, order: null });
+            } else {
+              setSortBy({ field: s.field as string, order: s.order as 'ascend' | 'descend' });
+            }
+          }}
           rowClassName={(record) => (record.id === selectedDeploymentId ? 'agent-selected-row' : '')}
           onRow={(record) => ({
             onClick: (e) => {
@@ -893,7 +1360,7 @@ const DeployListPage: React.FC = () => {
             key="submit"
             type="primary"
             loading={cloneSubmitting}
-            disabled={!clonePreview}
+            disabled={!clonePreview || cloneLoading}
             onClick={handleSubmitClone}
           >
             开始克隆部署
@@ -960,40 +1427,13 @@ const DeployListPage: React.FC = () => {
         )}
       </Modal>
 
-      {/* Log Modal */}
-      <Modal
-        title={
-          <div className="flex items-center gap-2">
-            <Terminal size={18} className="text-primary" />
-            <span>部署日志</span>
-          </div>
-        }
+      {/* Log Modal（增强版：过滤/只看错误/导出/自动重连） */}
+      <DeploymentLogModal
         open={logModalOpen}
-        onCancel={handleCloseLogModal}
-        footer={null}
-        width={760}
-      >
-        <div
-          className="mt-4 p-4 rounded-xl overflow-auto"
-          style={{
-            background: 'var(--code-bg)',
-            fontFamily: 'SF Mono, JetBrains Mono, Consolas, monospace',
-            fontSize: '13px',
-            lineHeight: '1.7',
-            maxHeight: '500px',
-          }}
-        >
-          {logLines.map((line, i) => {
-            const isError = line.includes('[ERROR]') || line.includes('[ALERT]') || line.includes('Error') || line.includes('error') || line.includes('Exception');
-            return (
-              <div key={i} style={{ color: isError ? '#F87171' : '#C9D1D9' }}>
-                {line}
-              </div>
-            );
-          })}
-          <div ref={logEndRef} />
-        </div>
-      </Modal>
+        onClose={() => setLogModalOpen(false)}
+        deployId={logDeployId}
+        serviceName={logServiceName}
+      />
 
       {/* CURL Modal */}
       <Modal
@@ -1159,7 +1599,7 @@ const DeployListPage: React.FC = () => {
         title={
           <div className="flex items-center gap-2">
             <ServerIcon size={18} className="text-primary" />
-            <span>{selectedDeploy?.service_name}</span>
+            <span>{detailRecord?.service_name}</span>
           </div>
         }
         placement="right"
@@ -1167,70 +1607,73 @@ const DeployListPage: React.FC = () => {
         onClose={() => setDetailDrawerOpen(false)}
         open={detailDrawerOpen}
       >
-        {selectedDeploy && (
+        {detailRecord && (
           <div className="space-y-6">
             {/* Status Section */}
             <div className="flex items-center gap-4">
               <Badge
-                status={selectedDeploy.status === 'running' ? 'success' : selectedDeploy.status === 'failed' ? 'error' : 'processing'}
-                text={selectedDeploy.status}
+                status={detailRecord.status === 'running' ? 'success' : detailRecord.status === 'failed' ? 'error' : 'processing'}
+                text={detailRecord.status}
               />
-              {selectedDeploy.health_status && (
+              {detailRecord.health_status && (
                 <Badge
-                  status={badgeStatusForHealth(selectedDeploy.health_status, selectedDeploy.health_reachability)}
-                  text={`健康: ${healthStatusDisplayText(selectedDeploy.health_status, selectedDeploy.health_reachability)}`}
+                  status={badgeStatusForHealth(detailRecord.health_status, detailRecord.health_reachability)}
+                  text={`健康: ${healthStatusDisplayText(detailRecord.health_status, detailRecord.health_reachability)}`}
                 />
               )}
             </div>
 
             {/* Basic Info */}
             <Descriptions title="基本信息" column={2} size="small" bordered>
-              <Descriptions.Item label="服务名">{selectedDeploy.service_name}</Descriptions.Item>
+              <Descriptions.Item label="服务名">{detailRecord.service_name}</Descriptions.Item>
               <Descriptions.Item label="服务器">
-                {servers.find(s => s.id === selectedDeploy.server_id)?.name || selectedDeploy.server_id}
+                {servers.find(s => s.id === detailRecord.server_id)?.name || detailRecord.server_id}
               </Descriptions.Item>
-              <Descriptions.Item label="模型">{selectedDeploy.model_name || selectedDeploy.detected_model_name}</Descriptions.Item>
-              <Descriptions.Item label="镜像">{selectedDeploy.image}</Descriptions.Item>
-              <Descriptions.Item label="GPU">{selectedDeploy.gpus}</Descriptions.Item>
-              <Descriptions.Item label="端口">{selectedDeploy.port}</Descriptions.Item>
+              <Descriptions.Item label="模型">
+                {modelLines(detailRecord).primary}
+                {modelLines(detailRecord).secondary ? `（${modelLines(detailRecord).secondary}）` : ''}
+              </Descriptions.Item>
+              <Descriptions.Item label="镜像">{detailRecord.image}</Descriptions.Item>
+              <Descriptions.Item label="GPU">{detailRecord.gpus}</Descriptions.Item>
+              <Descriptions.Item label="端口">{detailRecord.port || '—'}</Descriptions.Item>
               <Descriptions.Item label="类型">
-                <Tag>{selectedDeploy.service_type || 'chat'}</Tag>
+                <Tag>{detailRecord.service_type || 'chat'}</Tag>
               </Descriptions.Item>
-              <Descriptions.Item label="协议">{selectedDeploy.protocol || 'http'}</Descriptions.Item>
+              <Descriptions.Item label="协议">{detailRecord.protocol || 'http'}</Descriptions.Item>
             </Descriptions>
 
             {/* Template Info */}
-            {selectedDeploy.template_name && (
+            {detailRecord.template_name && (
               <Descriptions title="模板信息" column={1} size="small" bordered>
-                <Descriptions.Item label="模板名称">{selectedDeploy.template_name}</Descriptions.Item>
+                <Descriptions.Item label="模板名称">{detailRecord.template_name}</Descriptions.Item>
               </Descriptions>
             )}
 
             {/* Health Check */}
-            {selectedDeploy.health_url && (
+            {detailRecord.health_url && (
               <Descriptions title="健康检查" column={1} size="small" bordered>
                 <Descriptions.Item label="检测端点">
-                  <code className="text-xs">{selectedDeploy.health_url}</code>
+                  <code className="text-xs">{detailRecord.health_url}</code>
                 </Descriptions.Item>
                 <Descriptions.Item label="状态">
                   <Badge
-                    status={badgeStatusForHealth(selectedDeploy.health_status, selectedDeploy.health_reachability)}
-                    text={healthStatusDisplayText(selectedDeploy.health_status, selectedDeploy.health_reachability)}
+                    status={badgeStatusForHealth(detailRecord.health_status, detailRecord.health_reachability)}
+                    text={healthStatusDisplayText(detailRecord.health_status, detailRecord.health_reachability)}
                   />
                 </Descriptions.Item>
               </Descriptions>
             )}
 
             {/* Consul Info */}
-            {selectedDeploy.consul_token_source && (
+            {detailRecord.consul_token_source && (
               <Descriptions title="Consul" column={1} size="small" bordered>
-                <Descriptions.Item label="Token 来源">{selectedDeploy.consul_token_source}</Descriptions.Item>
+                <Descriptions.Item label="Token 来源">{detailRecord.consul_token_source}</Descriptions.Item>
               </Descriptions>
             )}
 
             {/* Created */}
             <div className="text-xs" style={{ color: 'var(--text-secondary)' }}>
-              创建时间: {new Date(selectedDeploy.created_at).toLocaleString('zh-CN')}
+              创建时间: {new Date(detailRecord.created_at).toLocaleString('zh-CN')}
             </div>
           </div>
         )}

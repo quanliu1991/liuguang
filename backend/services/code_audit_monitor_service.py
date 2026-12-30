@@ -222,7 +222,7 @@ def _build_base_url(scheme: str, host: str, port: int) -> str:
 def _fetch_model_name(base_url: str) -> Optional[str]:
     url = f"{base_url}/v1/models"
     try:
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(url, timeout=REQUEST_TIMEOUT, verify=False)
         if resp.status_code != 200:
             return None
         return _first_model_from_openai_models_body(resp.text)
@@ -234,7 +234,7 @@ def _fetch_model_name(base_url: str) -> Optional[str]:
 def _fetch_metrics(base_url: str) -> Optional[Dict[str, Any]]:
     url = f"{base_url}/metrics"
     try:
-        resp = requests.get(url, timeout=REQUEST_TIMEOUT)
+        resp = requests.get(url, timeout=REQUEST_TIMEOUT, verify=False)
         if resp.status_code != 200 or not resp.text.strip():
             return None
         return _extract_vllm_request_counts(resp.text)
@@ -275,36 +275,50 @@ def _probe_service(
         return result
 
     scheme, host, port = parsed
-    base_url = _build_base_url(scheme, host, port)
     result["host"] = host
     result["port"] = port
     result["grafana_url"] = _build_grafana_url(grafana_template, host, port)
 
-    metrics = _fetch_metrics(base_url)
-    model_name = None
-    if metrics and metrics.get("model_name"):
-        model_name = metrics["model_name"]
-    if not model_name:
-        model_name = _fetch_model_name(base_url)
+    def _probe_scheme(proto: str) -> Dict[str, Any]:
+        probed = dict(result)
+        base_url = _build_base_url(proto, host, port)
+        probed["url"] = base_url
+        metrics = _fetch_metrics(base_url)
+        model_name = None
+        if metrics and metrics.get("model_name"):
+            model_name = metrics["model_name"]
+        if not model_name:
+            model_name = _fetch_model_name(base_url)
 
-    if model_name:
-        result["model_name"] = model_name
-    elif name:
-        result["model_name"] = name
-
-    if metrics is None:
         if model_name:
-            result["status"] = "no_metrics"
-            result["error"] = "metrics endpoint unavailable"
-        else:
-            result["error"] = "service unreachable (no /metrics and no /v1/models)"
-        return result
+            probed["model_name"] = model_name
+        elif name:
+            probed["model_name"] = name
 
-    result["running"] = metrics["running"]
-    result["waiting"] = metrics["waiting"]
-    result["request_total"] = metrics["request_total"]
-    result["status"] = "ok"
-    return result
+        if metrics is None:
+            if model_name:
+                probed["status"] = "no_metrics"
+                probed["error"] = "metrics endpoint unavailable"
+            else:
+                probed["status"] = "unreachable"
+                probed["error"] = "service unreachable (no /metrics and no /v1/models)"
+            return probed
+
+        probed["running"] = metrics["running"]
+        probed["waiting"] = metrics["waiting"]
+        probed["request_total"] = metrics["request_total"]
+        probed["status"] = "ok"
+        probed["error"] = None
+        return probed
+
+    first = _probe_scheme(scheme)
+    if first.get("status") != "unreachable":
+        return first
+    alt = "https" if scheme == "http" else "http"
+    second = _probe_scheme(alt)
+    if second.get("status") != "unreachable":
+        return second
+    return first
 
 
 def get_monitor_snapshot(db=None) -> Dict[str, Any]:
@@ -339,8 +353,25 @@ def get_monitor_snapshot(db=None) -> Dict[str, Any]:
             except Exception as exc:
                 svc = _normalize_service_cfg(futures[future])
                 logger.warning("probe failed for %s: %s", svc, exc)
+                parsed = _parse_service_url(svc.get("url") or "")
+                host, port = ("", 0)
+                if parsed:
+                    _, host, port = parsed
+                results.append({
+                    "name": (svc.get("name") or "").strip(),
+                    "model_name": (svc.get("name") or "").strip() or "-",
+                    "url": (svc.get("url") or "").strip(),
+                    "host": host,
+                    "port": port,
+                    "running": None,
+                    "waiting": None,
+                    "request_total": None,
+                    "grafana_url": "",
+                    "status": "unreachable",
+                    "error": str(exc),
+                })
 
-    results = [item for item in results if item.get("status") in ("ok", "no_metrics")]
+    results = [item for item in results if item.get("status") in ("ok", "no_metrics", "unreachable")]
     results.sort(key=lambda item: (item.get("url", ""), item.get("host", ""), item.get("port", 0)))
 
     return {

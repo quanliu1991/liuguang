@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Button, Descriptions, Drawer, Input, InputNumber, Modal, Select, Space, Table, Tag, Tooltip, message,
@@ -150,15 +150,22 @@ const StandardProfilesPage: React.FC = () => {
     return () => { cancelled = true; };
   }, [detailOpen, current]);
 
+  // 预览请求序号：快速对方案 A 点「直接部署」再切到 B 时丢弃 A 的慢响应，
+  // 防止 B 的弹窗短暂显示 A 的预览参数
+  const deployPreviewSeq = useRef(0);
+
   const openDeploy = async (profile: StandardProfile) => {
+    const seq = ++deployPreviewSeq.current;
     setDeployProfile(profile);
     setDeployServerId(undefined);
     setDeployPreview(null);
     setDeployOpen(true);
     try {
       const res = await previewStandardDeploy({ model_id: profile.model_id, profile_id: profile.id });
+      if (seq !== deployPreviewSeq.current) return; // 弹窗已切到别的方案
       setDeployPreview(res.data.preview);
     } catch (e: any) {
+      if (seq !== deployPreviewSeq.current) return;
       const detail = e?.response?.data?.detail;
       if (detail) message.warning(typeof detail === 'string' ? detail : '预览失败');
     }
@@ -166,14 +173,17 @@ const StandardProfilesPage: React.FC = () => {
 
   const refreshDeployPreview = useCallback(async () => {
     if (!deployProfile) return;
+    const seq = ++deployPreviewSeq.current;
     try {
       const res = await previewStandardDeploy({
         model_id: deployProfile.model_id,
         profile_id: deployProfile.id,
         target_server_id: deployServerId,
       });
+      if (seq !== deployPreviewSeq.current) return;
       setDeployPreview(res.data.preview);
     } catch {
+      if (seq !== deployPreviewSeq.current) return;
       setDeployPreview(null);
     }
   }, [deployProfile, deployServerId]);

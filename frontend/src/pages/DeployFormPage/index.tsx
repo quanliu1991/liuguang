@@ -61,6 +61,8 @@ const DeployFormPage: React.FC = () => {
   const [logLines, setLogLines] = useState<string[]>([]);
   const logEventSource = useRef<EventSource | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  // GPU 状态请求序号：快速切换服务器时丢弃慢的旧响应，防止显示别的服务器的卡
+  const gpuFetchSeq = useRef(0);
 
   const [progressModalOpen, setProgressModalOpen] = useState(false);
   const [deployProgress, setDeployProgress] = useState(0);
@@ -68,6 +70,9 @@ const DeployFormPage: React.FC = () => {
   const [deployStep, setDeployStep] = useState('');
   const [deployMessage, setDeployMessage] = useState('');
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 轮询代数：每次 startProgressPolling +1，关闭弹窗也 +1，
+  // 在途的旧轮询 await 恢复后发现自己代数过期就不再续期/不再 setState
+  const pollGenRef = useRef(0);
 
   // v0.0.3 new state
   const [templates, setTemplates] = useState<TemplateInfo[]>([]);
@@ -109,6 +114,8 @@ const DeployFormPage: React.FC = () => {
   }, []);
 
   const startProgressPolling = (deployId: number) => {
+    stopProgressPolling();
+    const gen = ++pollGenRef.current;
     setProgressModalOpen(true);
     setDeployProgress(0);
     setDeployStatus('pending');
@@ -120,6 +127,7 @@ const DeployFormPage: React.FC = () => {
     const poll = async () => {
       try {
         const res = await getDeployProgress(deployId);
+        if (gen !== pollGenRef.current) return; // 已被新一轮轮询或用户关闭取代
         const p = res.data;
         failures = 0;
         setDeployProgress(p.percent || 0);
@@ -130,6 +138,7 @@ const DeployFormPage: React.FC = () => {
         if (p.status === 'done') {
           message.success('部署成功!');
           setProgressModalOpen(false);
+          pollGenRef.current++; // 本轮结束，防 done 后续 setState
           fetchData();
           form.resetFields();
           return;
@@ -137,10 +146,12 @@ const DeployFormPage: React.FC = () => {
         if (p.status === 'failed') {
           message.error(`部署失败: ${p.message}`);
           setProgressModalOpen(false);
+          pollGenRef.current++;
           fetchData();
           return;
         }
       } catch (e) {
+        if (gen !== pollGenRef.current) return;
         failures += 1;
         if (failures >= 10) {
           setDeployStatus('failed');
@@ -155,6 +166,8 @@ const DeployFormPage: React.FC = () => {
   };
 
   const stopProgressPolling = () => {
+    // 推进代数让在途请求醒来后自觉退出，同时清掉定时器
+    pollGenRef.current++;
     if (pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -192,10 +205,14 @@ const DeployFormPage: React.FC = () => {
 
   const handleServerChange = async (serverId: number) => {
     setSelectedServerId(serverId);
+    // 序号守卫：A→B 快速切换时，A 的慢响应不能覆盖 B 的 GPU 列表
+    const seq = ++gpuFetchSeq.current;
     try {
       const res = await getServerGpuStatus(serverId);
+      if (seq !== gpuFetchSeq.current) return;
       setGpuList(res.data.gpus || []);
     } catch (e) {
+      if (seq !== gpuFetchSeq.current) return;
       setGpuList([]);
       message.error('获取GPU状态失败');
     }
@@ -218,17 +235,22 @@ const DeployFormPage: React.FC = () => {
   };
 
   const [modelEstimate, setModelEstimate] = useState<string>('');
+  // 模型估算请求序号：快速切换模型 A→B 时丢弃 A 的慢响应，
+  // 防止 B 选中状态下显示 A 的「本机已登记/预估 N 卡」提示
+  const modelEstimateSeq = useRef(0);
 
   const handleModelChange = async (modelId: number) => {
     if (!modelId || !selectedServerId) {
       setModelEstimate('');
       return;
     }
+    const seq = ++modelEstimateSeq.current;
     try {
       const [locRes, estRes] = await Promise.all([
         getModelLocations(modelId),
         getModelGpuEstimates(modelId).catch(() => null),
       ]);
+      if (seq !== modelEstimateSeq.current) return;
       const parts: string[] = [];
       if (locRes.data.length > 0) {
         const onThis = locRes.data.find((l) => l.server_id === selectedServerId);
@@ -259,6 +281,7 @@ const DeployFormPage: React.FC = () => {
       }
       setModelEstimate(parts.join(' · '));
     } catch (e) {
+      if (seq !== modelEstimateSeq.current) return;
       setModelEstimate('');
     }
   };
@@ -407,6 +430,20 @@ const DeployFormPage: React.FC = () => {
   };
 
   const latestImage = imageVersions.find((img) => img.is_latest === 1);
+
+  // 镜像列表是异步加载的，initialValues 在首渲时取不到值；
+  // 用 effect 在列表到达后补默认选中（同步 image 地址字段），且不覆盖用户已填内容
+  const imageDefaultAppliedRef = useRef(false);
+  useEffect(() => {
+    if (imageDefaultAppliedRef.current || !latestImage) return;
+    imageDefaultAppliedRef.current = true;
+    const cur = form.getFieldValue('image');
+    const curId = form.getFieldValue('image_id');
+    if (curId == null && !cur) {
+      form.setFieldsValue({ image_id: latestImage.id, image: latestImage.image_url });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [latestImage]);
 
   // Group templates by category
   const templatesByCategory = templates.filter((tpl) => tpl.metadata.deployable).reduce<Record<string, TemplateInfo[]>>((acc, tpl) => {

@@ -10,10 +10,16 @@ async function waitForTurn(
   onEvents: (events: AgentEvent[]) => void,
 ): Promise<void> {
   let cursor = afterId;
-  for (let attempt = 0; attempt < 90; attempt += 1) {
+  // 后端一轮最长约 120s；90×500ms=45s 会提前停转圈，用户重试会撞上「会话正在运行」
+  for (let attempt = 0; attempt < 260; attempt += 1) {
+    // 用户切到别的会话：立即停止轮询，事件改由该会话自己的 SSE/挂载流程补齐，
+    // 否则旧会话的事件会经全局 store.appendEvents 混入新会话的界面
+    if (useAgentPanelStore.getState().conversationId !== conversationId) return;
     const res = await getAgentEvents(conversationId, cursor);
     const batch = (res.data || []) as AgentEvent[];
     if (batch.length) {
+      // await 之后会话可能已被切走，写入前再校验一次
+      if (useAgentPanelStore.getState().conversationId !== conversationId) return;
       onEvents(batch);
       cursor = batch[batch.length - 1].id;
       const done = batch.some(
@@ -56,6 +62,9 @@ export async function submitAgentMessage(raw: string): Promise<boolean> {
     store.setError(message || (error instanceof Error ? error.message : '发送失败'));
     return false;
   } finally {
-    store.setSending(false);
+    // 会话已被切换时不要动新会话的 sending 状态（新会话有自己的发送流程）
+    if (useAgentPanelStore.getState().conversationId === conversationId) {
+      store.setSending(false);
+    }
   }
 }

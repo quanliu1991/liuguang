@@ -81,6 +81,29 @@ def build_connection_card(
     }
 
 
+def build_connection_card_from_runtime(
+    deploy: Deployment,
+    server: Server,
+    model: Optional[Model] = None,
+    runtime: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """用 CURL 同一套运行时元数据生成连接卡；探测失败时退回库内字段。"""
+    runtime = runtime or {}
+    protocol = (runtime.get("protocol") or getattr(deploy, "protocol", None) or "http")
+    card = build_connection_card(
+        deploy,
+        server,
+        model,
+        effective_port=runtime.get("effective_host_port"),
+        runtime_model_name=runtime.get("model"),
+        runtime_api_key=runtime.get("api_key"),
+    )
+    if protocol and protocol != card.get("protocol"):
+        card["protocol"] = str(protocol).lower()
+        card["base_url"] = _openai_style_base_url(card["protocol"], server.ip, int(card["port"]))
+    return card
+
+
 def list_connection_cards(db) -> list[Dict[str, Any]]:
     """为全部部署生成连接卡（列表页与智能体共用）。"""
     rows = (

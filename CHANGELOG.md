@@ -1,5 +1,13 @@
 # Changelog
 
+## [v0.0.7] - 2026-12-30
+
+- **Deployment lifecycle**: stop / start / restart keep the DB row; start and restart enter `starting` until watch/scan confirms the container is back
+- **Faster status sync**: TCP port heartbeat, SSE deploy events, periodic health probe, GPU metric history, and Prometheus scrape targets
+- **Safer scan and cleanup**: inspect/GPU probe failures skip deletion; manual scan bypasses the background SSH circuit breaker
+- **Deploy correctness**: clone/profile/agent clone keep `api_key` and protocol; `--port=` rewrite; failed remote delete keeps the row; recipe deploy auto-picks free GPUs
+- **Observability**: twin keeps unreachable servers; monitor keeps unreachable services; agent redaction/clip/`get_deployment`/profile command passthrough fixes
+
 ## [v0.0.6] - 2026-10-19 (dev branch)
 
 Evidence-driven release (see `docs/PRD-v0.0.6.md`): every requirement traces to production DB, real user messages, git history, or nginx/journal logs.

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { Table, Button, Form, Input, Switch, message, Space, Popconfirm, Modal, Drawer, Select, Tag } from 'antd';
 import { Plus, Pencil, Trash2, RefreshCw, Package, MapPin, Search } from 'lucide-react';
@@ -47,6 +47,9 @@ const ImagePage: React.FC = () => {
   const [locationLoading, setLocationLoading] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [locForm] = Form.useForm();
+  // 请求序号：快速切换镜像 A→B 时丢弃 A 的慢响应，
+  // 防止 B 的抽屉显示 A 的位置列表、删除按钮误删 A 的记录
+  const locDrawerSeq = useRef(0);
   const selectedImageId = useAgentPanelStore(
     (state) => (state.pageContext.selected_ids?.image_id as number | undefined) ?? null,
   );
@@ -72,21 +75,25 @@ const ImagePage: React.FC = () => {
     setLocationLoading(true);
     locForm.resetFields();
     locForm.setFieldsValue({ image_ref: record.image_url });
+    const seq = ++locDrawerSeq.current;
     try {
       const [locRes, serverRes] = await Promise.all([
         getImageLocations(record.id),
         getServers(),
       ]);
+      if (seq !== locDrawerSeq.current) return;
       setLocations(locRes.data || []);
       setServers(serverRes.data || []);
     } catch {
+      if (seq !== locDrawerSeq.current) return;
       message.error('获取镜像分布失败');
     }
-    setLocationLoading(false);
+    if (seq === locDrawerSeq.current) setLocationLoading(false);
   };
 
   const handleSubmit = async () => {
-    const values = await form.validateFields();
+    const values = await form.validateFields().catch(() => null);
+    if (!values) return;
     try {
       if (editingImage) {
         await updateImageVersion(editingImage.id, values);
@@ -122,7 +129,8 @@ const ImagePage: React.FC = () => {
 
   const handleAddLocation = async () => {
     if (!locationImage) return;
-    const values = await locForm.validateFields();
+    const values = await locForm.validateFields().catch(() => null);
+    if (!values) return;
     try {
       await createImageLocation(locationImage.id, values);
       message.success('已登记');

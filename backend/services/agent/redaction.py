@@ -27,7 +27,14 @@ SECRET_KEY_STEMS = (
 _REDACTED = "[REDACTED]"
 # 明确不脱敏的键：confirm_token 是一次性确认凭据（10 分钟过期、用后即焚），
 # 必须原样发给前端才能完成确认；params_hash 是无敏感内容的校验摘要
-REDACT_ALLOWLIST = {"confirm_token", "token_expires_at", "params_hash"}
+REDACT_ALLOWLIST = {
+    "confirm_token",
+    "token_expires_at",
+    "params_hash",
+    "has_api_key",
+    "api_key_masked",
+    "api_key_hint",
+}
 _SECRET_TEXT_RE = re.compile(
     r"(?i)(api[_-]?key|authorization|bearer|token|password|ssh[_-]?key|consul[_-]?token)"
     r"\s*[:=]\s*(?:bearer\s+)?\S+"

@@ -385,6 +385,22 @@ class TestAgentStandardDefaults(unittest.TestCase):
         self.assertTrue(any("端口" in d for d in result["deviations"]))
         self.assertEqual(result["provenance"]["port"], "manual")
 
+    def test_explicit_port_still_keeps_profile_vllm_command(self):
+        from services.agent.tools.registry import prepare_deployment
+
+        row = self._add_verified_profile()
+        row.vllm_command = json.dumps(["/workspace/qwen", "--max-model-len", "8192"])
+        self.db.commit()
+        result = prepare_deployment(
+            self.db,
+            server_id=self.server.id,
+            model_id=self.model.id,
+            port=35000,
+            gpus="2,3",
+        )
+        extra = result["params"].get("extra_env") or {}
+        self.assertEqual(extra.get("vllm_command"), ["/workspace/qwen", "--max-model-len", "8192"])
+
     def test_missing_ids_rejected(self):
         from services.agent.tools.registry import prepare_deployment, ToolError
 

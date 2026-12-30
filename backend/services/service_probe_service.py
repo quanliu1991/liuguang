@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -14,7 +15,10 @@ logger = logging.getLogger(__name__)
 
 # Health state storage: {deploy_id: ProbeResult}
 _probe_results: dict[int, "ProbeResult"] = {}
-_results_lock = asyncio.Lock()
+# 临界区均为同步 dict 读写（无 await），且被 uvicorn 主循环与后台探测线程
+# 两个不同事件循环/线程共享——asyncio.Lock 跨循环会 RuntimeError，
+# threading.Lock 才是正确选择。
+_results_lock = threading.Lock()
 
 
 @dataclass
@@ -53,14 +57,20 @@ class ProbeResult:
 
 
 async def get_probe_result(deploy_id: int) -> Optional[dict]:
-    async with _results_lock:
+    with _results_lock:
         result = _probe_results.get(deploy_id)
         return result.to_dict() if result else None
 
 
 async def get_all_probe_results() -> list[dict]:
-    async with _results_lock:
+    with _results_lock:
         return [r.to_dict() for r in _probe_results.values()]
+
+
+def remove_probe_result(deploy_id: int) -> None:
+    """部署删除后清理内存缓存，防止泄漏与 health-all 返回已删部署的旧状态。"""
+    with _results_lock:
+        _probe_results.pop(deploy_id, None)
 
 
 def _first_model_from_openai_models_body(body: str) -> Optional[str]:
@@ -203,6 +213,19 @@ async def _probe_endpoint(
 
     status_code, elapsed_ms, body = await _do_probe(url, payload, headers, verify_ssl=verify_ssl)
 
+    # 库里的协议经常和端口实际讲的不一致（HTTP 探 TLS 会得到空响应 / HTTP0.9）。
+    # 只在完全没有 HTTP 状态码时换一次协议；探通后把真实协议带回调用方。
+    if status_code == 0:
+        alt = "http" if (protocol or "http").lower() == "https" else "https"
+        alt_url = f"{alt}://{host}:{port}{path}"
+        alt_code, alt_ms, alt_body = await _do_probe(
+            alt_url, payload, headers, verify_ssl=verify_ssl,
+        )
+        if alt_code > 0:
+            protocol = alt
+            url = alt_url
+            status_code, elapsed_ms, body = alt_code, alt_ms, alt_body
+
     result = ProbeResult(
         deploy_id=deploy_id,
         endpoint=url,
@@ -233,7 +256,7 @@ async def _probe_endpoint(
         result.error = f"HTTP {status_code}: {body[:500]}"
 
     # Update consecutive counters
-    async with _results_lock:
+    with _results_lock:
         prev = _probe_results.get(deploy_id)
         if result.status == "healthy":
             result.consecutive_successes = (prev.consecutive_successes + 1) if prev else 1
@@ -267,6 +290,140 @@ async def probe_chat_service(
         service_type="chat",
         api_key=api_key, protocol=protocol, verify_ssl=verify_ssl,
     )
+
+
+async def probe_models_listing(
+    deploy_id: int,
+    host: str,
+    port: int,
+    api_key: str = "",
+    protocol: str = "http",
+    verify_ssl: bool = False,
+) -> ProbeResult:
+    """GET /v1/models 轻量探测：证明服务可达 + API 鉴权有效，零推理开销。
+
+    用于周期自动巡检——每 5 分钟对所有部署打真实 chat/completions 会
+    在模型服务侧留下周期性短请求（token 消耗 + 干扰性能观测），改用
+    OpenAI 兼容服务都实现的标准只读接口。语义：
+      200             → healthy（外部可达，鉴权有效）
+      401/403         → auth_failed
+      404/405         → 服务在讲 HTTP 但不实现 /v1/models（非 vLLM 类服务）
+      其它 4xx/5xx    → unhealthy；连接层失败 → status_code=0（不落库）
+    返回的 ProbeResult.protocol 是探通后确认的协议（http/https）。
+    """
+    headers = {"Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    async def _get(proto: str) -> tuple[int, float, str]:
+        url = f"{proto}://{host}:{port}/v1/models"
+        connector = aiohttp.TCPConnector(ssl=verify_ssl)
+        async with aiohttp.ClientSession(connector=connector) as session:
+            start = time.time()
+            try:
+                async with session.get(
+                    url,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    elapsed_ms = (time.time() - start) * 1000
+                    body = await resp.text()
+                    return resp.status, elapsed_ms, body
+            except asyncio.TimeoutError:
+                return 0, (time.time() - start) * 1000, "Request timed out"
+            except Exception as e:
+                return 0, (time.time() - start) * 1000, str(e)
+
+    proto = (protocol or "http").lower()
+    if proto not in ("http", "https"):
+        proto = "http"
+    status_code, elapsed_ms, body = await _get(proto)
+    if status_code == 0:
+        # 与 _probe_endpoint 相同的协议误配兜底：完全无 HTTP 响应时换协议再试
+        alt = "http" if proto == "https" else "https"
+        alt_code, alt_ms, alt_body = await _get(alt)
+        if alt_code > 0:
+            proto, status_code, elapsed_ms, body = alt, alt_code, alt_ms, alt_body
+
+    result = ProbeResult(
+        deploy_id=deploy_id,
+        endpoint=f"{proto}://{host}:{port}/v1/models",
+        service_type="models",
+        protocol=proto,
+        response_time_ms=elapsed_ms,
+        status_code=status_code,
+        last_check=time.time(),
+    )
+    if status_code == 0:
+        if "timed out" in body.lower():
+            result.status = "timeout"
+        else:
+            result.status = "unhealthy"
+        result.error = f"连接失败: {body[:200]}"
+    elif status_code == 200:
+        result.status = "healthy"
+    elif status_code in (401, 403):
+        result.status = "auth_failed"
+        result.error = "API Key 认证失败"
+    elif status_code in (404, 405):
+        # 服务不实现 /v1/models：交给调用方回退到 POST 探测
+        result.status = "unhealthy"
+        result.error = f"/v1/models not implemented (HTTP {status_code})"
+    else:
+        result.status = "unhealthy"
+        result.error = f"HTTP {status_code}: {body[:500]}"
+
+    with _results_lock:
+        prev = _probe_results.get(deploy_id)
+        if result.status == "healthy":
+            result.consecutive_successes = (prev.consecutive_successes + 1) if prev else 1
+            result.consecutive_failures = 0
+        else:
+            result.consecutive_failures = (prev.consecutive_failures + 1) if prev else 1
+            result.consecutive_successes = 0
+        _probe_results[deploy_id] = result
+
+    return result
+
+
+MODELS_LISTING_UNSUPPORTED = "/v1/models not implemented"
+
+
+async def run_lightweight_health_check(
+    deploy_id: int,
+    host: str,
+    port: int,
+    model_name: str,
+    service_type: str = "chat",
+    api_key: str = "",
+    protocol: str = "http",
+    verify_ssl: bool = False,
+) -> dict:
+    """自动巡检入口：GET /v1/models 优先，404/405（接口不存在）回退 POST 推理探测。
+
+    与 run_health_check 的区别：全程不碰 SSH、不跑真实推理请求（除非服务
+    不支持 /v1/models）。手动健康检查仍走 run_health_check（深度诊断）。
+    """
+    result = await probe_models_listing(
+        deploy_id, host, port, api_key, protocol, verify_ssl
+    )
+    if not (result.status == "unhealthy" and MODELS_LISTING_UNSUPPORTED in (result.error or "")):
+        return result.to_dict()
+
+    # 服务不实现 /v1/models（部分自研/网关类服务）→ 回退原有 POST 探测
+    if service_type == "embedding":
+        fallback = await probe_embedding_service(
+            deploy_id, host, port, model_name, api_key, protocol, verify_ssl
+        )
+    elif service_type == "rerank":
+        fallback = await probe_rerank_service(
+            deploy_id, host, port, model_name, api_key, protocol, verify_ssl
+        )
+    else:
+        fallback = await probe_chat_service(
+            deploy_id, host, port, model_name, api_key, protocol, verify_ssl
+        )
+    return fallback.to_dict()
 
 
 async def probe_embedding_service(
@@ -307,6 +464,14 @@ async def probe_rerank_service(
     )
 
 
+def _protocol_confirmed_by_probe(protocol: str, result: ProbeResult) -> str:
+    """只有拿到 HTTP 状态码的那次协议才算数，避免把失败的猜测写回去。"""
+    found = (result.protocol or "").lower()
+    if result.status_code > 0 and found in ("http", "https"):
+        return found
+    return protocol
+
+
 async def run_health_check(
     deploy_id: int,
     host: str,
@@ -320,18 +485,25 @@ async def run_health_check(
     runtime: Optional[dict] = None,
 ) -> dict:
     """Run health check from the platform (external), then optionally on the target node (internal)."""
-    async with _results_lock:
+    with _results_lock:
+        # 占位写入保留历史连续计数：全新 ProbeResult 会把 counters 清零，
+        # 后续 _probe_endpoint 读 prev 时拿到的永远是占位符 → 连续失败数
+        # 永远不超过 1
+        prev = _probe_results.get(deploy_id)
         _probe_results[deploy_id] = ProbeResult(
             deploy_id=deploy_id,
             status="starting",
             service_type=service_type,
             protocol=protocol,
+            consecutive_failures=prev.consecutive_failures if prev else 0,
+            consecutive_successes=prev.consecutive_successes if prev else 0,
         )
 
     if service_type == "embedding":
         result = await probe_embedding_service(
             deploy_id, host, port, model_name, api_key, protocol, verify_ssl
         )
+        protocol = _protocol_confirmed_by_probe(protocol, result)
         if (
             result.status != "healthy"
             and result.status_code in (400, 404, 422)
@@ -352,18 +524,22 @@ async def run_health_check(
         result = await probe_chat_service(
             deploy_id, host, port, model_name, api_key, protocol, verify_ssl
         )
+        protocol = _protocol_confirmed_by_probe(protocol, result)
 
     if result.status == "healthy":
         result.reachability = "external"
-        async with _results_lock:
+        with _results_lock:
             _probe_results[deploy_id] = result
         return result.to_dict()
 
     if (
         server is not None
-        and getattr(server, "ssh_key", None)
+        # 不再硬性要求 server.ssh_key：SSHService 在 key 为空时走默认
+        # 认证链（ssh-agent / ~/.ssh/id_rsa），扫描/孪生都支持这条链，
+        # 这里挡住会让走默认密钥的服务器永远探测不到「仅内部可达」状态
         and _external_failure_allows_internal_retry(result.status, result.status_code)
     ):
+        protocol = _protocol_confirmed_by_probe(protocol, result)
         payload = _probe_payload(service_type, model_name)
         insecure = (protocol or "").lower() == "https" and not verify_ssl
         urls = build_internal_probe_urls(runtime, protocol, port, service_type)
@@ -444,7 +620,7 @@ async def run_health_check(
                     "外网或其它主机可能无法访问该服务。"
                 )
                 result.error = base_msg + (live_note if live_note else "")
-                async with _results_lock:
+                with _results_lock:
                     prev = _probe_results.get(deploy_id)
                     result.consecutive_successes = (prev.consecutive_successes + 1) if prev else 1
                     result.consecutive_failures = 0
@@ -459,7 +635,7 @@ async def run_health_check(
             )
 
     result.reachability = "unknown"
-    async with _results_lock:
+    with _results_lock:
         _probe_results[deploy_id] = result
     return result.to_dict()
 

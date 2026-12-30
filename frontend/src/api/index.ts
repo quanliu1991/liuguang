@@ -12,10 +12,18 @@ export const getServers = () => API.get('/servers');
 export const createServer = (data: any) => API.post('/servers', data);
 export const updateServer = (id: number, data: any) => API.put(`/servers/${id}`, data);
 export const deleteServer = (id: number) => API.delete(`/servers/${id}`);
-export const getServerGpuStatus = (id: number) => API.get(`/servers/${id}/gpu-status`);
-export const serverHealthCheck = (id: number) => API.post(`/servers/${id}/health-check`);
-export const serverDetectGpu = (id: number) => API.post(`/servers/${id}/detect-gpu`);
-export const serverAutoSetup = (id: number, data: { ssh_password: string; ssh_port: number }) => API.post(`/servers/${id}/auto-setup`, data);
+export const getServerGpuStatus = (id: number) =>
+  // 后端同步 SSH nvidia-smi，慢服务器可超 15s；超时会误报「获取失败」但后端仍在执行
+  API.get(`/servers/${id}/gpu-status`, { timeout: 60000 });
+export const serverHealthCheck = (id: number) =>
+  // 同步 SSH 连通性检查，慢服务器可超默认 15s
+  API.post(`/servers/${id}/health-check`, null, { timeout: 60000 });
+export const serverDetectGpu = (id: number) =>
+  // 同步 SSH nvidia-smi 探测
+  API.post(`/servers/${id}/detect-gpu`, null, { timeout: 60000 });
+export const serverAutoSetup = (id: number, data: { ssh_password: string; ssh_port: number }) =>
+  // 同步 SSH 密钥交换+写入 authorized_keys，慢链路需要更长超时
+  API.post(`/servers/${id}/auto-setup`, data, { timeout: 120000 });
 
 // Models
 export const getModels = () => API.get('/models');
@@ -73,8 +81,23 @@ export const getModelGpuEstimates = (modelId: number, refresh = false) =>
   });
 
 // Deployments
-export const getDeployments = () => API.get('/deployments');
-export const scanSingleServer = (serverId: number) => API.post(`/deployments/scan/${serverId}`);
+export interface DeploymentListParams {
+  status?: string;
+  server_id?: number;
+  search?: string;
+}
+export const getDeployments = (params?: DeploymentListParams) =>
+  API.get('/deployments', { params });
+export const batchDeleteDeployments = (ids: number[]) =>
+  // 每条删除含 SSH docker rm -f，条数多时耗时线性增长，放宽超时
+  API.post<{ results: { id: number; ok: boolean; error?: string }[]; deleted: number }>(
+    '/deployments/batch-delete',
+    { ids },
+    { timeout: 120000 },
+  );
+export const scanSingleServer = (serverId: number) =>
+  // 同步 SSH 深扫（docker ps + 逐容器 inspect），默认 15s 必超时
+  API.post(`/deployments/scan/${serverId}`, null, { timeout: 300000 });
 export const createDeployment = (data: any) => API.post('/deployments', data);
 export const deleteDeployment = (id: number) => API.delete(`/deployments/${id}`);
 export const getDeployYaml = (id: number) => API.get(`/deployments/${id}/yaml`);
@@ -101,6 +124,10 @@ export const updateDeploymentApiKey = (id: number, apiKey: string) =>
   API.put(`/deployments/${id}/api-key`, { api_key: apiKey });
 export const updateDeploymentVisibility = (id: number, visibility: 'public' | 'internal') =>
   API.put(`/deployments/${id}/visibility`, { visibility });
+
+// 生命周期：停止 / 启动 / 重启（异步执行，状态由 watch/事件流回写）
+export const controlDeploymentLifecycle = (id: number, action: 'stop' | 'start' | 'restart') =>
+  API.post(`/deployments/${id}/lifecycle`, { action }, { timeout: 30000 });
 
 // 克隆部署
 export interface CloneDeployRequest {
@@ -321,7 +348,36 @@ export const discoverRuntimeImages = (serverId?: number) =>
   });
 
 // Deploy logs SSE
-export const getDeployLogsUrl = (id: number) => `/api/deployments/${id}/logs`;
+export const getDeployLogsUrl = (id: number, tail = 10) =>
+  `/api/deployments/${id}/logs?tail=${tail}`;
+// 完整日志导出（浏览器直接下载）
+export const getDeployLogsExportUrl = (id: number, tail = 5000) =>
+  `/api/deployments/${id}/logs/export?tail=${tail}`;
+
+// 实时事件流（部署状态变化推送）
+export const EVENTS_STREAM_URL = '/api/events';
+
+// GPU 指标历史（数字孪生趋势图）
+export interface GpuHistoryPoint {
+  gpu: number;
+  t: string;
+  util: number;
+  mem_used: number;
+  mem_total: number;
+  temp: number | null;
+  power: number | null;
+}
+export interface GpuHistoryResponse {
+  server_id: number;
+  hours: number;
+  gpus: number[];
+  points: GpuHistoryPoint[];
+}
+export const getServerGpuHistory = (serverId: number, hours = 24, gpu?: number) =>
+  API.get<GpuHistoryResponse>(`/servers/${serverId}/gpu-history`, {
+    params: { hours, ...(gpu !== undefined ? { gpu } : {}) },
+    timeout: 30000,
+  });
 
 // Templates
 export const getTemplates = () => API.get('/templates');
@@ -429,14 +485,14 @@ export const sendAgentMessage = (
   content,
   page_context: pageContext,
   form_draft: formDraft,
-});
+}, { timeout: 130000 });
 export const confirmAgentAction = (actionId: number, confirmToken: string, idempotencyKey: string) =>
   API.post(`/agent/actions/${actionId}/confirm`, {
     confirm_token: confirmToken,
     idempotency_key: idempotencyKey,
-  });
+  }, { timeout: 120000 });
 export const cancelAgentAction = (actionId: number) =>
-  API.post(`/agent/actions/${actionId}/cancel`, { reason: 'user_cancelled' });
+  API.post(`/agent/actions/${actionId}/cancel`, { reason: 'user_cancelled' }, { timeout: 120000 });
 export const getAgentStreamUrl = (id: number, afterId = 0) =>
   `/api/agent/conversations/${id}/stream?after_id=${afterId}`;
 
